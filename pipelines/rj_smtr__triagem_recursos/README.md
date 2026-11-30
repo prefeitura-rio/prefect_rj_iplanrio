@@ -75,33 +75,51 @@ pipelines/rj_smtr__triagem_recursos/
 ├── queries/                        # Consultas SQL externalizadas
 │   ├── buscar_configuracao_calibracao_ativa.sql
 │   ├── buscar_processos_para_triagem.sql
+│   ├── consultar_carga_jaristas.sql
+│   ├── consultar_eventos_acoes_sei.sql
 │   ├── enfileirar_processo.sql
 │   ├── filtrar_processos_ja_triados.sql
 │   ├── insert_predicoes.sql
+│   ├── listar_falhas_parciais_pipeline.sql
+│   ├── listar_jaristas_ativos.sql
+│   ├── listar_prontos_para_distribuir.sql
 │   ├── recuperar_processos_travados.sql
+│   ├── registrar_evento_pipeline.sql
 │   ├── update_erro_fila.sql
+│   ├── update_processo_data_autuacao.sql
 │   ├── update_processo_documento.sql
 │   ├── update_processo_protocolo_documento.sql
+│   ├── update_processo_protocolo_por_sei.sql
 │   ├── update_status_fila.sql
-│   └── upsert_processo_sei.sql
+│   ├── upsert_caixa_espelho.sql
+│   ├── upsert_processo_sei.sql
+│   └── migrations/
+│       └── 013_pipeline_acoes_sei.sql
 ├── scripts/                        # Utilitários operacionais locais e mock SEI
-│   ├── mock_sei_server.py          # Mock HTTP do mod-wssei para testes locais
+│   ├── migrar_banco_local.py       # Aplica migrações 001..013 em Postgres local/teste
+│   ├── mock_sei_server.py          # Mock HTTP híbrido (REST + SOAP v5.0) para testes
 │   └── run_local.py                # Entrypoint CLI para testes locais
-├── tests/                          # Testes unitários e de concorrência/provedores
+├── tests/                          # Testes unitários, integração DB e E2E Prefect
 │   ├── conftest.py
 │   ├── test_artifacts.py
+│   ├── test_db_caixa_eventos.py
+│   ├── test_distribuicao_e_acoes.py
+│   ├── test_flow_acoes_sei_e2e.py
 │   ├── test_frente_ab.py
 │   ├── test_infisical.py
 │   ├── test_providers.py
 │   ├── test_sei_client.py
+│   ├── test_sei_hybrid_soap.py
 │   └── test_triage_concurrency.py
 ├── helpers/                        # Módulos internos (calibração, OCR, SEI, LLM, DB, Infisical)
 │   ├── __init__.py                 # Ajuste de nível INFO no logger da pipeline (STYLEGUIDE)
 │   ├── _sei_fallback.py            # Fallback síncrono do SEI quando sei-client-smtr não estiver instalado
+│   ├── acoes_sei.py                # Executor idempotente no SEI (3 etapas, guardrails, quarentena)
 │   ├── artifacts.py                # Carregamento do calibrador (PostgreSQL + fallback local) e prompt
 │   ├── conformal.py                # Predição conforme condicional por classe (CCCP) e CRC
 │   ├── cost_analyzer.py            # Estimativa de custos e economia de cache
-│   ├── db_repository.py            # Persistência transacional e consulta de fila no PostgreSQL
+│   ├── db_repository.py            # Persistência transacional, eventos, espelho e fila no PostgreSQL
+│   ├── distribuicao.py             # Motor puro de distribuição equitativa HITL/auto entre jaristas
 │   ├── feature_extractor.py        # Extração dos 8 sinais epistêmicos
 │   ├── guardrails.py               # Guardrails de consistência fática
 │   ├── infisical.py                # Carregamento REST de segredos do Infisical (staging/prod)
@@ -109,7 +127,8 @@ pipelines/rj_smtr__triagem_recursos/
 │   ├── ocr_engine.py               # Lazy OCR Tesseract na lauda citada
 │   ├── router.py                   # Atualização de log-odds e chaveamento de rotas
 │   ├── schemas.py                  # Schemas Pydantic / Enums operacionais
-│   ├── sei_client.py               # Cliente REST para SEI-Rio (mod-wssei)
+│   ├── sei_client.py               # Cliente híbrido SEI-Rio (SOAP v5.0 + REST mod-wssei + caches)
+│   ├── sei_soap.py                 # Cliente SOAP Nativo v5.0 (WSDL, RateLimiter, proteção XXE)
 │   ├── storage.py                  # Leitura de bytes de PDF em RAM (local ou SEI)
 │   ├── triage.py                   # Fluxo completo de inferência, calibração e roteamento
 │   ├── windowing.py                # Smart windowing de PDFs (até 20 páginas em RAM)
@@ -144,11 +163,12 @@ uv run --package rj_smtr__triagem_recursos python pipelines/rj_smtr__triagem_rec
 
 ### 2. Execução em Nuvem (Staging / Prod via Prefect no `onprem-pool`)
 
-No cluster, os deployments `rj-smtr--triagem-recursos--staging` e `rj-smtr--triagem-recursos--prod` definidos em `prefect.yaml` executam o flow com `is_local=False`:
+No cluster, os deployments `rj-smtr--triagem-recursos--staging` e `rj-smtr--triagem-recursos--prod` definidos em `prefect.yaml` executam o flow com `is_local=False` (`code_owner:jgabrielsg`):
 
-- Carregamento de segredos no container via `helpers/infisical.py` (`INFISICAL_URL`, `INFISICAL_PROJECT_ID`, `INFISICAL_ENVIRONMENT`, `INFISICAL_PATHS` + credenciais de máquina do `secretName: pipelines-infisical-dados`).
-- Conexão com o Cloud SQL via `DATABASE_URL` (com leitura obrigatória de `configuracoes_calibracao`, pois `artifacts/` não existe na imagem).
-- Prompt carregado de `PROMPT_SISTEMA_V4` no Infisical (pois `prompts/` também não é versionado).
+- Carregamento de segredos no container via `helpers/infisical.py` (`INFISICAL_URL`, `INFISICAL_PROJECT_ID`, `INFISICAL_ENVIRONMENT`, `INFISICAL_PATHS` + credenciais de máquina do Kubernetes secret `pipelines-infisical-dados`).
+- Conexão com o Cloud SQL via `DATABASE_URL` (com migrações `001..013` aplicadas, `public.papeis` populada com os jaristas ativos e `configuracoes_calibracao` ativa).
+- Variáveis no Infisical (`/rj_smtr__triagem_recursos`): `LLM_MODEL=vertex/gemini-3.7-flash`, `PROMPT_SISTEMA_V4`, credenciais REST (`SEI_BASE_URL`, `SEI_USUARIO`, `SEI_SENHA`, `SEI_ORGAO`, `SEI_ID_UNIDADE`), credenciais SOAP v5.0 (`SEI_SOAP_URL`, `SEI_SOAP_SISTEMA`, `SEI_SOAP_CHAVE`), `HOMOLOGAR_MODELOS`, `HOMOLOGAR_NIVEL_ACESSO=1`, `HOMOLOGAR_HIPOTESE_LEGAL=4`.
+- **Auto-cura & Guardrails no SEI:** toda execução retoma automaticamente processos em `FALHA_PARCIAL` preservando o relator original, coloca em quarentena processos `nao_encontrado` no SOAP, faz pré-checagem SOAP em paralelo com `RateLimiter`, cacheia templates/séries/documentos intra-run e serializa escritas REST sem retry cego.
 
 Para simulação pontual com `is_local=False` usando `.env` ou variáveis já carregadas no ambiente:
 

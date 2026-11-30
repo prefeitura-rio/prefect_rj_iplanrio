@@ -29,10 +29,6 @@ from typing import Any
 
 import joblib
 
-from prefect_rj_iplanrio.logging import get_logger
-
-logger = get_logger(__name__)
-
 from pipelines.rj_smtr__triagem_recursos.constants import (
     LOCAL_ARTIFACTS_DIR,
     PROMPTS_DIR,
@@ -48,11 +44,16 @@ from pipelines.rj_smtr__triagem_recursos.helpers.meta_calibrator import (
     ModeloCalibrador,
     criar_calibrador_dos_parametros_banco,
 )
+from prefect_rj_iplanrio.logging import get_logger
+
+logger = get_logger(__name__)
+
+_TAMANHO_MIN_PROMPT_ENV = 50
 
 
 def registrar_aliases_legados() -> None:
     """Registra aliases em sys.modules para desserialização transparente de joblib."""
-    from pipelines.rj_smtr__triagem_recursos.helpers import (
+    from pipelines.rj_smtr__triagem_recursos.helpers import (  # noqa: PLC0415
         conformal,
         feature_extractor,
         meta_calibrator,
@@ -77,7 +78,7 @@ class BaselineReferencia:
     prompt_sistema: str
 
 
-BASELINE_CACHE: BaselineReferencia | None = None
+_BASELINE_CACHE_STATE: dict[str, BaselineReferencia | None] = {"valor": None}
 
 
 def carregar_prompt_sistema(
@@ -88,7 +89,7 @@ def carregar_prompt_sistema(
     """Carrega o texto das instrucoes operacionais via ambiente (ou arquivo empacotado/local)."""
     for var_nome in ("PROMPT_SISTEMA_V4", "PROMPT_SISTEMA", "SMTR_TRIAGEM_PROMPT"):
         valor_env = obter_env(var_nome)
-        if valor_env and len(valor_env) > 50:
+        if valor_env and len(valor_env) > _TAMANHO_MIN_PROMPT_ENV:
             texto = valor_env.replace(r"\n", "\n") if r"\n" in valor_env and "\n" not in valor_env else valor_env
             logger.info("Prompt carregado com sucesso a partir da variavel de ambiente (%s).", var_nome)
             return texto
@@ -96,7 +97,7 @@ def carregar_prompt_sistema(
     if infisical_secret_path:
         chave_derivada = infisical_secret_path.strip("/").replace("-", "_").upper() + "_PROMPT"
         valor_derivado = obter_env(chave_derivada)
-        if valor_derivado and len(valor_derivado) > 50:
+        if valor_derivado and len(valor_derivado) > _TAMANHO_MIN_PROMPT_ENV:
             texto = (
                 valor_derivado.replace(r"\n", "\n")
                 if r"\n" in valor_derivado and "\n" not in valor_derivado
@@ -127,9 +128,9 @@ def carregar_baseline_referencia(
     diretorio_artefatos: Path | None = None,
 ) -> BaselineReferencia:
     """Carrega o Meta-Calibrador e os quantis conformais em memoria uma unica vez."""
-    global BASELINE_CACHE
-    if BASELINE_CACHE is not None and not forcar_recarga:
-        return BASELINE_CACHE
+    cached = _BASELINE_CACHE_STATE["valor"]
+    if cached is not None and not forcar_recarga:
+        return cached
 
     registrar_aliases_legados()
     pasta = diretorio_artefatos or LOCAL_ARTIFACTS_DIR
@@ -168,17 +169,20 @@ def carregar_baseline_referencia(
     conformal: ArtefatosConforme = joblib.load(arquivos_conformal[0])
     prompt_sistema = carregar_prompt_sistema()
 
-    BASELINE_CACHE = BaselineReferencia(
+    baseline = BaselineReferencia(
         calibrador=calibrador,
         conformal=conformal,
         prompt_sistema=prompt_sistema,
     )
-    return BASELINE_CACHE
+    _BASELINE_CACHE_STATE["valor"] = baseline
+    return baseline
 
 
 def preaquecer_modelo_embedding() -> None:
     """Pre-aquece o SentenceTransformer antes do pool de workers."""
-    from pipelines.rj_smtr__triagem_recursos.helpers.feature_extractor import obter_modelo_embedding
+    from pipelines.rj_smtr__triagem_recursos.helpers.feature_extractor import (  # noqa: PLC0415
+        obter_modelo_embedding,
+    )
 
     try:
         obter_modelo_embedding()
@@ -192,7 +196,9 @@ def carregar_artefatos_pipeline(
     infisical_secret_path: str | None = "/rj_smtr__triagem_recursos",
 ) -> dict[str, Any]:
     """Carrega calibracao ativa do PostgreSQL (fallback local apenas se is_local=True) e prompt do sistema."""
-    from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import buscar_configuracao_calibracao_ativa
+    from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (  # noqa: PLC0415
+        buscar_configuracao_calibracao_ativa,
+    )
 
     db_url = resolver_banco_url(is_local)
     calibrador = None

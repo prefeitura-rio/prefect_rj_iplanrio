@@ -28,7 +28,7 @@ deployments:
     tags:
       - environment:staging
       - severity:high
-      - code_owner:unassigned
+      - code_owner:jgabrielsg
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smtr__triagem_recursos/flow.py:rj_smtr__triagem_recursos
     work_pool:
@@ -60,12 +60,22 @@ deployments:
       limiar_baixa: 0.50
       limiar_dispersao: 0.50
       infisical_secret_path: "/rj_smtr__triagem_recursos"
+      # Staging executa o fluxo completo (triagem + distribuição justa + atribuição/parecer/marcador no SEI).
+      apenas_distribuicao: false
+      aplicar_acoes_sei: true
+      dry_run_acoes_sei: false
+      incluir_parecer_verdes: true
+      classes_auto_parecer:
+        - "hipotese_esgotada"
+        - "prescricao"
+      max_rps_soap: 2.0
+      max_downloads_sei: 2
 
   - name: rj-smtr--triagem-recursos--prod
     tags:
       - environment:prod
       - severity:high
-      - code_owner:unassigned
+      - code_owner:jgabrielsg
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_smtr__triagem_recursos/flow.py:rj_smtr__triagem_recursos
     work_pool:
@@ -97,6 +107,16 @@ deployments:
       limiar_baixa: 0.50
       limiar_dispersao: 0.50
       infisical_secret_path: "/rj_smtr__triagem_recursos"
+      # Produção planeja e valida marcadores/modelos em dry-run até liberação final dos segredos/modelos em prod.
+      apenas_distribuicao: false
+      aplicar_acoes_sei: true
+      dry_run_acoes_sei: true
+      incluir_parecer_verdes: true
+      classes_auto_parecer:
+        - "hipotese_esgotada"
+        - "prescricao"
+      max_rps_soap: 2.0
+      max_downloads_sei: 2
     schedules:
       - interval: 86400
         anchor_date: "2026-01-01T03:00:00"
@@ -112,3 +132,12 @@ deployments:
           limiar_baixa: 0.50
           limiar_dispersao: 0.50
           infisical_secret_path: "/rj_smtr__triagem_recursos"
+          apenas_distribuicao: false
+          aplicar_acoes_sei: true
+          dry_run_acoes_sei: true
+          incluir_parecer_verdes: true
+          classes_auto_parecer:
+            - "hipotese_esgotada"
+            - "prescricao"
+          max_rps_soap: 2.0
+          max_downloads_sei: 2

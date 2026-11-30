@@ -132,6 +132,7 @@ def carregar_artefatos_conforme(caminho_arquivo: Path) -> ArtefatosConforme:
     :param caminho_arquivo: Caminho do arquivo a carregar.
     :raises DeprecationWarning: Instruindo o uso de criar_artefatos_conforme_do_banco.
     """
+    _ = caminho_arquivo
     raise DeprecationWarning("O carregamento via joblib foi depreciado. Use 'criar_artefatos_conforme_do_banco'.")
 
 

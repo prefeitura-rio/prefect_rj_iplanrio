@@ -111,25 +111,28 @@ class VetorSinaisEpistemicos:
         return asdict(self)
 
 
+_SIMILARIDADE_EXATA_CORTE = 0.98
+_SENTENCE_MODEL_STATE: dict[str, Any] = {"modelo": None}
+
+
 def obter_modelo_embedding() -> Any:
     """Carrega o modelo sentence-transformers em memoria com padrao singleton thread-safe.
 
     Levanta RuntimeError explicito se o pacote ou modelo nao puder ser carregado.
     """
-    global SENTENCE_MODEL
-    if SENTENCE_MODEL is None:
+    if _SENTENCE_MODEL_STATE["modelo"] is None:
         with _MODEL_INIT_LOCK:
-            if SENTENCE_MODEL is None:
+            if _SENTENCE_MODEL_STATE["modelo"] is None:
                 try:
-                    import torch
+                    import torch  # noqa: PLC0415
 
                     torch.set_num_threads(1)
                 except Exception:
                     pass
                 try:
-                    from sentence_transformers import SentenceTransformer
+                    from sentence_transformers import SentenceTransformer  # noqa: PLC0415
 
-                    SENTENCE_MODEL = SentenceTransformer(MODELO_EMBEDDING_NOME)
+                    _SENTENCE_MODEL_STATE["modelo"] = SentenceTransformer(MODELO_EMBEDDING_NOME)
                 except ImportError as exc:
                     raise RuntimeError(
                         "A biblioteca 'sentence-transformers' e obrigatoria para a extracao de sinais "
@@ -140,7 +143,7 @@ def obter_modelo_embedding() -> Any:
                     raise RuntimeError(
                         f"Falha ao carregar o modelo de embedding '{MODELO_EMBEDDING_NOME}': {exc}"
                     ) from exc
-    return SENTENCE_MODEL
+    return _SENTENCE_MODEL_STATE["modelo"]
 
 
 def calcular_fuzzy_levenshtein_janela(citacao: str, texto_ocr: str) -> float:
@@ -176,7 +179,7 @@ def calcular_fuzzy_levenshtein_janela(citacao: str, texto_ocr: str) -> float:
         score = SequenceMatcher(None, c_norm, sub_str).ratio()
         if score > melhor_score:
             melhor_score = score
-            if melhor_score >= 0.98:
+            if melhor_score >= _SIMILARIDADE_EXATA_CORTE:
                 return 1.0
 
     return round(float(melhor_score), 4)
@@ -303,7 +306,8 @@ def calcular_distancia_mahalanobis(
         )
     if classe_predita not in cov_inv:
         raise ValueError(
-            f"Matriz de covariância inversa ausente para classe '{classe_predita}'. Classes disponíveis: {list(cov_inv.keys())}."
+            f"Matriz de covariância inversa ausente para classe '{classe_predita}'. "
+            f"Classes disponíveis: {list(cov_inv.keys())}."
         )
 
     mu = np.asarray(centroides[classe_predita], dtype=np.float64)

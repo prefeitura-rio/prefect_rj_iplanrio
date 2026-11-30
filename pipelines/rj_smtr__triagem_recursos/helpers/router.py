@@ -140,7 +140,12 @@ def calcular_dispersao_cot(cot_1: str, cot_2: str) -> float:
     return round(float(1.0 - cos_sim), 4)
 
 
-def construir_prediction_set_aps(
+_LIMIAR_SINGLETON_APS = 0.90
+_MASSA_RESIDUAL_MIN_APS = 0.05
+_PROB_COMPETITIVA_MIN_APS = 0.10
+
+
+def construir_prediction_set_aps(  # noqa: PLR0913, PLR0917
     decisao: EsquemaDecisao,
     p_cal: float,
     estatisticas_classes: (EstatisticasSemanticasClasses | dict[str, Any] | None),
@@ -158,10 +163,11 @@ def construir_prediction_set_aps(
     :param razao_minima_competitiva: Limiar de corte relativo frente à classe principal.
     :returns: Conjunto de hipóteses legais admissíveis.
     """
+    _ = alpha
     classe_predita = normalizar_para_string(decisao.hipotese_legal)
 
     p_top = float(max(0.01, min(1.0, p_cal)))
-    if p_top >= 0.90:
+    if p_top >= _LIMIAR_SINGLETON_APS:
         return {classe_predita}
 
     centroides: dict[str, np.ndarray] = {}
@@ -191,14 +197,14 @@ def construir_prediction_set_aps(
 
     prediction_set: set[str] = {classe_predita}
 
-    if classes_outras and massa_residual > 0.05:
+    if classes_outras and massa_residual > _MASSA_RESIDUAL_MIN_APS:
         exp_sims = np.array([np.exp(similaridades.get(h, 0.0) / temperatura_softmax) for h in classes_outras])
         soma_exp = float(np.sum(exp_sims))
         pesos_softmax = (exp_sims / soma_exp) if soma_exp > 0 else np.ones(len(classes_outras)) / len(classes_outras)
 
         for h, peso in zip(classes_outras, pesos_softmax, strict=False):
             p_k = massa_residual * peso
-            if p_k >= 0.10 and (p_k / p_top) >= razao_minima_competitiva:
+            if p_k >= _PROB_COMPETITIVA_MIN_APS and (p_k / p_top) >= razao_minima_competitiva:
                 prediction_set.add(h)
 
     return prediction_set
@@ -225,7 +231,7 @@ def calcular_entropia_discreta(classes: list[str]) -> float:
     return round(float(entropia), 4)
 
 
-def atualizar_probabilidade_bayesiana_log_odds(
+def atualizar_probabilidade_bayesiana_log_odds(  # noqa: PLR0913, PLR0917
     p_1: float,
     hip_1: str,
     hip_2: str,
@@ -313,6 +319,7 @@ class RoteadorInferenciaAdaptativa:
         :param modelo_especifico: Identificador opcional do modelo na API.
         :returns: Instância consolidada de DecisaoProcessualFinal.
         """
+        _ = pdf_path_original
         amostras: list[EsquemaDecisao] = []
 
         decisao_1, _ = cliente_llm.classificar(pdf_bytes, prompt_sistema, modelo=modelo_especifico)

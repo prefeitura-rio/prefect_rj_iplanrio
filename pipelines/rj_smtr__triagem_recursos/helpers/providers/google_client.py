@@ -59,13 +59,17 @@ class GoogleLLMClient(BaseLLMClient):
         :param reasoning_effort: Nível de esforço de raciocínio.
         :returns: Tupla contendo EsquemaDecisao validado e dicionário de uso de tokens.
         """
+        _ = reasoning_effort
         model_name = modelo or self.default_model
 
         response = self.client.models.generate_content(
             model=model_name,
             contents=[
                 types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-                "Analise as páginas do processo de recurso de trânsito em anexo e execute a triagem estrita conforme as instruções.",
+                (
+                    "Analise as páginas do processo de recurso de trânsito em anexo e "
+                    "execute a triagem estrita conforme as instruções."
+                ),
             ],
             config=types.GenerateContentConfig(
                 system_instruction=prompt_sistema,

@@ -43,10 +43,12 @@ def verificar_grounding_fuzzy(
     :param limiar_similaridade: Razão mínima de similaridade difusa (padrão: 0.80).
     :returns: True se a citação for confirmada no documento; False caso contrário.
     """
-    if not frase_citada or len(frase_citada.strip()) < 4:
+    _min_len_frase = 4
+    _min_len_texto = 10
+    if not frase_citada or len(frase_citada.strip()) < _min_len_frase:
         return False
 
-    if not texto_pagina or len(texto_pagina.strip()) < 10:
+    if not texto_pagina or len(texto_pagina.strip()) < _min_len_texto:
         return False
 
     frase_norm = " ".join(frase_citada.lower().split())
@@ -123,7 +125,7 @@ def aplicar_guardrail_epistemico(decisao: EsquemaDecisao) -> EsquemaDecisao:
     return decisao
 
 
-def calcular_confianca_proxy(
+def calcular_confianca_proxy(  # noqa: PLR0911, PLR0913, PLR0917
     grounding_valido: bool,
     tipo_citacao: TipoCitacao | str,
     is_manuscrito: bool,
@@ -155,7 +157,8 @@ def calcular_confianca_proxy(
         if tipo_str == "ALEGACAO_HIPOTETICA":
             return 0.95
 
-        if len(justificativa_analise.strip()) >= 50:
+        _min_len_justificativa = 50
+        if len(justificativa_analise.strip()) >= _min_len_justificativa:
             return 0.95
 
         return 0.70

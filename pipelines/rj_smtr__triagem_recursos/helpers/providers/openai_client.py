@@ -131,7 +131,10 @@ class OpenAILLMClient(BaseLLMClient):
         conteudo_usuario = [
             {
                 "type": "text",
-                "text": "Analise as páginas do processo de recurso de trânsito em anexo e execute a triagem estrita conforme as instruções.",
+                "text": (
+                    "Analise as páginas do processo de recurso de trânsito em anexo e "
+                    "execute a triagem estrita conforme as instruções."
+                ),
             }
         ]
 
