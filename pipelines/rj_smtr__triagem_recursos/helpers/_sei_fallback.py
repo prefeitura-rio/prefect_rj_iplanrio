@@ -14,6 +14,7 @@ import random
 import re
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -117,6 +118,68 @@ class FallbackHooks:
     on_response: Callable[[str, str, int, float], None] | None = None
 
 
+@dataclass(frozen=True)
+class FallbackTemplateDocumento:
+    """Metadados normalizados de ``GET /documento/tipo/template``."""
+
+    interessados: tuple[str, ...] = ()
+    permite_interessados: bool | None = None
+    niveis_permitidos: dict[str, bool] | None = None
+    obrigatoriedade_hipotese_legal: str | None = None
+
+
+NIVEL_ACESSO_REST = {
+    "0": "0",
+    "1": "1",
+    "publico": "0",
+    "público": "0",
+    "restrito": "1",
+}
+
+
+def _verdadeiro_opcional(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    texto = str(val).strip().lower() if val is not None else ""
+    if texto in ("s", "sim", "true", "1"):
+        return True
+    if texto in ("n", "nao", "não", "false", "0"):
+        return False
+    return None
+
+
+def _parse_template_documento(raw: Any) -> FallbackTemplateDocumento:
+    """Interpreta resposta de ``GET /documento/tipo/template`` de forma tolerante."""
+    if not isinstance(raw, dict):
+        return FallbackTemplateDocumento()
+    ids: list[str] = []
+    for item in raw.get("interessados") or []:
+        ident = next(
+            (
+                str(item[k]).strip()
+                for k in ("id", "idContato", "idParticipante", "IdContato")
+                if isinstance(item, dict) and item.get(k) not in (None, "")
+            ),
+            str(item).strip() if isinstance(item, (str, int)) else "",
+        )
+        if ident and ident not in ids:
+            ids.append(ident)
+    niveis = raw.get("nivelAcessoPermitido")
+    permitidos: dict[str, bool] | None = None
+    if isinstance(niveis, dict):
+        permitidos = {k: bool(_verdadeiro_opcional(niveis.get(k))) for k in ("publico", "restrito", "sigiloso")}
+    elif isinstance(niveis, (list, tuple)):
+        conj = {str(x).strip().lower() for x in niveis}
+        permitidos = {k: k in conj for k in ("publico", "restrito", "sigiloso")}
+    obrig_hl = raw.get("obrigatoriedadeHipoteseLegal")
+    return FallbackTemplateDocumento(
+        interessados=tuple(ids),
+        permite_interessados=_verdadeiro_opcional(raw.get("permiteInteressados")),
+        niveis_permitidos=permitidos,
+        obrigatoriedade_hipotese_legal=str(obrig_hl).strip() if obrig_hl not in (None, "") else None,
+    )
+
+
 def _unescape(val: Any) -> str:
     return html.unescape(str(val or "")).strip()
 
@@ -162,7 +225,9 @@ def _parse_processo(raw: dict[str, Any], unidade_id: str | None) -> FallbackProc
 
     return FallbackProcessoSEI(
         id_procedimento=str(att.get("idProcedimento") or raw.get("idProcedimento") or raw.get("id") or ""),
-        protocolo=_unescape(att.get("numero") or att.get("protocoloFormatado") or raw.get("protocoloFormatado") or raw.get("numero")),
+        protocolo=_unescape(
+            att.get("numero") or att.get("protocoloFormatado") or raw.get("protocoloFormatado") or raw.get("numero")
+        ),
         atribuido_unidade_atual=_resolver_atribuido(att, unidade_id),
         unidade_geradora_sigla=_unescape(unidade_topo.get("sigla") or raw.get("siglaUnidade")) or None,
         data_autuacao=_unescape(raw.get("dataGeracao") or att.get("dataGeracao")) or None,
@@ -174,10 +239,13 @@ def _parse_processo(raw: dict[str, Any], unidade_id: str | None) -> FallbackProc
 def _parse_documento(raw: dict[str, Any], id_procedimento: str) -> FallbackDocumentoSEI:
     attrs = raw.get("atributos") if isinstance(raw.get("atributos"), dict) else {}
     status = attrs.get("status") if isinstance(attrs.get("status"), dict) else {}
+    proto_fmt = _unescape(
+        attrs.get("protocoloFormatado") or raw.get("protocoloFormatado") or raw.get("documentoFormatado")
+    )
     return FallbackDocumentoSEI(
         id=str(raw.get("id") or raw.get("idProtocolo") or attrs.get("idProtocolo") or ""),
         id_procedimento=str(attrs.get("idProcedimento") or id_procedimento or ""),
-        protocolo_formatado=_unescape(attrs.get("protocoloFormatado") or raw.get("protocoloFormatado") or raw.get("documentoFormatado")),
+        protocolo_formatado=proto_fmt,
         tipo=_unescape(attrs.get("tipo")),
         tipo_documento=_unescape(attrs.get("tipoDocumento")),
         mime_type=_unescape(attrs.get("mimeType")),
@@ -191,7 +259,12 @@ def _extrair_lista_e_total(payload: dict[str, Any], chave: str) -> tuple[list[di
     raw_data = payload.get("data")
     if isinstance(raw_data, dict):
         itens = raw_data.get(chave) or []
-        total_raw = payload.get("total") or payload.get("total_itens") or raw_data.get("total") or raw_data.get("total_itens")
+        total_raw = (
+            payload.get("total")
+            or payload.get("total_itens")
+            or raw_data.get("total")
+            or raw_data.get("total_itens")
+        )
     elif isinstance(raw_data, list):
         itens = raw_data
         total_raw = payload.get("total") or payload.get("total_itens")
@@ -206,10 +279,18 @@ def _extrair_lista_e_total(payload: dict[str, Any], chave: str) -> tuple[list[di
     return validos, total
 
 
+def _sanitizar_texto_form_rest(texto: str) -> str:
+    """Remove acentos para evitar mojibake UTF-8->Latin-1 em formulários PHP do ``mod-wssei``."""
+    bruto = str(texto or "").strip()
+    if not bruto:
+        return ""
+    return unicodedata.normalize("NFKD", bruto).encode("ascii", "ignore").decode("ascii").strip()
+
+
 class FallbackSeiSync:
     """Implementação síncrona autônoma do `mod-wssei` v2 compatível com `SeiClientSync`."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         url: str,
@@ -239,6 +320,7 @@ class FallbackSeiSync:
         self._http_client = http_client
         self._client_lock = threading.Lock()
         self._auth_lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._token: str | None = None
         self._sessao: FallbackUsuarioSessao | None = None
 
@@ -315,7 +397,11 @@ class FallbackSeiSync:
         pwd = senha if senha is not None else self.senha
         org = self.orgao if orgao is None else str(orgao)
         url = f"{self.base_url}/autenticar"
-        resp = self.http_client.post(url, data={"usuario": user, "senha": pwd, "orgao": org}, timeout=self._build_timeout())
+        resp = self.http_client.post(
+            url,
+            data={"usuario": user, "senha": pwd, "orgao": org},
+            timeout=self._build_timeout(),
+        )
         if resp.status_code != HTTPStatus.OK:
             raise RuntimeError(f"Falha na autenticacao do SEI ({resp.status_code}): {resp.text}")
         data = resp.json()
@@ -338,7 +424,7 @@ class FallbackSeiSync:
         logger.info("SEI (fallback) autenticado com sucesso (sigla=%s)", sessao.sigla or user)
         return sessao
 
-    def _executar_http_com_reauth(
+    def _executar_http_com_reauth(  # noqa: PLR0913
         self,
         method: str,
         endpoint: str,
@@ -348,10 +434,12 @@ class FallbackSeiSync:
         json_data: dict[str, Any] | None = None,
         timeout: float | None = None,
         operacao: str = "",
+        idempotente: bool | None = None,
     ) -> httpx.Response:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         req_timeout = self._build_timeout(timeout)
-        max_attempts = 5
+        eh_idempotente = (method.upper() in ("GET", "HEAD", "OPTIONS")) if idempotente is None else idempotente
+        max_attempts = 5 if eh_idempotente else 1
 
         for attempt in range(max_attempts):
             tok_usado, headers = self._headers()
@@ -400,8 +488,25 @@ class FallbackSeiSync:
 
         raise RuntimeError(f"SEI indisponivel em {operacao} apos retentativas.")
 
-    def _request_json(self, method: str, endpoint: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        resp = self._executar_http_com_reauth(method, endpoint, params=params, operacao=f"{method} {endpoint}")
+    def _request_json(  # noqa: PLR0913
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        json_data: dict[str, Any] | None = None,
+        idempotente: bool | None = None,
+    ) -> dict[str, Any]:
+        resp = self._executar_http_com_reauth(
+            method,
+            endpoint,
+            params=params,
+            data=data,
+            json_data=json_data,
+            operacao=f"{method} {endpoint}",
+            idempotente=idempotente,
+        )
         if resp.status_code != HTTPStatus.OK:
             raise RuntimeError(f"Falha em {endpoint} ({resp.status_code}): {resp.text}")
         payload = resp.json()
@@ -409,6 +514,110 @@ class FallbackSeiSync:
             msg = payload.get("mensagem", payload) if isinstance(payload, dict) else payload
             raise RuntimeError(f"Erro retornado pelo SEI em {endpoint}: {msg}")
         return payload
+
+    def consultar_template_documento(
+        self,
+        id_procedimento: str | int,
+        id_serie: str | int,
+    ) -> FallbackTemplateDocumento:
+        """Consulta regras e interessados de um tipo de documento via ``GET /documento/tipo/template``."""
+        payload = self._request_json(
+            "GET",
+            "/documento/tipo/template",
+            params={"id": str(id_serie).strip(), "procedimento": str(id_procedimento).strip()},
+            idempotente=True,
+        )
+        return _parse_template_documento(payload.get("data"))
+
+    def criar_documento_interno_com_modelo(  # noqa: PLR0913
+        self,
+        id_procedimento: str | int,
+        id_serie: str | int,
+        protocolo_modelo: str | None = None,
+        *,
+        interessados: tuple[str, ...] | list[str] = (),
+        nivel_acesso: str = "1",
+        id_hipotese_legal: str = "",
+        descricao: str = "",
+    ) -> dict[str, Any]:
+        """Cria documento interno clonando modelo favorito via ``POST /documento/{id}/interno/criar``.
+
+        Executa sob ``self._write_lock`` (sequencial) e com ``idempotente=False`` (sem retry
+        automático cego em caso de timeout ou erro 5xx).
+        """
+        chave_nivel = str(nivel_acesso).strip().lower()
+        if chave_nivel not in NIVEL_ACESSO_REST:
+            raise ValueError(
+                f"Nível de acesso {nivel_acesso!r} não suportado para criação de documento interno "
+                "(use '0'/'publico' ou '1'/'restrito')."
+            )
+        nivel_wssei = NIVEL_ACESSO_REST[chave_nivel]
+        proc_str = str(id_procedimento).strip()
+        interessados_csv = ",".join(str(i).strip() for i in interessados if str(i).strip())
+        hipotese_wssei = str(id_hipotese_legal or "").strip() if nivel_wssei == "1" else ""
+
+        form_data = {
+            "idSerie": str(id_serie).strip(),
+            "numero": "",
+            "descricao": descricao.strip(),
+            "dataElaboracao": "",
+            "nivelAcesso": nivel_wssei,
+            "idHipoteseLegal": hipotese_wssei,
+            "grauSigilo": "",
+            "idUnidadeGeradoraProtocolo": "",
+            "assuntos": "",
+            "interessados": interessados_csv,
+            "remetente": "",
+            "destinatarios": "",
+            "observacao": "",
+            "idTextoPadraoInterno": "",
+            "idTipoConferencia": "",
+            "protocoloDocumentoModelo": (protocolo_modelo or "").strip(),
+        }
+
+        with self._write_lock:
+            payload = self._request_json(
+                "POST",
+                f"/documento/{proc_str}/interno/criar",
+                data=form_data,
+                idempotente=False,
+            )
+
+        dados = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        id_doc = str(dados.get("idDocumento") or "").strip()
+        if not id_doc:
+            raise RuntimeError(
+                f"O SEI não retornou idDocumento ao criar documento interno no processo {proc_str}."
+            )
+        return {
+            "id_documento": id_doc,
+            "protocolo_formatado": _unescape(dados.get("protocoloDocumentoFormatado")),
+            "raw": dict(dados),
+        }
+
+    def atribuir_processo_rest(self, numero_processo: str, id_usuario: str) -> bool:
+        """Atribui processo via REST ``POST /processo/atribuir`` (sequencial, ``idempotente=False``)."""
+        with self._write_lock:
+            self._request_json(
+                "POST",
+                "/processo/atribuir",
+                data={"numeroProcesso": numero_processo.strip(), "usuario": str(id_usuario).strip()},
+                idempotente=False,
+            )
+        return True
+
+    def marcar_processo_rest(self, id_procedimento: str | int, id_marcador: str | int, texto: str = "") -> bool:
+        """Aplica marcador via REST ``POST /marcador/processo/{id}/marcar`` (sequencial, ``idempotente=False``)."""
+        proc_str = str(id_procedimento).strip()
+        texto_limpo = _sanitizar_texto_form_rest(texto)
+        with self._write_lock:
+            self._request_json(
+                "POST",
+                f"/marcador/processo/{proc_str}/marcar",
+                data={"marcador": str(id_marcador).strip(), "texto": texto_limpo},
+                idempotente=False,
+            )
+        return True
 
     def listar_processos_pagina(
         self,
@@ -429,7 +638,13 @@ class FallbackSeiSync:
         brutos, total_itens = _extrair_lista_e_total(payload, "processos")
         itens = [_parse_processo(item, self.unidade_id) for item in brutos]
         tem_proxima = len(brutos) > 0 and ((start + 1) * tam < total_itens if total_itens > 0 else len(brutos) >= tam)
-        return FallbackPaginaResultado(itens=itens, pagina=start, tamanho_pagina=tam, total_itens=total_itens, tem_proxima=tem_proxima)
+        return FallbackPaginaResultado(
+            itens=itens,
+            pagina=start,
+            tamanho_pagina=tam,
+            total_itens=total_itens,
+            tem_proxima=tem_proxima,
+        )
 
     def iterar_paginas_processos(
         self,
@@ -457,8 +672,16 @@ class FallbackSeiSync:
                 novos.append(proc)
             if not novos:
                 break
-            esgotou = (pg.total_itens > 0 and len(vistos) >= pg.total_itens) or (pg.total_itens == 0 and len(pg.itens) < tam)
-            yield FallbackPaginaResultado(itens=novos, pagina=pagina_idx, tamanho_pagina=tam, total_itens=pg.total_itens, tem_proxima=not esgotou)
+            esgotou = (pg.total_itens > 0 and len(vistos) >= pg.total_itens) or (
+                pg.total_itens == 0 and len(pg.itens) < tam
+            )
+            yield FallbackPaginaResultado(
+                itens=novos,
+                pagina=pagina_idx,
+                tamanho_pagina=tam,
+                total_itens=pg.total_itens,
+                tem_proxima=not esgotou,
+            )
             if esgotou:
                 break
 
@@ -466,11 +689,19 @@ class FallbackSeiSync:
         """Consulta processo por `IdProcedimento` (`GET /processo/consultar/{id}`)."""
         id_str = str(id_procedimento).strip()
         dados = self._request_json("GET", f"/processo/consultar/{id_str}").get("data") or {}
-        return FallbackProcessoSEI(id_procedimento=id_str, protocolo=_unescape(dados.get("ProtocoloProcedimentoFormatado") or dados.get("protocoloFormatado")), raw=dict(dados))
+        proto = _unescape(dados.get("ProtocoloProcedimentoFormatado") or dados.get("protocoloFormatado"))
+        return FallbackProcessoSEI(id_procedimento=id_str, protocolo=proto, raw=dict(dados))
 
     def consultar_processo_completo(self, protocolo_formatado: str) -> FallbackProcessoSEI:
         """Consulta processo por número formatado em 2 etapas."""
-        d1 = self._request_json("GET", "/processo/consultar", params={"protocoloFormatado": protocolo_formatado.strip()}).get("data") or {}
+        d1 = (
+            self._request_json(
+                "GET",
+                "/processo/consultar",
+                params={"protocoloFormatado": protocolo_formatado.strip()},
+            ).get("data")
+            or {}
+        )
         id_proc = str(d1.get("IdProcedimento") or "")
         if not id_proc:
             raise RuntimeError(f"Processo {protocolo_formatado} nao encontrado no SEI.")
@@ -479,15 +710,108 @@ class FallbackSeiSync:
         except Exception:
             d2 = {}
         comb = {**d1, **(d2 if isinstance(d2, dict) else {})}
-        return FallbackProcessoSEI(id_procedimento=id_proc, protocolo=_unescape(comb.get("ProtocoloProcedimentoFormatado") or protocolo_formatado), raw=comb)
+        proto = _unescape(comb.get("ProtocoloProcedimentoFormatado") or protocolo_formatado)
+        return FallbackProcessoSEI(id_procedimento=id_proc, protocolo=proto, raw=comb)
 
-    def listar_documentos_todos(self, id_procedimento: str | int, *, max_paginas: int = 25, page_size: int = 200) -> FallbackPaginaResultado:
+    def listar_processo_por_id(self, id_procedimento: str | int) -> list[FallbackProcessoSEI]:
+        """Consulta processo específico na caixa da unidade via ``GET /processo/listar?id=<id>``."""
+        id_str = str(id_procedimento).strip()
+        payload = self._request_json("GET", "/processo/listar", params={"id": id_str, "limit": 5, "start": 0})
+        brutos, _ = _extrair_lista_e_total(payload, "processos")
+        return [_parse_processo(item, self.unidade_id) for item in brutos]
+
+    def listar_atividades_processo(
+        self,
+        id_procedimento: str | int,
+        *,
+        limit: int = 20,
+        start: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Lista andamentos/atividades de um processo via ``GET /atividade/listar?procedimento=<id>``."""
+        id_str = str(id_procedimento).strip()
+        payload = self._request_json(
+            "GET",
+            "/atividade/listar",
+            params={"procedimento": id_str, "limit": max(1, int(limit)), "start": max(0, int(start))},
+            idempotente=True,
+        )
+        brutos, _ = _extrair_lista_e_total(payload, "atividades")
+        return brutos
+
+    def listar_usuarios_unidade_rest(self) -> list[dict[str, Any]]:
+        """Lista usuários com permissão na unidade ativa via ``GET /usuario/listar?unidade=<id>``."""
+        params: dict[str, Any] = {"limit": 1000, "start": 0}
+        if self.unidade_id:
+            params["unidade"] = self.unidade_id
+        payload = self._request_json("GET", "/usuario/listar", params=params, idempotente=True)
+        brutos, _ = _extrair_lista_e_total(payload, "usuarios")
+        return brutos
+
+    def pesquisar_usuario_rest(self, termo: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Pesquisa usuários no órgão via ``GET /usuario/pesquisar?palavrachave=<termo>``."""
+        payload = self._request_json(
+            "GET",
+            "/usuario/pesquisar",
+            params={"palavrachave": termo.strip(), "filter": termo.strip(), "limit": max(1, int(limit)), "start": 0},
+            idempotente=True,
+        )
+        brutos, _ = _extrair_lista_e_total(payload, "usuarios")
+        return brutos
+
+    def listar_marcadores_unidade_rest(self, *, max_paginas: int = 20) -> list[dict[str, Any]]:
+        """Pagina ``GET /marcador/pesquisar`` para listar todos os marcadores da unidade."""
+        tamanho_pagina = 100
+        acumulados: list[dict[str, Any]] = []
+        vistos: set[str] = set()
+        for pagina in range(max_paginas):
+            payload = self._request_json(
+                "GET",
+                "/marcador/pesquisar",
+                params={"limit": tamanho_pagina, "start": pagina},
+                idempotente=True,
+            )
+            brutos, total = _extrair_lista_e_total(payload, "marcadores")
+            if not brutos:
+                break
+            for item in brutos:
+                ident = str(item.get("id") or item.get("idMarcador") or "").strip()
+                if ident and ident in vistos:
+                    continue
+                if ident:
+                    vistos.add(ident)
+                acumulados.append(item)
+            if len(brutos) < tamanho_pagina or (total > 0 and len(acumulados) >= total):
+                break
+        return acumulados
+
+    def pesquisar_series_documento_rest(self, filtro: str) -> list[dict[str, Any]]:
+        """Pesquisa tipos documentais (séries) via ``GET /documento/tipo/pesquisar?filter=<filtro>``."""
+        payload = self._request_json(
+            "GET",
+            "/documento/tipo/pesquisar",
+            params={"filter": filtro.strip(), "limit": 100, "start": 0},
+            idempotente=True,
+        )
+        brutos, _ = _extrair_lista_e_total(payload, "series")
+        return brutos
+
+    def listar_documentos_todos(
+        self,
+        id_procedimento: str | int,
+        *,
+        max_paginas: int = 25,
+        page_size: int = 200,
+    ) -> FallbackPaginaResultado:
         """Lista todos os documentos paginando `GET /documento/listar/{id}` (evita corte em 10)."""
         proc_str = str(id_procedimento).strip()
         docs: list[FallbackDocumentoSEI] = []
         total = 0
         for pagina in range(max_paginas):
-            payload = self._request_json("GET", f"/documento/listar/{proc_str}", params={"limit": page_size, "start": pagina})
+            payload = self._request_json(
+                "GET",
+                f"/documento/listar/{proc_str}",
+                params={"limit": page_size, "start": pagina},
+            )
             brutos, total_pg = _extrair_lista_e_total(payload, "documentos")
             if pagina == 0 or total_pg:
                 total = total_pg
@@ -496,7 +820,13 @@ class FallbackSeiSync:
             docs.extend(_parse_documento(item, proc_str) for item in brutos)
             if len(docs) >= total:
                 break
-        return FallbackPaginaResultado(itens=docs, pagina=0, tamanho_pagina=page_size, total_itens=total, tem_proxima=len(docs) < total)
+        return FallbackPaginaResultado(
+            itens=docs,
+            pagina=0,
+            tamanho_pagina=page_size,
+            total_itens=total,
+            tem_proxima=len(docs) < total,
+        )
 
     def _stream_anexo_unico(
         self,
@@ -510,7 +840,9 @@ class FallbackSeiSync:
         total_bytes = 0
         with self.http_client.stream("GET", url, headers=headers, timeout=req_timeout) as resp:
             resp_headers = dict(resp.headers)
-            if resp.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN) or resp.status_code in STATUS_RETENTAVEIS:
+            if resp.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN) or (
+                resp.status_code in STATUS_RETENTAVEIS
+            ):
                 return resp.status_code, resp_headers, None
             if resp.status_code != HTTPStatus.OK:
                 raise RuntimeError(f"Falha ao baixar anexo {id_documento} no mod-wssei ({resp.status_code})")
@@ -521,14 +853,18 @@ class FallbackSeiSync:
                 if primeiro:
                     primeiro = False
                     if b'"sucesso":false' in chunk or (b"{" in chunk and b'"mensagem"' in chunk):
-                        raise RuntimeError(f"O SEI retornou erro ao baixar anexo {id_documento}: {chunk.decode('utf-8', errors='ignore')}")
+                        msg_err = chunk.decode("utf-8", errors="ignore")
+                        raise RuntimeError(f"O SEI retornou erro ao baixar anexo {id_documento}: {msg_err}")
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
-                    raise ValueError(f"Documento {id_documento} excede o limite maximo permitido ({total_bytes} > {max_bytes} bytes).")
+                    raise ValueError(
+                        f"Documento {id_documento} excede o limite maximo permitido "
+                        f"({total_bytes} > {max_bytes} bytes)."
+                    )
                 chunks.append(chunk)
         return HTTPStatus.OK, resp_headers, b"".join(chunks)
 
-    def baixar_documento(
+    def baixar_documento(  # noqa: PLR0912
         self,
         id_documento: str | int,
         *,
@@ -581,9 +917,13 @@ class FallbackSeiSync:
                             raise RuntimeError(f"Erro ao baixar anexo {doc_str}: {payload.get('mensagem')}")
                         df = payload.get("data")
                         if isinstance(df, str):
-                            return FallbackConteudoDocumento(conteudo=base64.b64decode(df), content_type="application/pdf")
+                            return FallbackConteudoDocumento(
+                                conteudo=base64.b64decode(df),
+                                content_type="application/pdf",
+                            )
                         if isinstance(df, dict) and "html" in df:
-                            return FallbackConteudoDocumento(conteudo=str(df["html"] or "").encode("utf-8"), content_type="text/html")
+                            html_bytes = str(df["html"] or "").encode("utf-8")
+                            return FallbackConteudoDocumento(conteudo=html_bytes, content_type="text/html")
                 except ValueError:
                     pass
             return FallbackConteudoDocumento(conteudo=raw, content_type=ctype)
