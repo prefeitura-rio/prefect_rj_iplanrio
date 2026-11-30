@@ -23,6 +23,7 @@ from pathlib import Path
 from iplanrio.pipelines_utils.env import getenv_or_action
 
 PIPELINE_DIR = Path(__file__).resolve().parent
+MIN_QUOTED_ENV_LEN = 2
 
 
 def obter_env(chave: str, default: str | None = None) -> str | None:
@@ -47,7 +48,7 @@ def obter_env(chave: str, default: str | None = None) -> str | None:
         if bruto is None:
             continue
         limpo = bruto.strip()
-        if len(limpo) >= 2 and limpo[0] == limpo[-1] and limpo[0] in ('"', "'"):
+        if len(limpo) >= MIN_QUOTED_ENV_LEN and limpo[0] == limpo[-1] and limpo[0] in ('"', "'"):
             limpo = limpo[1:-1].strip()
         if limpo:
             return limpo
@@ -71,6 +72,46 @@ TABELA_PREDICOES = "predicoes_pipeline"
 TABELA_FILA = "fila_trabalho"
 TABELA_AUDITORIA = "trilha_auditoria_juridica"
 TABELA_CALIBRACAO = "configuracoes_calibracao"
+TABELA_PAPEIS = "public.papeis"
+TABELA_REVISOES = "public.revisoes"
+TABELA_EVENTOS = "public.eventos"
+VIEW_PREDICAO_ATUAL = "public.predicao_atual"
+TABELA_CAIXA_ESPELHO = "caixa.caixa_espelho"
+TABELA_CAIXA_SINCRONIZACOES = "caixa.sincronizacoes"
+TABELA_CAIXA_RESUMO = "caixa.caixa_resumo"
+VIEW_CAIXA_STATUS = "caixa.caixa_status"
+VIEW_METRICAS_LOOKER = "caixa.vw_metricas_triagem_looker"
+
+ORIGENS_ESPELHO_VALIDAS: tuple[str, ...] = (
+    "SYNC",
+    "CARONA",
+    "CONFERENCIA",
+    "ESCRITA_MCP",
+    "ESCRITA_PIPELINE",
+)
+TIPOS_EVENTO_VALIDOS: tuple[str, ...] = (
+    "LISTOU_CAIXA",
+    "ABRIU_PROCESSO",
+    "VIU_DOCUMENTO",
+    "REVISOU",
+    "NEGADO",
+    "DISTRIBUIDO",
+    "REDISTRIBUIDO",
+    "HOMOLOGADO",
+)
+CLASSES_HITL_VERDE_PADRAO: frozenset[str] = frozenset(
+    {
+        "citran",
+        "erro_captura_imagem",
+        "nao_indicacao_condutor",
+    }
+)
+CLASSES_AUTO_PARECER_PADRAO: frozenset[str] = frozenset(
+    {
+        "hipotese_esgotada",
+        "prescricao",
+    }
+)
 
 
 # ==============================================================================
@@ -99,7 +140,14 @@ LIMIAR_FAIXA_AMARELA_PISO: float = 0.50
 LIMIAR_DISPERSAO_COT_MAX: float = float(obter_env("LIMIAR_DISPERSAO_COT_MAX", "0.50") or "0.50")
 MAX_PAGINAS_PDF: int = int(obter_env("MAX_PAGINAS_PDF_SMART_WINDOW", "20") or "20")
 MAX_WORKERS_PIPELINE: int = int(obter_env("MAX_WORKERS_PIPELINE", "10") or "10")
-MAX_DOWNLOADS_SEI_SIMULTANEOS: int = int(obter_env("MAX_DOWNLOADS_SEI_SIMULTANEOS", "4") or "4")
+MAX_DOWNLOADS_SEI_SIMULTANEOS: int = int(obter_env("MAX_DOWNLOADS_SEI_SIMULTANEOS", "2") or "2")
+MAX_RPS_SOAP_PADRAO: float = float(obter_env("SEI_SOAP_MAX_RPS", "2.0") or "2.0")
+NIVEL_ACESSO_PARECER_PADRAO: str = (
+    obter_env("HOMOLOGAR_NIVEL_ACESSO") or obter_env("NIVEL_ACESSO_PARECER") or "1"
+).strip()
+HIPOTESE_LEGAL_PARECER_PADRAO: str = (
+    obter_env("HOMOLOGAR_HIPOTESE_LEGAL") or obter_env("HIPOTESE_LEGAL_PARECER") or "4"
+).strip()
 
 BETA_CONSENSO: float = 1.5
 BETA_DIVERGENCIA: float = 2.0
