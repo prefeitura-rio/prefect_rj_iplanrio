@@ -30,7 +30,9 @@ class TemplateConstants(Enum):
     QUERY_PROCESSOR_NAME = ""
 
     # Configurações de dataset
-    DATASET_ID = "brutos_wetalkie"
+    # Dataset dos logs de disparo (disparos_efetuados, disparos_bloqueados). Os
+    # deployments já passam brutos_salesforce; este é o padrão quando não passam
+    DATASET_ID = "brutos_salesforce"
     TABLE_ID = "disparos_efetuados"
     # Log de quem saiu do disparo pelo bloqueio de contatos (utils/bloqueio.py); vai
     # para o mesmo dataset_id do log de disparos
