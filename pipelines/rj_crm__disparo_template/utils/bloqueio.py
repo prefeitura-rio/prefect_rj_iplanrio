@@ -7,12 +7,15 @@ aplicação: o telefone bloqueado dá lugar ao próximo número permitido da lis
 'others', e a pessoa só sai do disparo quando não sobra nenhum.
 """
 
+import json
 import re
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 from prefect import task  # pylint: disable=E0611, E0401
+from pytz import timezone
 
 from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.tasks import download_data_from_bigquery  # pylint: disable=E0611, E0401
@@ -24,6 +27,7 @@ PRIORIDADE_MOTIVO = {"optout": 0, "nao_pertence": 1, "quarentena": 2}
 QUARENTENA_CODIGOS_PADRAO = ["131026"]
 
 COLUNAS_RETIRADOS = [
+    "linha_indice",
     "cpf",
     "telefone",
     "motivo",
@@ -31,6 +35,22 @@ COLUNAS_RETIRADOS = [
     "telefone_principal_indicador",
     "cpf_sem_disparo",
 ]
+
+# Colunas do log disparos_bloqueados, na ordem. As quatro primeiras e `data` seguem o
+# log disparos_efetuados (create_log_df), para o raw montar o mesmo id_disparo_iplan.
+COLUNAS_LOG_BLOQUEADOS = [
+    "dispatch_date",
+    "campaign_name",
+    "SubscriberKey",
+    "telefone",
+    "data",
+    "motivo",
+    "bloqueio_datahora",
+    "telefone_principal_indicador",
+]
+
+# Colunas fixas do log de disparos: não entram no JSON de `data` (ver create_log_df)
+_COLUNAS_FIXAS_LOG = {"dispatch_date", "campaign_name", "SubscriberKey", "telefone"}
 
 _CODIGO_VALIDO = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -159,7 +179,7 @@ def aplicar_bloqueios(df: pd.DataFrame, bloqueados: pd.DataFrame) -> Tuple[pd.Da
     tem_others = "others" in df.columns
     linhas: List[Dict[str, Any]] = []
     retirados: List[Dict[str, Any]] = []
-    for linha in df.to_dict("records"):
+    for indice, linha in enumerate(df.to_dict("records")):
         cpf = _cpf_canonico(linha.get("cpf"))
         candidatos = _candidatos(linha, tem_others)
 
@@ -174,6 +194,7 @@ def aplicar_bloqueios(df: pd.DataFrame, bloqueados: pd.DataFrame) -> Tuple[pd.Da
             else:
                 retirados_linha.append(
                     {
+                        "linha_indice": indice,
                         "cpf": linha.get("cpf"),
                         "telefone": telefone,
                         "motivo": bloqueio[0],
@@ -256,3 +277,79 @@ def filter_blocked_contacts(df: pd.DataFrame, blocked_contacts_df: pd.DataFrame)
     else:
         log("🔒 Bloqueio: nenhum contato do disparo está bloqueado.")
     return filtrado, retirados
+
+
+def _valor_json(valor: Any) -> Any:
+    """Converte tipos numpy/pandas para o JSON de `data`, como o create_log_df."""
+    if hasattr(valor, "item"):
+        try:
+            return valor.item()
+        except ValueError:
+            return valor.tolist() if hasattr(valor, "tolist") else list(valor)
+    return valor
+
+
+def montar_log_bloqueados(
+    df: pd.DataFrame,
+    retirados: pd.DataFrame,
+    campaign_name: str,
+    dispatch_date: str,
+) -> pd.DataFrame:
+    """
+    Monta o log disparos_bloqueados: só as pessoas que saíram do disparo.
+
+    Uma linha por número bloqueado de cada pessoa sem nenhum número permitido. Quem
+    foi redirecionado para outro número não entra. `data` é o JSON das colunas da
+    linha de origem, montado como no log disparos_efetuados (create_log_df), com cpf
+    no papel de SubscriberKey.
+
+    :param df: DataFrame do disparo antes do bloqueio (a mesma ordem de linhas que
+        aplicar_bloqueios recebeu).
+    :param retirados: Segundo retorno de aplicar_bloqueios.
+    :param campaign_name: Nome da campanha.
+    :param dispatch_date: Horário da execução, 'YYYY-MM-DD HH:MM:SS' (São Paulo).
+    :returns: DataFrame nas colunas de COLUNAS_LOG_BLOQUEADOS (vazio se ninguém saiu).
+    """
+    if retirados is None or retirados.empty or not retirados["cpf_sem_disparo"].any():
+        return pd.DataFrame(columns=COLUNAS_LOG_BLOQUEADOS)
+
+    linhas = df.to_dict("records")
+    registros = []
+    for r in retirados[retirados["cpf_sem_disparo"]].to_dict("records"):
+        origem = {("SubscriberKey" if k == "cpf" else k): v for k, v in linhas[r["linha_indice"]].items()}
+        data = {k: _valor_json(v) for k, v in origem.items() if k not in _COLUNAS_FIXAS_LOG}
+        bloqueio_datahora = r["bloqueio_datahora"]
+        registros.append(
+            {
+                "dispatch_date": dispatch_date,
+                "campaign_name": campaign_name,
+                "SubscriberKey": str(origem.get("SubscriberKey")),
+                "telefone": r["telefone"],
+                "data": json.dumps(data, ensure_ascii=False, default=str),
+                "motivo": r["motivo"],
+                "bloqueio_datahora": None if bloqueio_datahora is None or pd.isna(bloqueio_datahora)
+                else str(bloqueio_datahora),
+                "telefone_principal_indicador": bool(r["telefone_principal_indicador"]),
+            }
+        )
+    return pd.DataFrame(registros, columns=COLUNAS_LOG_BLOQUEADOS)
+
+
+@task
+def create_blocked_log_df(
+    df: pd.DataFrame,
+    removed_contacts_df: pd.DataFrame,
+    campaign_name: str,
+) -> pd.DataFrame:
+    """
+    Monta o log disparos_bloqueados da execução (ver montar_log_bloqueados).
+
+    :param df: DataFrame do disparo antes do bloqueio.
+    :param removed_contacts_df: Telefones retirados pelo filter_blocked_contacts.
+    :param campaign_name: Nome da campanha.
+    :returns: DataFrame do log; vazio se nenhuma pessoa saiu do disparo.
+    """
+    dispatch_date = datetime.now(timezone("America/Sao_Paulo")).strftime("%Y-%m-%d %H:%M:%S")
+    log_df = montar_log_bloqueados(df, removed_contacts_df, campaign_name, dispatch_date)
+    log(f"Log de bloqueados: {len(log_df)} linha(s), {log_df['SubscriberKey'].nunique()} pessoa(s) sem disparo.")
+    return log_df

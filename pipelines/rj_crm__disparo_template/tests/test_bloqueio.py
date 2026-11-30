@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
 """Bloqueio de contatos antes do disparo: opt-out, não pertence e quarentena."""
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
+from prefect.logging import disable_run_logger
 
 from pipelines.rj_crm__disparo_template.utils.bloqueio import (
+    COLUNAS_LOG_BLOQUEADOS,
     aplicar_bloqueios,
+    montar_log_bloqueados,
     montar_parametros_quarentena,
 )
+from pipelines.rj_crm__disparo_template.utils.dispatch import create_log_df
 
 DATA = pd.Timestamp("2026-11-30 10:00:00", tz="UTC")
 
@@ -151,3 +157,74 @@ def test_parametros_da_quarentena():
 def test_parametros_invalidos_da_quarentena(dias, codigos):
     with pytest.raises(ValueError, match="quarantine_"):
         montar_parametros_quarentena(True, dias, codigos)
+
+
+def _log(df, bloqueados):
+    _, retirados = aplicar_bloqueios(df, bloqueados)
+    return montar_log_bloqueados(df, retirados, "campanha_x", "2026-11-30 10:00:00")
+
+
+def test_log_so_tem_quem_saiu_do_disparo():
+    df = _disparo(
+        ("111", "5521900000001", ["5521900000002"]),  # redirecionada para o 0002
+        ("222", "5521900000003", []),  # sai do disparo
+    )
+    log_df = _log(df, _bloqueados(("5521900000001", None, "optout"), ("5521900000003", None, "quarentena")))
+
+    colunas = ["SubscriberKey", "telefone", "motivo", "telefone_principal_indicador"]
+    assert log_df[colunas].to_dict("records") == [
+        {
+            "SubscriberKey": "222",
+            "telefone": "5521900000003",
+            "motivo": "quarentena",
+            "telefone_principal_indicador": True,
+        }
+    ]
+    assert list(log_df.columns) == COLUNAS_LOG_BLOQUEADOS
+
+
+def test_log_tem_uma_linha_por_numero_bloqueado_da_pessoa():
+    df = _disparo(("111", "5521900000001", ["5521900000002"]))
+    log_df = _log(df, _bloqueados(("5521900000001", None, "optout"), ("5521900000002", None, "quarentena")))
+
+    assert log_df[["telefone", "motivo", "telefone_principal_indicador"]].to_dict("records") == [
+        {"telefone": "5521900000001", "motivo": "optout", "telefone_principal_indicador": True},
+        {"telefone": "5521900000002", "motivo": "quarentena", "telefone_principal_indicador": False},
+    ]
+
+
+def test_log_guarda_o_data_de_cada_linha_da_mesma_pessoa():
+    # duas candidaturas do mesmo cpf no mesmo disparo
+    df = pd.DataFrame(
+        [
+            {"cpf": "111", "telefone": "5521900000001", "id_candidatura": "a", "LOCALE": "BR"},
+            {"cpf": "111", "telefone": "5521900000001", "id_candidatura": "b", "LOCALE": "BR"},
+        ]
+    )
+    log_df = _log(df, _bloqueados(("5521900000001", None, "optout")))
+
+    assert [json.loads(d)["id_candidatura"] for d in log_df["data"]] == ["a", "b"]
+
+
+def test_log_data_igual_ao_do_log_de_disparos():
+    df = pd.DataFrame(
+        [{"cpf": "11122233344", "telefone": "5521900000001", "nome": "Ana", "valor": np.int64(3), "LOCALE": "BR"}]
+    )
+    log_df = _log(df, _bloqueados(("5521900000001", None, "optout")))
+    with disable_run_logger():
+        esperado = create_log_df.fn(
+            df=df.rename(columns={"cpf": "SubscriberKey"}),
+            dispatch_date="2026-11-30 10:00:00",
+            campaign_name="campanha_x",
+        )
+
+    assert log_df["data"].tolist() == esperado["data"].tolist()
+    assert log_df["SubscriberKey"].tolist() == esperado["SubscriberKey"].tolist()
+
+
+def test_log_vazio_quando_ninguem_sai():
+    df = _disparo(("111", "5521900000001", ["5521900000002"]))
+    log_df = _log(df, _bloqueados(("5521900000001", None, "optout")))
+
+    assert log_df.empty
+    assert list(log_df.columns) == COLUNAS_LOG_BLOQUEADOS

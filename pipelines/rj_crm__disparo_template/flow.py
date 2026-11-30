@@ -44,6 +44,7 @@ from pipelines.rj_crm__disparo_template.utils.dispatch import (
 )
 # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.bloqueio import (
+    create_blocked_log_df,
     filter_blocked_contacts,
     get_blocked_contacts,
 )
@@ -303,8 +304,34 @@ def rj_crm__disparo_template_sf(
         quarantine_days=quarantine_days,
         quarantine_failure_codes=quarantine_failure_codes,
     )
+    df_before_block = df
     df, removed_contacts_df = filter_blocked_contacts(df=df, blocked_contacts_df=blocked_contacts_df)
     print(f"[DEBUG] Telefones retirados pelo bloqueio:\n{removed_contacts_df.head(10).to_dict('records')}") if debug else None
+
+    # Log de quem saiu do disparo (só pessoas sem nenhum número permitido), no mesmo
+    # caminho do log de disparos: CSV particionado no GCS e tabela externa em
+    # <dataset_id>_staging.disparos_bloqueados
+    if not test_mode:
+        blocked_log_df = create_blocked_log_df(
+            df=df_before_block,
+            removed_contacts_df=removed_contacts_df,
+            campaign_name=campaign_name,
+        )
+        if not blocked_log_df.empty:
+            blocked_partitions_path = create_date_partitions(
+                dataframe=blocked_log_df,
+                partition_column="dispatch_date",
+                file_format="csv",
+                root_folder="./data_blocked/",
+            )
+            create_table_and_upload_to_gcs_task(
+                data_path=blocked_partitions_path,
+                dataset_id=dataset_id,
+                table_id=TemplateConstants.BLOCKED_TABLE_ID.value,
+                dump_mode=dump_mode,
+                biglake_table=False,
+            )
+
     if df.empty:
         send_dispatch_no_destinations_found(campaign_name, test_mode)
         return
