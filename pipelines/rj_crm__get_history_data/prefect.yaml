@@ -52,12 +52,13 @@ deployments:
         image_pull_policy: Always
         # OOMKilled em 30/11/2026 (OPS-522): o pod subia sem resources (BestEffort, sem reserva no nó) e a
         # extração (~1,9M registros em 51 DEs) fica toda em memória até o load no BigQuery. Medido com
-        # dados sintéticos do mesmo volume, o pico de RSS é ~6 GiB.
+        # dados sintéticos do mesmo volume, o pico de RSS é de ~6,4 GiB com 10 campos por registro e
+        # ~10 GiB com 20.
         resources:
           requests:
             memory: 8Gi
           limits:
-            memory: 12Gi
+            memory: 16Gi
     schedules:
       - cron: "0 * * * *"
         timezone: America/Sao_Paulo
