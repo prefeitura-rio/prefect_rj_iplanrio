@@ -1,3 +1,5 @@
+# ruff: noqa: PLR2004
+
 from typing import final
 
 import pymupdf as fitz

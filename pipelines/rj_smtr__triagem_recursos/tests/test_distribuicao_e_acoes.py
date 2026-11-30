@@ -1,0 +1,1232 @@
+"""Testes da Fase 3: distribuição justa em 6 jaristas, marcadores, gating e executor idempotente."""
+
+# ruff: noqa: PLR2004
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+import psycopg2
+import pytest
+from psycopg2 import sql
+
+from pipelines.rj_smtr__triagem_recursos.constants import (
+    CLASSES_AUTO_PARECER_PADRAO,
+    resolver_banco_url,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei import (
+    MAPA_ACAO_POR_CLASSE,
+    MAPA_CLASSE_ENCAMINHAMENTO,
+    MODO_ACAO_AUTO_PARECER,
+    MODO_ACAO_SOMENTE_JULGAR,
+    ConfigAcoesSEI,
+    decidir_acao_processo,
+    executar_acoes_plano_sei,
+    resolver_marcador_unico,
+    resolver_modelo_documento,
+    resolver_protocolo_modelo,
+    resolver_serie_parecer,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
+    CargaJarista,
+    ObservacaoEspelho,
+    listar_falhas_parciais_pipeline,
+    listar_processos_prontos_para_distribuir,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.distribuicao import (
+    BUCKET_AMARELA,
+    BUCKET_HITL_VERDE,
+    BUCKET_VERDE_AUTO,
+    BUCKET_VERMELHA,
+    CandidatoDistribuicao,
+    EstadoCargaJarista,
+    classificar_bucket_carga,
+    propor_distribuicao_equitativa,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.sei_client import ParecerInput
+from pipelines.rj_smtr__triagem_recursos.helpers.sei_soap import (
+    AndamentoMarcadorSEI,
+    DefinicaoMarcadorInput,
+    DocumentoCriadoSEI,
+    MarcadorUnidadeSEI,
+    ProcedimentoSoapSEI,
+    RateLimiter,
+    SeiSoapFaultError,
+    SeiSoapIndisponivel,
+    SerieDocumentoSEI,
+    UsuarioUnidadeSEI,
+)
+from pipelines.rj_smtr__triagem_recursos.scripts.migrar_banco_local import (
+    DIR_MIGRACOES_MCP_PADRAO,
+    DIR_MIGRACOES_PIPELINE_PADRAO,
+    aplicar_migracoes,
+)
+
+# ==============================================================================
+# FIXTURES AUXILIARES EM MEMÓRIA (SEI INSTRUMENTADO + REPOSITÓRIO DE EVENTOS)
+# ==============================================================================
+
+USUARIOS_6_JARI: list[UsuarioUnidadeSEI] = [
+    UsuarioUnidadeSEI(id_usuario="1001", sigla="joao", nome="João Machado"),
+    UsuarioUnidadeSEI(id_usuario="1002", sigla="leandro", nome="Leandro Silva"),
+    UsuarioUnidadeSEI(id_usuario="1003", sigla="priscila", nome="Priscila Costa"),
+    UsuarioUnidadeSEI(id_usuario="1004", sigla="tatiane", nome="Tatiane Carrilho"),
+    UsuarioUnidadeSEI(id_usuario="1005", sigla="jair", nome="Jair Oliveira"),
+    UsuarioUnidadeSEI(id_usuario="1006", sigla="carlos", nome="Carlos Relator"),
+]
+
+
+def _construir_catalogo_marcadores() -> list[MarcadorUnidadeSEI]:
+    prefixos = ("JOAO", "LEANDRO", "PRISCILA", "TATIANE", "JAIR", "CARLOS")
+    sufixos = (
+        "JULGAR",
+        "JULGADOS",
+        "GIT - PRESCRIÇÃO",
+        "GIT",
+        "ABRIR PROCESSO CITRAN",
+        "ABRIR PROCESSO RADAR",
+    )
+    lista: list[MarcadorUnidadeSEI] = []
+    seq = 100
+    for pref in prefixos:
+        for suf in sufixos:
+            seq += 1
+            lista.append(MarcadorUnidadeSEI(id_marcador=str(seq), nome=f"{pref} - {suf}", ativo=True))
+    lista.append(MarcadorUnidadeSEI(id_marcador="999", nome="JOAO - LEGADO INATIVO", ativo=False))
+    return lista
+
+
+MAPA_MODELOS_6_JARI: dict[str, Any] = {
+    "joao": {
+        "publicar_intempestivo": "0304913",
+        "encaminhar_git": {"prescricao": "0304742", "padrao": "0305050"},
+        "abrir_processo_citran": "0304353",
+        "abrir_processo": "0304197",
+    },
+    "leandro": {
+        "publicar_intempestivo": "0305101",
+        "encaminhar_git": {"prescricao": "0305102", "padrao": "0305103"},
+    },
+    "priscila": {
+        "publicar_intempestivo": "0305201",
+        "encaminhar_git": {"prescricao": "0305202", "padrao": "0305203"},
+    },
+    "tatiane": {
+        "publicar_intempestivo": "0307100",
+        "encaminhar_git": {"prescricao": "0307161", "padrao": "0307162"},
+    },
+    "jair": {
+        "publicar_intempestivo": "0304976",
+        "encaminhar_git": {"prescricao": "0304977", "padrao": "0304978"},
+    },
+    "carlos": {
+        "publicar_intempestivo": "0308001",
+        "encaminhar_git": {"prescricao": "0308002", "padrao": "0308003"},
+    },
+}
+
+
+@dataclass
+class _EstadoProcFake:
+    id_procedimento: str
+    protocolo: str
+    nivel_acesso: str = "publico"
+    aberto_na_unidade: bool = True
+    atribuido_id: str | None = None
+    atribuido_sigla: str | None = None
+    atribuido_nome: str | None = None
+    andamentos: list[AndamentoMarcadorSEI] = field(default_factory=list)
+    documentos: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _ClienteSeiFakeInstrumentado:
+    """Fake síncrono de ``SeiHybridClient`` com contagem de chamadas e injeção de falha por etapa."""
+
+    def __init__(
+        self,
+        processos: list[_EstadoProcFake],
+        *,
+        marcadores: list[MarcadorUnidadeSEI] | None = None,
+        usuarios: list[UsuarioUnidadeSEI] | None = None,
+        series: list[SerieDocumentoSEI] | None = None,
+    ) -> None:
+        self.modo_parecer = "rest_modelo"
+        self._usuarios = list(usuarios if usuarios is not None else USUARIOS_6_JARI)
+        self._marcadores = list(marcadores if marcadores is not None else _construir_catalogo_marcadores())
+        self._series = list(
+            series
+            if series is not None
+            else [
+                SerieDocumentoSEI(id_serie="414", nome="Parecer", aplicabilidade="T"),
+                SerieDocumentoSEI(id_serie="380", nome="Anexo", aplicabilidade="E"),
+            ]
+        )
+        self._por_protocolo = {p.protocolo: p for p in processos}
+        self._por_id = {p.id_procedimento: p for p in processos}
+        self._seq_doc = 600000
+        self.falhar_em_marcador: set[str] = set()
+        self.falhar_em_parecer: set[str] = set()
+        self.chamadas_atribuir: list[tuple[str, str]] = []
+        self.chamadas_parecer: list[ParecerInput] = []
+        self.chamadas_marcador: list[DefinicaoMarcadorInput] = []
+
+    def listar_usuarios_unidade(self) -> list[UsuarioUnidadeSEI]:
+        return list(self._usuarios)
+
+    def listar_marcadores_unidade(self) -> list[MarcadorUnidadeSEI]:
+        return list(self._marcadores)
+
+    def listar_series_documento(self) -> list[SerieDocumentoSEI]:
+        return list(self._series)
+
+    def consultar_procedimento_soap(self, protocolo: str) -> ProcedimentoSoapSEI:
+        p = self._por_protocolo[protocolo]
+        return ProcedimentoSoapSEI(
+            id_procedimento=p.id_procedimento,
+            protocolo=p.protocolo,
+            nivel_acesso=p.nivel_acesso,
+            aberto_na_unidade=p.aberto_na_unidade,
+            atribuido_id=p.atribuido_id,
+            atribuido_sigla=p.atribuido_sigla,
+            atribuido_nome=p.atribuido_nome,
+        )
+
+    def listar_andamentos_marcadores(self, protocolo: str) -> list[AndamentoMarcadorSEI]:
+        return list(self._por_protocolo[protocolo].andamentos)
+
+    def listar_documentos_processo(
+        self,
+        id_procedimento: str | int,
+        *,
+        persistir_db_url: str | None = None,
+        processo_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _ = (persistir_db_url, processo_id)
+        return list(self._por_id[str(id_procedimento)].documentos)
+
+    def atribuir_processo(self, protocolo: str, id_usuario: str, *, reabrir: bool = False) -> bool:
+        _ = reabrir
+        self.chamadas_atribuir.append((protocolo, id_usuario))
+        p = self._por_protocolo[protocolo]
+        u = next(x for x in self._usuarios if x.id_usuario == id_usuario)
+        p.atribuido_id = u.id_usuario
+        p.atribuido_sigla = u.sigla
+        p.atribuido_nome = u.nome
+        return True
+
+    def criar_parecer(self, parecer: ParecerInput, *, modo_parecer: str | None = None) -> DocumentoCriadoSEI:
+        self.chamadas_parecer.append(parecer)
+        if parecer.protocolo_procedimento in self.falhar_em_parecer:
+            raise RuntimeError("Falha simulada na criação de parecer")
+        self._seq_doc += 1
+        id_doc = str(self._seq_doc)
+        proto_doc = f"0{self._seq_doc}"
+        p = self._por_id[parecer.id_procedimento]
+        p.documentos.append(
+            {
+                "id_documento_sei": id_doc,
+                "protocolo_formatado": proto_doc,
+                "tipo": "Parecer",
+                "cancelado": False,
+            }
+        )
+        return DocumentoCriadoSEI(
+            id_documento=id_doc,
+            protocolo_formatado=proto_doc,
+            via=modo_parecer or self.modo_parecer,
+        )
+
+    def definir_marcadores(self, definicoes: list[DefinicaoMarcadorInput]) -> bool:
+        for item in definicoes:
+            self.chamadas_marcador.append(item)
+            if item.protocolo_procedimento in self.falhar_em_marcador:
+                raise SeiSoapIndisponivel(f"Timeout simulado ao marcar {item.protocolo_procedimento}")
+            p = self._por_protocolo[item.protocolo_procedimento]
+            m = next(x for x in self._marcadores if x.id_marcador == item.id_marcador)
+            p.andamentos.insert(
+                0,
+                AndamentoMarcadorSEI(
+                    id_andamento_marcador=f"and-{len(p.andamentos) + 1}",
+                    id_marcador=m.id_marcador,
+                    nome_marcador=m.nome,
+                    texto=item.texto,
+                    ativo=True,
+                ),
+            )
+        return True
+
+
+class _RepositorioMemoriaAcoes:
+    """Repositório append-only em memória com mesma semântica de ``db_repository.py``."""
+
+    def __init__(self) -> None:
+        self.eventos: list[dict[str, Any]] = []
+        self.espelho: dict[str, ObservacaoEspelho] = {}
+
+    def consultar_eventos(self, processo_ids: list[str]) -> dict[str, dict[str, Any]]:
+        saida: dict[str, dict[str, Any]] = {
+            pid: {
+                "ja_homologado_completo": False,
+                "ja_distribuido": False,
+                "ja_revisado": False,
+                "ultimo_homologado": None,
+                "ultimo_distribuido": None,
+                "eventos": [],
+            }
+            for pid in processo_ids
+        }
+        for ev in reversed(self.eventos):
+            pid = ev["processo_id"]
+            if pid not in saida:
+                continue
+            slot = saida[pid]
+            slot["eventos"].append(ev)
+            tipo = ev["tipo"]
+            det = ev["detalhes"]
+            if tipo == "HOMOLOGADO":
+                if slot["ultimo_homologado"] is None:
+                    slot["ultimo_homologado"] = det
+                if det.get("estado") == "completo":
+                    slot["ja_homologado_completo"] = True
+            elif tipo in ("DISTRIBUIDO", "REDISTRIBUIDO"):
+                slot["ja_distribuido"] = True
+                if slot["ultimo_distribuido"] is None:
+                    slot["ultimo_distribuido"] = det
+            elif tipo == "REVISOU":
+                slot["ja_revisado"] = True
+        return saida
+
+    def registrar_evento(
+        self,
+        *,
+        processo_id: str | None,
+        usuario_sei: str,
+        tipo: str,
+        detalhes: dict[str, Any],
+    ) -> dict[str, Any]:
+        ev_id = str(uuid.uuid4())
+        agora = datetime.now(timezone.utc)
+        self.eventos.append(
+            {
+                "evento_id": ev_id,
+                "processo_id": processo_id,
+                "usuario_sei": usuario_sei,
+                "tipo": tipo,
+                "detalhes": dict(detalhes),
+                "criado_em": agora,
+            }
+        )
+        return {"evento_id": ev_id, "criado_em": agora}
+
+    def upsert_espelho(self, observacoes: list[ObservacaoEspelho]) -> int:
+        for obs in observacoes:
+            atual = self.espelho.get(obs.processo_id)
+            if atual is None or obs.observado_em >= atual.observado_em:
+                self.espelho[obs.processo_id] = obs
+        return len(observacoes)
+
+
+# ==============================================================================
+# 1. DISTRIBUIÇÃO JUSTA ENTRE 6 JARISTAS (CARGAS DESIGUAIS, 15% E 25% HITL)
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("pct_hitl", "total_lote"),
+    [
+        pytest.param(0.15, 180, id="lote_15pct_hitl"),
+        pytest.param(0.25, 180, id="lote_25pct_hitl"),
+    ],
+)
+def test_distribuicao_justa_6_jaristas_cargas_desiguais_e_determinismo(
+    pct_hitl: float,
+    total_lote: int,
+) -> None:
+    """Garante max - min <= 1 em HITL, total e buckets, além de determinismo absoluto."""
+    jaristas = [
+        EstadoCargaJarista(
+            "joao", "1001", "João Machado", por_faixa={"VERDE": 14, "AMARELA": 3, "VERMELHA": 1},
+            total_aberto=18, hitl_pendente=6,
+        ),
+        EstadoCargaJarista(
+            "leandro", "1002", "Leandro Silva", por_faixa={"VERDE": 8, "AMARELA": 1, "VERMELHA": 1},
+            total_aberto=10, hitl_pendente=3,
+        ),
+        EstadoCargaJarista(
+            "priscila", "1003", "Priscila Costa", por_faixa={"VERDE": 4, "AMARELA": 1},
+            total_aberto=5, hitl_pendente=1,
+        ),
+        EstadoCargaJarista(
+            "tatiane", "1004", "Tatiane Carrilho", por_faixa={"VERDE": 9, "AMARELA": 2, "VERMELHA": 1},
+            total_aberto=12, hitl_pendente=4,
+        ),
+        EstadoCargaJarista("jair", "1005", "Jair Oliveira", por_faixa={}, total_aberto=0, hitl_pendente=0),
+        EstadoCargaJarista.de_carga_db(
+            CargaJarista(
+                login="carlos", por_faixa={"VERDE": 5, "AMARELA": 1, "VERMELHA": 1},
+                total_aberto=7, hitl_pendente=2,
+            ),
+            id_usuario="1006",
+            nome="Carlos Relator",
+        ),
+    ]
+
+    qtd_hitl = round(total_lote * pct_hitl)
+    qtd_auto = total_lote - qtd_hitl
+    base_data = date(2026, 1, 1)
+    elegiveis: list[CandidatoDistribuicao] = []
+
+    for i in range(qtd_auto):
+        classe = "hipotese_esgotada" if i % 5 != 0 else "prescricao"
+        enc = "publicar_intempestivo" if classe == "hipotese_esgotada" else "encaminhar_git"
+        elegiveis.append(
+            CandidatoDistribuicao(
+                processo_id=f"auto-{i:04d}",
+                numero_processo_sei=f"000351.{i + 1:06d}/2026-00",
+                id_procedimento_sei=str(20000 + i),
+                faixa_operacional="VERDE",
+                classe_predita=classe,
+                encaminhamento=enc,
+                data_autuacao=base_data + timedelta(days=i % 45),
+            )
+        )
+
+    hitl_tipos = [
+        ("VERDE", "citran", "abrir_processo_citran"),
+        ("VERDE", "erro_captura_imagem", "abrir_processo"),
+        ("AMARELA", "hipotese_esgotada", "publicar_intempestivo"),
+        ("VERMELHA", "nao_indicacao_condutor", "analise_manual"),
+    ]
+    for i in range(qtd_hitl):
+        faixa, classe, enc = hitl_tipos[i % len(hitl_tipos)]
+        elegiveis.append(
+            CandidatoDistribuicao(
+                processo_id=f"hitl-{i:04d}",
+                numero_processo_sei=f"000351.{50000 + i:06d}/2026-99",
+                id_procedimento_sei=str(50000 + i),
+                faixa_operacional=faixa,
+                classe_predita=classe,
+                encaminhamento=enc,
+                data_autuacao=base_data + timedelta(days=i % 30),
+            )
+        )
+
+    plano_1 = propor_distribuicao_equitativa(elegiveis, jaristas)
+    plano_2 = propor_distribuicao_equitativa(list(reversed(elegiveis)), list(reversed(jaristas)))
+
+    assert plano_1 == plano_2
+    assert plano_1.total_elegiveis == total_lote
+    assert plano_1.total_alocados == total_lote
+    assert plano_1.nao_alocados == 0
+
+    # Antes havia forte assimetria; depois, diferença máxima <= 1 tanto em HITL quanto no total!
+    assert plano_1.equilibrio_antes.hitl.diferenca == 6
+    assert plano_1.equilibrio_antes.total.diferenca == 18
+    assert plano_1.equilibrio_depois.hitl.diferenca <= 1
+    assert plano_1.equilibrio_depois.total.diferenca <= 1
+
+    # Todos os buckets ficaram equilibrados (<= 1)
+    for bucket in (BUCKET_VERDE_AUTO, BUCKET_HITL_VERDE, BUCKET_AMARELA, BUCKET_VERMELHA):
+        assert plano_1.equilibrio_depois.por_bucket[bucket].diferenca <= 1
+
+    # Fila de cada jarista está estritamente ordenada por antiguidade
+    for atrib in plano_1.atribuicoes:
+        datas = [p.data_autuacao for p in atrib.processos if p.data_autuacao is not None]
+        assert datas == sorted(datas)
+
+
+def test_classificacao_buckets_separa_verde_auto_de_hitl_verde() -> None:
+    """Confirma que classes Verdes fora de CLASSES_AUTO_PARECER entram em HITL_VERDE."""
+    assert classificar_bucket_carga("VERDE", "hipotese_esgotada") == BUCKET_VERDE_AUTO
+    assert classificar_bucket_carga("VERDE", "prescricao") == BUCKET_VERDE_AUTO
+    for classe_hitl in (
+        "citran",
+        "erro_captura_imagem",
+        "nao_indicacao_condutor",
+        "roubo_furto_clonagem",
+        "veiculo_especial",
+    ):
+        assert classificar_bucket_carga("VERDE", classe_hitl) == BUCKET_HITL_VERDE
+    assert classificar_bucket_carga("AMARELA", "hipotese_esgotada") == BUCKET_AMARELA
+    assert classificar_bucket_carga("VERMELHA", "prescricao") == BUCKET_VERMELHA
+
+
+# ==============================================================================
+# 2. RESOLUÇÃO DE MARCADORES (IMAGENS 1-2) E MODELOS FAVORITOS
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("usuario_idx", "sufixo", "nome_esperado"),
+    [
+        (0, "JULGADOS", "JOAO - JULGADOS"),
+        (2, "GIT - PRESCRIÇÃO", "PRISCILA - GIT - PRESCRIÇÃO"),
+        (0, "GIT", "JOAO - GIT"),
+        (0, "ABRIR PROCESSO CITRAN", "JOAO - ABRIR PROCESSO CITRAN"),
+        (1, "ABRIR PROCESSO RADAR", "LEANDRO - ABRIR PROCESSO RADAR"),
+        (3, "JULGAR", "TATIANE - JULGAR"),
+    ],
+)
+def test_resolver_marcadores_exatos_imagens_1_2(
+    usuario_idx: int,
+    sufixo: str,
+    nome_esperado: str,
+) -> None:
+    """Valida resolução exata sem acento/caixa para todos os sufixos da JARI."""
+    marcadores = _construir_catalogo_marcadores()
+    res = resolver_marcador_unico(marcadores, USUARIOS_6_JARI[usuario_idx], sufixo=sufixo)
+    assert res.ok is True
+    assert res.marcador is not None
+    assert res.marcador.nome == nome_esperado
+
+    # Garante separação estrita entre "GIT - PRESCRIÇÃO" (prescricao) e "GIT" (roubo/especial)
+    assert MAPA_ACAO_POR_CLASSE["prescricao"].sufixo_marcador == "GIT - PRESCRIÇÃO"
+    assert MAPA_ACAO_POR_CLASSE["roubo_furto_clonagem"].sufixo_marcador == "GIT"
+    assert MAPA_ACAO_POR_CLASSE["veiculo_especial"].sufixo_marcador == "GIT"
+
+
+def test_resolver_marcador_falha_explicitamente_em_ausencia_inativo_ou_ambiguidade() -> None:
+    """Nunca cria marcador nem escolhe por aproximação em caso de ausência ou ambiguidade."""
+    joao = USUARIOS_6_JARI[0]
+    marcadores_inativo = [
+        MarcadorUnidadeSEI(id_marcador="1", nome="JOAO - JULGADOS", ativo=False),
+        MarcadorUnidadeSEI(id_marcador="2", nome="JOAO - JULGADOS (ANTIGO)", ativo=True),
+    ]
+    res_ausente = resolver_marcador_unico(marcadores_inativo, joao, sufixo="JULGADOS")
+    assert res_ausente.ok is False
+    assert res_ausente.motivo == "inexistente"
+    assert len(res_ausente.candidatos) == 2
+
+    marcadores_ambiguos = [
+        MarcadorUnidadeSEI(id_marcador="10", nome="JOAO - GIT - PRESCRIÇÃO", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="11", nome="João - GIT - PRESCRICAO", ativo=True),
+    ]
+    res_ambiguo = resolver_marcador_unico(marcadores_ambiguos, joao, sufixo="GIT - PRESCRIÇÃO")
+    assert res_ambiguo.ok is False
+    assert res_ambiguo.motivo == "ambiguo"
+    assert len(res_ambiguo.candidatos) == 2
+
+    serie_ok, _ = resolver_serie_parecer([SerieDocumentoSEI(id_serie="414", nome="Parecer")])
+    assert serie_ok is not None
+    assert serie_ok.id_serie == "414"
+    serie_amb, msg_amb = resolver_serie_parecer(
+        [SerieDocumentoSEI(id_serie="1", nome="Parecer"), SerieDocumentoSEI(id_serie="2", nome="PARECER")]
+    )
+    assert serie_amb is None
+    assert "2 encontrado" in msg_amb
+
+
+def test_resolver_protocolo_modelo_preserva_zeros_a_esquerda_e_bloqueia_ausencia() -> None:
+    """Confirma leitura de HOMOLOGAR_MODELOS preservando zeros à esquerda e sem adivinhação."""
+    joao = USUARIOS_6_JARI[0]
+    tatiane = USUARIOS_6_JARI[3]
+
+    proto_intemp, err1 = resolver_protocolo_modelo(
+        MAPA_MODELOS_6_JARI,
+        joao,
+        classe_predita="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+    )
+    assert err1 == ""
+    assert proto_intemp == "0304913"
+
+    proto_presc, err2 = resolver_protocolo_modelo(
+        MAPA_MODELOS_6_JARI,
+        tatiane,
+        classe_predita="prescricao",
+        encaminhamento="encaminhar_git",
+    )
+    assert err2 == ""
+    assert proto_presc == "0307161"
+
+    proto_faltante, err3 = resolver_protocolo_modelo(
+        {"joao": {"publicar_intempestivo": "0304913"}},
+        tatiane,
+        classe_predita="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+    )
+    assert proto_faltante is None
+    assert "Sem Documento Modelo" in err3
+
+
+# ==============================================================================
+# 3. GATING DE CLASSES_AUTO_PARECER (VERDE_AUTO vs HITL_VERDE / AMARELA / VERMELHA)
+# ==============================================================================
+
+
+def test_gating_classes_auto_parecer_em_execucao_real() -> None:
+    """hipotese_esgotada e prescricao Verdes geram parecer + marcador definitivo; demais só JULGAR."""
+    assert decidir_acao_processo("VERDE", "hipotese_esgotada").modo_acao == MODO_ACAO_AUTO_PARECER
+    assert decidir_acao_processo("VERDE", "prescricao").modo_acao == MODO_ACAO_AUTO_PARECER
+    assert decidir_acao_processo("VERDE", "citran").modo_acao == MODO_ACAO_SOMENTE_JULGAR
+    assert decidir_acao_processo("VERDE", "roubo_furto_clonagem").modo_acao == MODO_ACAO_SOMENTE_JULGAR
+    assert decidir_acao_processo("AMARELA", "hipotese_esgotada").modo_acao == MODO_ACAO_SOMENTE_JULGAR
+    assert decidir_acao_processo("VERMELHA", "prescricao").modo_acao == MODO_ACAO_SOMENTE_JULGAR
+
+    # Quando roubo_furto_clonagem for habilitado explicitamente, usa GIT (e não GIT - PRESCRIÇÃO)
+    dec_roubo = decidir_acao_processo(
+        "VERDE",
+        "roubo_furto_clonagem",
+        classes_auto_parecer=CLASSES_AUTO_PARECER_PADRAO | {"roubo_furto_clonagem"},
+    )
+    assert dec_roubo.modo_acao == MODO_ACAO_AUTO_PARECER
+    assert dec_roubo.sufixo_marcador == "GIT"
+
+    candidatos = [
+        CandidatoDistribuicao(
+            "p-1", "2026-0001/JARI", "101", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 1)
+        ),
+        CandidatoDistribuicao(
+            "p-2", "2026-0002/JARI", "102", "VERDE", "prescricao", "encaminhar_git", date(2026, 1, 2)
+        ),
+        CandidatoDistribuicao(
+            "p-3", "2026-0003/JARI", "103", "VERDE", "citran", "abrir_processo_citran", date(2026, 1, 3)
+        ),
+        CandidatoDistribuicao(
+            "p-4", "2026-0004/JARI", "104", "AMARELA", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 4)
+        ),
+        CandidatoDistribuicao(
+            "p-5", "2026-0005/JARI", "105", "VERMELHA", "prescricao", "encaminhar_git", date(2026, 1, 5)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(
+        candidatos,
+        [EstadoCargaJarista("joao", "1001", "João Machado")],
+    )
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(id_procedimento=c.id_procedimento_sei, protocolo=c.numero_processo_sei) for c in candidatos]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        repositorio=repo_mem,
+    )
+
+    assert res.concluidos == 5
+    por_id = {r.processo_id: r for r in res.resultados}
+
+    assert por_id["p-1"].marcador_alvo_nome == "JOAO - JULGADOS"
+    assert por_id["p-1"].id_documento_parecer is not None
+    assert por_id["p-1"].protocolo_modelo == "0304913"
+
+    assert por_id["p-2"].marcador_alvo_nome == "JOAO - GIT - PRESCRIÇÃO"
+    assert por_id["p-2"].id_documento_parecer is not None
+    assert por_id["p-2"].protocolo_modelo == "0304742"
+
+    for pid in ("p-3", "p-4", "p-5"):
+        assert por_id[pid].modo_acao == MODO_ACAO_SOMENTE_JULGAR
+        assert por_id[pid].marcador_alvo_nome == "JOAO - JULGAR"
+        assert por_id[pid].id_documento_parecer is None
+        assert por_id[pid].etapa_parecer == "NAO_APLICAVEL"
+
+    # Exatamente 2 pareceres criados (p-1 e p-2) e 5 atribuições + 5 marcadores
+    assert len(sei_fake.chamadas_parecer) == 2
+    assert len(sei_fake.chamadas_atribuir) == 5
+    assert len(sei_fake.chamadas_marcador) == 5
+
+
+# ==============================================================================
+# 4. IDEMPOTÊNCIA E RECUPERAÇÃO DE FALHA PARCIAL NA ETAPA 3 (SEM DUPLICAR PARECER)
+# ==============================================================================
+
+
+def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_parecer() -> None:
+    """Simula falha na Etapa 3 após Etapas 1 e 2; na retomada, aplica apenas o marcador pendente."""
+    cand = CandidatoDistribuicao(
+        processo_id=str(uuid.uuid4()),
+        numero_processo_sei="2026-0100/JARI",
+        id_procedimento_sei="90100",
+        faixa_operacional="VERDE",
+        classe_predita="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        data_autuacao=date(2026, 2, 1),
+    )
+    plano = propor_distribuicao_equitativa([cand], [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado([_EstadoProcFake(id_procedimento="90100", protocolo="2026-0100/JARI")])
+    sei_fake.falhar_em_marcador.add("2026-0100/JARI")
+    repo_mem = _RepositorioMemoriaAcoes()
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+
+    # Rodada 1: Etapas 1 e 2 passam, Etapa 3 (marcador) falha com timeout
+    res1 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
+    assert res1.falhas_parciais == 1
+    r1 = res1.resultados[0]
+    assert r1.status == "FALHA_PARCIAL"
+    assert r1.etapa_falha == "marcador"
+    assert r1.etapa_atribuicao == "EXECUTADA"
+    assert r1.etapa_parecer == "EXECUTADA"
+    assert r1.etapa_marcador == "FALHOU"
+    assert r1.id_documento_parecer is not None
+    doc_criado_r1 = r1.id_documento_parecer
+    assert len(sei_fake.chamadas_atribuir) == 1
+    assert len(sei_fake.chamadas_parecer) == 1
+    assert len(sei_fake.chamadas_marcador) == 1
+
+    # Rodada 2 (retomada): Etapa 3 volta a responder -> Etapas 1 e 2 NÃO são repetidas!
+    sei_fake.falhar_em_marcador.clear()
+    res2 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
+    assert res2.concluidos == 1
+    r2 = res2.resultados[0]
+    assert r2.status == "CONCLUIDO"
+    assert r2.etapa_atribuicao == "REAPROVEITADA"
+    assert r2.etapa_parecer == "REAPROVEITADA"
+    assert r2.etapa_marcador == "EXECUTADA"
+    assert r2.id_documento_parecer == doc_criado_r1
+    assert len(sei_fake.chamadas_atribuir) == 1  # ZERO chamadas extras na Etapa 1
+    assert len(sei_fake.chamadas_parecer) == 1   # ZERO chamadas extras na Etapa 2
+    assert len(sei_fake.chamadas_marcador) == 2  # Apenas 1 nova tentativa de marcador
+
+    # Rodada 3 (reexecução após completo): idempotência total -> ZERO novas escritas no SEI
+    res3 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
+    assert res3.ignorados_guardrail == 1
+    assert res3.resultados[0].motivo == "ja_homologado"
+    assert len(sei_fake.chamadas_atribuir) == 1
+    assert len(sei_fake.chamadas_parecer) == 1
+    assert len(sei_fake.chamadas_marcador) == 2
+
+
+# ==============================================================================
+# 5. GUARDRAILS ANTI-SOBRESCRITA HUMANA, SIGILO E DRY-RUN
+# ==============================================================================
+
+
+def test_guardrails_anti_sobrescrita_humana_e_sigilo_abortam_sem_mutacao() -> None:
+    """Processos sigilosos ou já atribuídos/marcados/com parecer humano não sofrem escrita no SEI."""
+    candidatos = [
+        CandidatoDistribuicao(
+            "p-sig", "2026-0201/JARI", "201", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 1)
+        ),
+        CandidatoDistribuicao(
+            "p-atrib", "2026-0202/JARI", "202", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 2)
+        ),
+        CandidatoDistribuicao(
+            "p-marc", "2026-0203/JARI", "203", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 3)
+        ),
+        CandidatoDistribuicao(
+            "p-par", "2026-0204/JARI", "204", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 4)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [
+            _EstadoProcFake("201", "2026-0201/JARI", nivel_acesso="sigiloso"),
+            _EstadoProcFake(
+                "202",
+                "2026-0202/JARI",
+                atribuido_id="1002",
+                atribuido_sigla="leandro",
+                atribuido_nome="Leandro Silva",
+            ),
+            _EstadoProcFake(
+                "203",
+                "2026-0203/JARI",
+                andamentos=[
+                    AndamentoMarcadorSEI(
+                        id_andamento_marcador="a1",
+                        id_marcador="101",
+                        nome_marcador="JOAO - JULGAR",
+                        ativo=True,
+                    )
+                ],
+            ),
+            _EstadoProcFake(
+                "204",
+                "2026-0204/JARI",
+                documentos=[{"id_documento_sei": "doc-hum-1", "tipo": "Parecer", "cancelado": False}],
+            ),
+        ]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        repositorio=repo_mem,
+    )
+
+    assert res.concluidos == 0
+    assert res.ignorados_guardrail == 4
+    por_id = {r.processo_id: r for r in res.resultados}
+    assert por_id["p-sig"].motivo == "processo_sigiloso"
+    assert por_id["p-atrib"].motivo == "atribuido_humano_outro"
+    assert por_id["p-marc"].motivo == "ja_marcado_no_sei"
+    assert por_id["p-par"].motivo == "parecer_existente_no_sei"
+
+    # ZERO mutações no SEI e ZERO eventos de escrita no banco; apenas espelho sincronizado com CONFERENCIA
+    assert sei_fake.chamadas_atribuir == []
+    assert sei_fake.chamadas_parecer == []
+    assert sei_fake.chamadas_marcador == []
+    assert repo_mem.eventos == []
+    assert set(repo_mem.espelho) == {"p-sig", "p-atrib", "p-marc", "p-par"}
+    assert all(obs.origem == "CONFERENCIA" for obs in repo_mem.espelho.values())
+    assert repo_mem.espelho["p-atrib"].responsavel_login == "leandro"
+
+
+def test_modo_dry_run_planeja_sem_disparar_mutacoes_no_sei_nem_no_banco() -> None:
+    """dry_run=True valida tudo (distribuição, marcadores, modelos, guardrails) sem escrever nada."""
+    candidatos = [
+        CandidatoDistribuicao(
+            "p-ok", "2026-0301/JARI", "301", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 1, 1)
+        ),
+        CandidatoDistribuicao(
+            "p-hitl", "2026-0302/JARI", "302", "AMARELA", "citran", "abrir_processo_citran", date(2026, 1, 2)
+        ),
+        CandidatoDistribuicao(
+            "p-sig", "2026-0303/JARI", "303", "VERDE", "prescricao", "encaminhar_git", date(2026, 1, 3)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [
+            _EstadoProcFake("301", "2026-0301/JARI"),
+            _EstadoProcFake("302", "2026-0302/JARI"),
+            _EstadoProcFake("303", "2026-0303/JARI", nivel_acesso="sigiloso"),
+        ]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=True, mapa_modelos=MAPA_MODELOS_6_JARI),
+        repositorio=repo_mem,
+    )
+
+    assert res.dry_run is True
+    assert res.planejados_dry_run == 2
+    assert res.ignorados_guardrail == 1
+    assert res.concluidos == 0
+    assert sei_fake.chamadas_atribuir == []
+    assert sei_fake.chamadas_parecer == []
+    assert sei_fake.chamadas_marcador == []
+    assert repo_mem.eventos == []
+    assert repo_mem.espelho == {}
+
+
+# ==============================================================================
+# 6. INTEGRAÇÃO REAL COM POSTGRESQL (CHECKPOINT + CAIXA_STATUS + VIEW LOOKER)
+# ==============================================================================
+
+
+def _trocar_nome_banco(db_url: str, novo_banco: str) -> str:
+    parsed = urlparse(db_url)
+    return urlunparse(parsed._replace(path=f"/{novo_banco}"))
+
+
+@pytest.fixture
+def pg_temp_fase3() -> Any:
+    """Cria banco temporário com migrações 001..013 para validar integração real com PostgreSQL."""
+    base_url = resolver_banco_url(is_local=True)
+    admin_url = _trocar_nome_banco(base_url, "postgres")
+    db_name = f"smtr_fase3_test_{uuid.uuid4().hex[:10]}"
+    try:
+        conn = psycopg2.connect(admin_url, connect_timeout=3)
+    except psycopg2.OperationalError as exc:
+        pytest.skip(f"PostgreSQL local indisponível para integração Fase 3: {exc}")
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+    finally:
+        conn.close()
+
+    test_url = _trocar_nome_banco(base_url, db_name)
+    try:
+        aplicar_migracoes(
+            db_url=test_url,
+            diretorios=[DIR_MIGRACOES_MCP_PADRAO, DIR_MIGRACOES_PIPELINE_PADRAO],
+            a_partir_de=1,
+            ambiente="dev",
+        )
+        yield test_url
+    finally:
+        cleanup = psycopg2.connect(admin_url)
+        cleanup.autocommit = True
+        try:
+            with cleanup.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (db_name,),
+                )
+                cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
+        finally:
+            cleanup.close()
+
+
+def test_integracao_postgres_checkpoint_retomada_caixa_status_e_looker(pg_temp_fase3: str) -> None:
+    """Valida gravação real em public.eventos, caixa.caixa_espelho, caixa_status e vw_metricas_triagem_looker."""
+    p_auto_id = str(uuid.uuid4())
+    p_hitl_id = str(uuid.uuid4())
+
+    conn = psycopg2.connect(pg_temp_fase3)
+    try:
+        with conn, conn.cursor() as cur:
+            for pid, num, id_sei, faixa, classe, enc in (
+                (p_auto_id, "2026-0901/JARI", "901", "VERDE", "hipotese_esgotada", "publicar_intempestivo"),
+                (p_hitl_id, "2026-0902/JARI", "902", "VERDE", "citran", "abrir_processo_citran"),
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO public.processos_administrativos (
+                        processo_id, numero_processo_sei, id_procedimento_sei, id_documento_sei,
+                        numero_auto_infracao, data_autuacao, origem_lote
+                    ) VALUES (%s, %s, %s, %s, 'AUTO_F3', '2026-03-01', 'MENSAL');
+                    """,
+                    (pid, num, id_sei, f"doc_{id_sei}"),
+                )
+                cur.execute(
+                    "INSERT INTO public.fila_trabalho (processo_id, status) VALUES (%s, 'CONCLUIDO_IA');",
+                    (pid,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.predicoes_pipeline (
+                        processo_id, modelo_llm, versao_prompt, id_documento_sei,
+                        n1_classe_predita, n1_encaminhamento, n1_cot_justificativa,
+                        n1_lauda_evidencia, n1_frase_citada, n1_tipo_citacao,
+                        feat_fuzz_ratio, feat_token_containment, feat_exact_match,
+                        feat_adversarial_density, feat_sim_centroid_pred, feat_mahalanobis_dist,
+                        feat_is_manuscrito, feat_tesseract_mean_conf,
+                        probabilidade_calibrada_n1, conjunto_conformal, tamanho_conjunto_conformal,
+                        estagio2_executado, probabilidade_final, rota_execucao, faixa_operacional
+                    ) VALUES (
+                        %s, 'vertex/gemini-3.7-flash', 'v4_baseline', %s,
+                        %s, %s, 'Justificativa teste', 1, 'Frase teste', 'FATO_DECLARADO',
+                        0.9, 0.9, 1.0, 0.05, 0.9, 1.2, 0.0, 0.95,
+                        0.96, ARRAY[%s], 1, FALSE, 0.96, 'N1_DIRETO', %s
+                    );
+                    """,
+                    (pid, f"doc_{id_sei}", classe, enc, classe, faixa),
+                )
+    finally:
+        conn.close()
+
+    candidatos = [
+        CandidatoDistribuicao(
+            p_auto_id, "2026-0901/JARI", "901", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 1)
+        ),
+        CandidatoDistribuicao(
+            p_hitl_id, "2026-0902/JARI", "902", "VERDE", "citran", "abrir_processo_citran", date(2026, 3, 2)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake("901", "2026-0901/JARI"), _EstadoProcFake("902", "2026-0902/JARI")]
+    )
+    sei_fake.falhar_em_marcador.add("2026-0901/JARI")
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+
+    # Rodada 1: p_auto falha na Etapa 3 após criar parecer; p_hitl conclui com JOAO - JULGAR
+    res1 = executar_acoes_plano_sei(plano, sei_fake, cfg, db_url=pg_temp_fase3)  # type: ignore[arg-type]
+    assert res1.falhas_parciais == 1
+    assert res1.concluidos == 1
+    assert len(sei_fake.chamadas_parecer) == 1
+
+    # Rodada 2: p_auto conclui apenas Etapa 3 (sem duplicar parecer); p_hitl é ignorado por já concluído
+    sei_fake.falhar_em_marcador.clear()
+    res2 = executar_acoes_plano_sei(plano, sei_fake, cfg, db_url=pg_temp_fase3)  # type: ignore[arg-type]
+    assert res2.concluidos == 1
+    assert res2.ignorados_guardrail == 1
+    assert len(sei_fake.chamadas_parecer) == 1
+
+    conn = psycopg2.connect(pg_temp_fase3)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT processo_id::text, status_caixa, marcador_nome, espelho_origem,
+                       homologado_completo, homologacao_origem, id_documento_parecer
+                FROM caixa.vw_metricas_triagem_looker
+                ORDER BY numero_processo_sei;
+                """
+            )
+            linhas = cur.fetchall()
+    finally:
+        conn.close()
+
+    assert len(linhas) == 2
+    # p_auto: ENVIADO_PARA_ASSINATURA, homologado_completo=True, id_documento_parecer preenchido
+    assert linhas[0][0] == p_auto_id
+    assert linhas[0][1] == "ENVIADO_PARA_ASSINATURA"
+    assert linhas[0][2] == "JOAO - JULGADOS"
+    assert linhas[0][3] == "ESCRITA_PIPELINE"
+    assert linhas[0][4] is True
+    assert linhas[0][5] == "pipeline"
+    assert linhas[0][6] is not None
+
+    # p_hitl: AGUARDANDO_JARISTA (livre para revisão/homologação humana no MCP!), marcador JOAO - JULGAR
+    assert linhas[1][0] == p_hitl_id
+    assert linhas[1][1] == "AGUARDANDO_JARISTA"
+    assert linhas[1][2] == "JOAO - JULGAR"
+    assert linhas[1][3] == "ESCRITA_PIPELINE"
+    assert linhas[1][4] is False
+    assert linhas[1][6] is None
+
+
+def test_mapeamento_4_jaristas_ativos_serie_despacho_e_cota_novos() -> None:
+    """Valida mapa consolidado dos 4 jaristas ativos, série Despacho (override/SOAP) e cota_novos_por_jarista."""
+    assert len(MAPA_CLASSE_ENCAMINHAMENTO) == 7
+    assert MAPA_CLASSE_ENCAMINHAMENTO[("prescricao", "encaminhar_git")] == (
+        "GIT - PRESCRIÇÃO",
+        "encaminhar_git.prescricao",
+    )
+
+    mapa_7_relatores = {
+        "joao": {
+            "publicar_intempestivo": "0304913",
+            "encaminhar_git": {"prescricao": "0304742", "padrao": "0305050"},
+        },
+        "tatiane": {
+            "publicar_intempestivo": "0307182",
+            "encaminhar_git": {"prescricao": "0307161", "padrao": "0307277"},
+        },
+        "priscila": {
+            "publicar_intempestivo": "0303194",
+            "encaminhar_git": {"prescricao": "0303325", "padrao": "0302078"},
+        },
+        "leandro": {
+            "publicar_intempestivo": "0135601",
+            "encaminhar_git": {
+                "prescricao": {"protocolo": "3037983", "serie": "Despacho"},
+                "padrao": {"protocolo": "2122936", "serie": "Despacho"},
+            },
+        },
+        "andreza": {"publicar_intempestivo": "1315991"},
+        "rachel": {"publicar_intempestivo": "0306316"},
+        "jair": {"publicar_intempestivo": "0295020"},
+    }
+
+    u_leandro = UsuarioUnidadeSEI(id_usuario="100078492", sigla="02994119", nome="LEANDRO DOS SANTOS RODRIGUES")
+    m_intemp, err1 = resolver_modelo_documento(
+        mapa_7_relatores, u_leandro, classe_predita="hipotese_esgotada", encaminhamento="publicar_intempestivo"
+    )
+    m_presc, err2 = resolver_modelo_documento(
+        mapa_7_relatores, u_leandro, classe_predita="prescricao", encaminhamento="encaminhar_git"
+    )
+    assert err1 == ""
+    assert m_intemp is not None
+    assert m_intemp.protocolo == "0135601"
+    assert m_intemp.serie_explicita is None
+    assert err2 == ""
+    assert m_presc is not None
+    assert m_presc.protocolo == "3037983"
+    assert m_presc.serie_explicita == "Despacho"
+
+    # Executa plano com Leandro recebendo prescrição (Despacho id_serie=5)
+    u_priscila = UsuarioUnidadeSEI(id_usuario="100006285", sigla="02190577", nome="PRISCILA FERNANDES PEREIRA")
+    cand_presc = CandidatoDistribuicao(
+        "pid-presc", "000351.002966/2026-49", "3063249", "VERDE", "prescricao", "encaminhar_git", date(2026, 3, 1)
+    )
+    plano_leandro = propor_distribuicao_equitativa(
+        [cand_presc], [EstadoCargaJarista(u_leandro.sigla, u_leandro.id_usuario, u_leandro.nome)]
+    )
+    sei_fake = _ClienteSeiFakeInstrumentado([_EstadoProcFake("3063249", "000351.002966/2026-49")])
+    sei_fake._usuarios = [u_leandro, u_priscila]
+    sei_fake._series = [
+        SerieDocumentoSEI(id_serie="191", nome="Parecer"),
+        SerieDocumentoSEI(id_serie="5", nome="Despacho"),
+    ]
+    sei_fake._marcadores = [
+        MarcadorUnidadeSEI(id_marcador="2863", nome="LEANDRO - GIT - PRESCRIÇÃO", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2884", nome="PRISCILA - JULGADOS", ativo=True),
+    ]
+
+    res = executar_acoes_plano_sei(
+        plano_leandro,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=mapa_7_relatores),
+    )
+    assert res.concluidos == 1
+    assert res.resultados[0].id_serie_documento == "5"
+    assert res.resultados[0].nome_serie_documento == "Despacho"
+    assert res.resultados[0].protocolo_modelo == "3037983"
+    assert sei_fake.chamadas_parecer[0].id_serie == "5"
+
+    # Valida cota_novos_por_jarista=10 com cargas prévias desiguais (26, 24, 1, 1) -> exatamente 10 novos cada!
+    jaristas_4 = [
+        EstadoCargaJarista("26235578", "100142718", "JOAO GABRIEL MACHADO", total_aberto=26, hitl_pendente=6),
+        EstadoCargaJarista("26220216", "100002262", "TATIANE CARRILHO RIBEIRO", total_aberto=24, hitl_pendente=5),
+        EstadoCargaJarista("02190577", "100006285", "PRISCILA FERNANDES PEREIRA", total_aberto=1, hitl_pendente=1),
+        EstadoCargaJarista("02994119", "100078492", "LEANDRO DOS SANTOS RODRIGUES", total_aberto=1, hitl_pendente=1),
+    ]
+    cands_50 = [
+        CandidatoDistribuicao(
+            f"p-{i:02d}",
+            f"000351.00{i:04d}/2026-00",
+            f"900{i:02d}",
+            "VERDE" if i < 40 else "VERMELHA",
+            "hipotese_esgotada" if i < 40 else "citran",
+            "publicar_intempestivo" if i < 40 else "analise_manual",
+            date(2026, 3, 1),
+        )
+        for i in range(50)
+    ]
+    plano_40 = propor_distribuicao_equitativa(cands_50, jaristas_4, cota_novos_por_jarista=10)
+    assert plano_40.total_alocados == 40
+    assert [a.novos_total for a in plano_40.atribuicoes] == [10, 10, 10, 10]
+
+
+def test_prechecagem_paralela_soap_rate_limiter_quarentena_e_reuso_conexao_pg(
+    pg_temp_fase3: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida pré-checagem paralela SOAP sob RateLimiter, quarentena de nao_encontrado e reúso de conexão PG."""
+    ids_processos = [
+        (str(uuid.uuid4()), "2026-0911/JARI", "911"),
+        (str(uuid.uuid4()), "2026-0912/JARI", "912"),
+        (str(uuid.uuid4()), "2026-0913/JARI", "913"),
+        (str(uuid.uuid4()), "2026-0914/JARI", "914"),
+    ]
+    conn = psycopg2.connect(pg_temp_fase3)
+    try:
+        with conn, conn.cursor() as cur:
+            for pid, num, id_sei in ids_processos:
+                cur.execute(
+                    """
+                    INSERT INTO public.processos_administrativos (
+                        processo_id, numero_processo_sei, id_procedimento_sei, id_documento_sei,
+                        numero_auto_infracao, data_autuacao, origem_lote
+                    ) VALUES (%s, %s, %s, %s, 'AUTO_Q', '2026-03-01', 'MENSAL');
+                    """,
+                    (pid, num, id_sei, f"doc_{id_sei}"),
+                )
+                cur.execute(
+                    "INSERT INTO public.fila_trabalho (processo_id, status) VALUES (%s, 'CONCLUIDO_IA');",
+                    (pid,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.predicoes_pipeline (
+                        processo_id, modelo_llm, versao_prompt, id_documento_sei,
+                        n1_classe_predita, n1_encaminhamento, n1_cot_justificativa,
+                        n1_lauda_evidencia, n1_frase_citada, n1_tipo_citacao,
+                        feat_fuzz_ratio, feat_token_containment, feat_exact_match,
+                        feat_adversarial_density, feat_sim_centroid_pred, feat_mahalanobis_dist,
+                        feat_is_manuscrito, feat_tesseract_mean_conf,
+                        probabilidade_calibrada_n1, conjunto_conformal, tamanho_conjunto_conformal,
+                        estagio2_executado, probabilidade_final, rota_execucao, faixa_operacional
+                    ) VALUES (
+                        %s, 'vertex/gemini-3.7-flash', 'v4_baseline', %s,
+                        'hipotese_esgotada', 'publicar_intempestivo', 'Justificativa teste', 1,
+                        'Frase teste', 'FATO_DECLARADO',
+                        0.9, 0.9, 1.0, 0.05, 0.9, 1.2, 0.0, 0.95,
+                        0.96, ARRAY['hipotese_esgotada'], 1, FALSE, 0.96, 'N1_DIRETO', 'VERDE'
+                    );
+                    """,
+                    (pid, f"doc_{id_sei}"),
+                )
+    finally:
+        conn.close()
+
+    assert len(listar_processos_prontos_para_distribuir(pg_temp_fase3)) == 4
+
+    candidatos = [
+        CandidatoDistribuicao(
+            pid, num, id_sei, "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 1)
+        )
+        for pid, num, id_sei in ids_processos
+    ]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+
+    limiter = RateLimiter(max_rps=100.0)
+    lock_conc = threading.Lock()
+    metricas_conc = {"em_voo": 0, "max_em_voo": 0, "chamadas_limiter": 0}
+
+    class _SeiParaleloFake(_ClienteSeiFakeInstrumentado):
+        soap_habilitado = True
+
+        def consultar_procedimento_soap(self, protocolo_procedimento: str) -> ProcedimentoSoapSEI:
+            limiter.aguardar()
+            with lock_conc:
+                metricas_conc["chamadas_limiter"] += 1
+                metricas_conc["em_voo"] += 1
+                metricas_conc["max_em_voo"] = max(metricas_conc["max_em_voo"], metricas_conc["em_voo"])
+            try:
+                time.sleep(0.03)
+                if protocolo_procedimento == "2026-0914/JARI":
+                    raise SeiSoapFaultError(
+                        codigo="SOAP-ENV:Server",
+                        texto="Processo [2026-0914/JARI] não encontrado.",
+                        categoria="nao_encontrado",
+                        operacao="consultarProcedimento",
+                    )
+                return super().consultar_procedimento_soap(protocolo_procedimento)
+            finally:
+                with lock_conc:
+                    metricas_conc["em_voo"] -= 1
+
+    sei_fake = _SeiParaleloFake(
+        [
+            _EstadoProcFake("911", "2026-0911/JARI"),
+            _EstadoProcFake("912", "2026-0912/JARI"),
+            _EstadoProcFake("913", "2026-0913/JARI"),
+        ]
+    )
+
+    connect_orig = psycopg2.connect
+    conexoes_abertas = {"total": 0}
+
+    def connect_spy(*args: Any, **kwargs: Any) -> Any:
+        conexoes_abertas["total"] += 1
+        return connect_orig(*args, **kwargs)
+
+    monkeypatch.setattr("pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei.psycopg2.connect", connect_spy)
+
+    cfg = ConfigAcoesSEI(
+        dry_run=False,
+        mapa_modelos=MAPA_MODELOS_6_JARI,
+        max_workers_prechecagem_soap=4,
+    )
+    res = executar_acoes_plano_sei(plano, sei_fake, cfg, db_url=pg_temp_fase3)  # type: ignore[arg-type]
+
+    assert conexoes_abertas["total"] == 1
+    assert metricas_conc["chamadas_limiter"] == 4
+    assert metricas_conc["max_em_voo"] >= 2
+    assert res.concluidos == 3
+    assert res.ignorados_guardrail == 1
+    assert res.erros == 0
+
+    por_num = {r.numero_processo_sei: r for r in res.resultados}
+    assert por_num["2026-0914/JARI"].status == "IGNORADO_GUARDRAIL"
+    assert por_num["2026-0914/JARI"].motivo == "processo_nao_encontrado_quarentena"
+
+    # Confirma que 914 foi permanentemente removido da fila PRONTO_PARA_DISTRIBUIR e não entra em FALHA_PARCIAL
+    assert listar_processos_prontos_para_distribuir(pg_temp_fase3) == []
+    assert listar_falhas_parciais_pipeline(pg_temp_fase3) == []
+
+    pid_914 = ids_processos[3][0]
+    conn = connect_orig(pg_temp_fase3)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT tipo, detalhes->>'quarentena', detalhes->>'motivo'
+                FROM public.eventos
+                WHERE processo_id = %s::uuid
+                ORDER BY criado_em DESC
+                LIMIT 1;
+                """,
+                (pid_914,),
+            )
+            ev = cur.fetchone()
+            assert ev == ("NEGADO", "true", "nao_encontrado_sei")
+
+            cur.execute(
+                "SELECT na_caixa, origem FROM caixa.caixa_espelho WHERE processo_id = %s::uuid;",
+                (pid_914,),
+            )
+            esp = cur.fetchone()
+            assert esp == (False, "CONFERENCIA")
+    finally:
+        conn.close()

@@ -1,3 +1,5 @@
+# ruff: noqa: PLR2004
+
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import date
@@ -517,7 +519,7 @@ def test_preparar_e_classificar_liberam_bytes_e_propagam_protocolo(
     assert doc_prep["protocolo_documento_sei"] == "0099887"
 
     fake_llm = FakeLLMClient()
-    monkeypatch.setattr(triage, "obter_cliente_llm", lambda modelo=None: fake_llm)
+    monkeypatch.setattr(triage, "obter_cliente_llm", lambda **_kw: fake_llm)
     monkeypatch.setattr(triage, "extrair_ocr_pagina_especifica", lambda **_kw: ("Requer cancelamento da multa.", 0.97))
     monkeypatch.setattr(triage, "extrair_sinais_epistemicos", _fake_signals)
 
@@ -593,7 +595,7 @@ def test_semaforo_sei_limita_downloads_simultaneos_em_triar_processo(
         "calibracao_id": 1,
         "versao_prompt": "v4_baseline",
     }
-    monkeypatch.setattr(triage, "obter_cliente_llm", lambda modelo=None: FakeLLMClient())
+    monkeypatch.setattr(triage, "obter_cliente_llm", lambda **_kw: FakeLLMClient())
     monkeypatch.setattr(triage, "extrair_ocr_pagina_especifica", lambda **_kw: ("Texto", 0.95))
     monkeypatch.setattr(triage, "extrair_sinais_epistemicos", _fake_signals)
 
