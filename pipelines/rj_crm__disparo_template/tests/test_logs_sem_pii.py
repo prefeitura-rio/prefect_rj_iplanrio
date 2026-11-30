@@ -12,7 +12,7 @@ import pytest
 import requests
 
 from pipelines.rj_crm__disparo_template import flow
-from pipelines.rj_crm__disparo_template.utils import dispatch, validators, whitelist
+from pipelines.rj_crm__disparo_template.utils import bloqueio, dispatch, validators, whitelist
 from pipelines.rj_crm__disparo_template.utils.enrichers import consulta_debitos
 
 CAMPANHA = "campanha_sintetica"
@@ -110,6 +110,9 @@ def flow_sem_rede(monkeypatch, tmp_path):
     def _log_df(df, dispatch_date, campaign_name):
         return pd.DataFrame({"dispatch_date": [dispatch_date] * len(df), "nome_campanha": campaign_name})
 
+    def _filtrar_bloqueados(df, blocked_contacts_df):
+        return bloqueio.aplicar_bloqueios(df, blocked_contacts_df)
+
     substituicoes = {
         "rename_current_flow_run_task": lambda **_kwargs: None,
         "inject_bd_credentials_task": lambda **_kwargs: None,
@@ -119,7 +122,13 @@ def flow_sem_rede(monkeypatch, tmp_path):
         "send_dispatch_no_destinations_found": _nao_deve_encerrar,
         "filter_duplicated": dispatch.filter_duplicated.fn,
         "filter_already_dispatched_phones_or_cpfs": dispatch.filter_already_dispatched_phones_or_cpfs.fn,
-        "get_failed_phones": lambda **_kwargs: {TELEFONE_2},
+        # TELEFONE_2 em quarentena (equivalente ao antigo get_failed_phones): sem
+        # 'others', a pessoa sai do disparo nesta etapa (aplicar_bloqueios real, sem log).
+        "get_blocked_contacts": lambda **_kwargs: pd.DataFrame(
+            {"telefone": [TELEFONE_2], "cpf": [None], "motivo": ["quarentena"], "bloqueio_datahora": [None]}
+        ),
+        "filter_blocked_contacts": _filtrar_bloqueados,
+        "create_blocked_log_df": lambda **_kwargs: pd.DataFrame(),
         "get_failed_cpfs": lambda **_kwargs: {CPF_1},
         "get_already_dispatched_data": lambda **_kwargs: _ja_disparados(),
         "save_csv_for_sftp": _salva_csv,

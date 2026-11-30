@@ -38,12 +38,17 @@ from pipelines.rj_crm__disparo_template.utils.dispatch import (
     format_query,
     get_already_dispatched_data,
     get_failed_cpfs,
-    get_failed_phones,
     get_retry_destinations,
     monitor_dispatch_status,
     remove_contacts_from_whitelist,
     save_csv_for_sftp,
     send_to_sftp,
+)
+# pylint: disable=E0611, E0401
+from pipelines.rj_crm__disparo_template.utils.bloqueio import (
+    create_blocked_log_df,
+    filter_blocked_contacts,
+    get_blocked_contacts,
 )
 # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.validators import (  # pylint: disable=E0611, E0401
@@ -103,6 +108,8 @@ def rj_crm__disparo_template_sf(
     filter_duplicated_phones: bool = False,
     filter_duplicated_cpfs: bool = True,
     filter_failed_phones: bool = False,
+    quarantine_days: int = 90,
+    quarantine_failure_codes: list[str] | None = None,
     enrich_with_api_name: str | None = None,
     enrich_with_api_params: dict | None = None,
     dispatch_interval_days: int = 0,
@@ -158,7 +165,12 @@ def rj_crm__disparo_template_sf(
         filter_dispatched_phones_or_cpfs (str, optional): None, "cpf" or "telefone". Defaults to "cpf".
         filter_duplicated_phones (bool, optional): Remove duplicate phones. Defaults to True.
         filter_duplicated_cpfs (bool, optional): Remove duplicate CPFs. Defaults to True.
-        filter_failed_phones (bool, optional): Remove phones that failed in last dispatch. Defaults to False.
+        filter_failed_phones (bool, optional): Liga a quarentena no bloqueio de contatos: telefone cujo
+            último HSM nos últimos quarantine_days dias falhou com um dos quarantine_failure_codes.
+            Opt-out e "não pertence" são bloqueados sempre, com ou sem a flag. Defaults to False.
+        quarantine_days (int, optional): Janela da quarentena, em dias. Defaults to 90.
+        quarantine_failure_codes (list[str], optional): Códigos de falha da Meta que põem o telefone
+            em quarentena. None usa ["131026"] (mensagem não entregável).
         enrich_with_api_name (str, optional): Nome de uma função registrada em
             utils/enrichers.py (DF_ENRICHERS) usada pra enriquecer o DataFrame com
             dados de uma API externa antes dos filtros/CSV. Ex.: "consulta_debitos".
@@ -287,22 +299,47 @@ def rj_crm__disparo_template_sf(
         send_dispatch_no_destinations_found(campaign_name, test_mode)
         return
 
-    # Remove telefones cujo último disparo falhou e estão em quarentena
-    if filter_failed_phones:
-        print("Filtrando telefones em quarentena")
-        failed_phones = get_failed_phones(billing_project_id=billing_project_id)  # Considera falha em qq campanha
-        if failed_phones:
-            if max_dispatch_retries > 0:
-                # Marca como None para que o loop de retry use o próximo número de 'others'
-                df.loc[df["telefone"].isin(failed_phones), "telefone"] = None
-            else:
-                df = df[~df["telefone"].isin(failed_phones)]
-            if debug:
-                logger.info("Após filtrar quarentena: %s", describe_dataframe(df))
+    # Bloqueio de contatos (queries/controle/contatos_bloqueados.sql): opt-out e "não
+    # pertence" sempre; quarentena só com filter_failed_phones. O telefone bloqueado dá
+    # lugar ao próximo número permitido de 'others'; sem nenhum, a pessoa sai do disparo.
+    blocked_contacts_df = get_blocked_contacts(
+        billing_project_id=billing_project_id,
+        include_quarantine=filter_failed_phones,
+        quarantine_days=quarantine_days,
+        quarantine_failure_codes=quarantine_failure_codes,
+    )
+    df_before_block = df
+    df, removed_contacts_df = filter_blocked_contacts(df=df, blocked_contacts_df=blocked_contacts_df)
+    if debug:
+        logger.info("Telefones retirados pelo bloqueio: %s", describe_dataframe(removed_contacts_df))
 
-        if df.empty:
-            send_dispatch_no_destinations_found(campaign_name, test_mode)
-            return
+    # Log de quem saiu do disparo (só pessoas sem nenhum número permitido), no mesmo
+    # caminho do log de disparos: CSV particionado no GCS e tabela externa em
+    # <dataset_id>_staging.disparos_bloqueados
+    if not test_mode:
+        blocked_log_df = create_blocked_log_df(
+            df=df_before_block,
+            removed_contacts_df=removed_contacts_df,
+            campaign_name=campaign_name,
+        )
+        if not blocked_log_df.empty:
+            blocked_partitions_path = create_date_partitions(
+                dataframe=blocked_log_df,
+                partition_column="dispatch_date",
+                file_format="csv",
+                root_folder="./data_blocked/",
+            )
+            create_table_and_upload_to_gcs_task(
+                data_path=blocked_partitions_path,
+                dataset_id=dataset_id,
+                table_id=TemplateConstants.BLOCKED_TABLE_ID.value,
+                dump_mode=dump_mode,
+                biglake_table=False,
+            )
+
+    if df.empty:
+        send_dispatch_no_destinations_found(campaign_name, test_mode)
+        return
 
     # Enriquece com dados de API externa (ex.: consulta_debitos), se configurado.
     # Roda antes do retry loop pra que as colunas novas propaguem pra
@@ -333,8 +370,9 @@ def rj_crm__disparo_template_sf(
 
         if i == 0:
             current_df = base_df.copy()
-            # Para linhas com telefone None (marcadas por filter_failed_phones),
-            # tenta usar o primeiro número disponível em 'others' antes de descartar
+            # Para linhas sem telefone, tenta usar o primeiro número disponível em
+            # 'others' antes de descartar (o bloqueio de contatos já promove o próximo
+            # número permitido, então isto só cobre telefone vazio vindo da query)
             if "others" in current_df.columns:
                 mask_none = current_df["telefone"].isna()
                 current_df.loc[mask_none, "telefone"] = current_df.loc[mask_none, "others"].apply(
