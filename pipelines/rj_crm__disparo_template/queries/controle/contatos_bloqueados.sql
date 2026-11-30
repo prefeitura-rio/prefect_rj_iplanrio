@@ -20,8 +20,22 @@
 --   $quarentena_dias     inteiro, ex.: 90
 --   $quarentena_codigos  lista SQL de strings, ex.: '131026', '130472'
 --
+-- Telefones de teste da equipe (brutos_salesforce_staging.telefones_teste, planilha
+-- do Google) passam por cima dos três bloqueios: saem com telefone_teste_indicador =
+-- true, e o flow descarta essas linhas antes de aplicar o bloqueio (e registra
+-- quantas). O "parar" deles continua na chatbot e no painel. A comparação é só pelos
+-- dígitos, para tolerar espaço, traço ou parênteses na planilha. Os filtros antigos
+-- do flow (mesma campanha no intervalo, já recebeu hoje, dedup) continuam valendo.
+-- Se a planilha não puder ser lida, a consulta falha e o disparo não sai.
+--
 -- Telefone nas três fontes: 55 + DDD + número, só dígitos, como o flow envia.
 with
+    telefones_teste as (
+        select distinct regexp_replace(telefone, r'[^0-9]', '') as telefone
+        from `rj-crm-registry.brutos_salesforce_staging.telefones_teste`
+        where telefone is not null
+    ),
+
     optout as (
         select
             telefone_numero_completo as telefone,
@@ -75,13 +89,24 @@ with
             timestamp(hsm_datahora, 'America/Sao_Paulo') as bloqueio_datahora
         from ultimo_hsm
         where falha_quarentena_indicador
+    ),
+
+    bloqueios as (
+        select *
+        from optout
+        union all
+        select *
+        from nao_pertence
+        union all
+        select *
+        from quarentena
     )
 
-select *
-from optout
-union all
-select *
-from nao_pertence
-union all
-select *
-from quarentena
+select
+    b.telefone,
+    b.cpf,
+    b.motivo,
+    b.bloqueio_datahora,
+    t.telefone is not null as telefone_teste_indicador
+from bloqueios as b
+left join telefones_teste as t on t.telefone = b.telefone

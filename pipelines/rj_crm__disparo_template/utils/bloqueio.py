@@ -247,9 +247,32 @@ def get_blocked_contacts(
         billing_project_id=billing_project_id,
         bucket_name=billing_project_id,
     )
-    resumo = bloqueados["motivo"].value_counts().to_dict() if not bloqueados.empty else {}
-    log(f"Contatos bloqueados por motivo: {resumo}")
-    return bloqueados
+    return descartar_telefones_teste(bloqueados)
+
+
+def descartar_telefones_teste(bloqueados: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tira da lista os bloqueios de telefones de teste da equipe e registra quantos.
+
+    A consulta marca cada bloqueio com telefone_teste_indicador (telefone na planilha
+    brutos_salesforce_staging.telefones_teste): esses números passam por cima de
+    opt-out, não pertence e quarentena.
+
+    :param bloqueados: Resultado de controle/contatos_bloqueados.
+    :returns: Os bloqueios sem os telefones de teste, sem a coluna indicadora.
+    """
+    if bloqueados is None or bloqueados.empty:
+        log("Contatos bloqueados por motivo: {}")
+        return bloqueados
+    teste = bloqueados["telefone_teste_indicador"].astype(str).str.lower().isin(["true", "1"])
+    if teste.any():
+        log(
+            f"Telefones de teste ignorados no bloqueio: {bloqueados.loc[teste, 'telefone'].nunique()} "
+            f"({bloqueados.loc[teste, 'motivo'].value_counts().to_dict()})"
+        )
+    validos = bloqueados.loc[~teste].drop(columns=["telefone_teste_indicador"])
+    log(f"Contatos bloqueados por motivo: {validos['motivo'].value_counts().to_dict()}")
+    return validos
 
 
 @task

@@ -11,6 +11,7 @@ from prefect.logging import disable_run_logger
 from pipelines.rj_crm__disparo_template.utils.bloqueio import (
     COLUNAS_LOG_BLOQUEADOS,
     aplicar_bloqueios,
+    descartar_telefones_teste,
     montar_log_bloqueados,
     montar_parametros_quarentena,
 )
@@ -228,3 +229,16 @@ def test_log_vazio_quando_ninguem_sai():
 
     assert log_df.empty
     assert list(log_df.columns) == COLUNAS_LOG_BLOQUEADOS
+
+
+def test_telefones_de_teste_saem_da_lista_de_bloqueios():
+    bloqueados = _bloqueados(
+        ("5521900000001", None, "optout"),
+        ("5521900000002", None, "quarentena"),
+    ).assign(telefone_teste_indicador=[True, False])
+
+    with disable_run_logger():
+        validos = descartar_telefones_teste(bloqueados)
+
+    assert validos["telefone"].tolist() == ["5521900000002"]
+    assert "telefone_teste_indicador" not in validos.columns
