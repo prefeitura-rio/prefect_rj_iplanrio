@@ -38,9 +38,9 @@ deployments:
         port: 1526
         database: P01.PCRJ
       cloud:
-        bucket: rj-iplanrio
-        project: rj-iplanrio
-        connection: rj-iplanrio.us.biglake
+        bucket: rj-iplanrio-dia-staging
+        project: rj-iplanrio-dia
+        connection: rj-iplanrio-dia.us.biglake
     work_pool:
       name: onprem-pool
       work_queue_name: default
@@ -89,24 +89,24 @@ deployments:
           INFISICAL_PATHS: /rj_smfp__ergon,/shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
     schedules:
-      # - cron: "30 19 * * *"
-      #   timezone: America/Sao_Paulo
-      #   slug: vantagens
-      #   parameters:
-      #     table:
-      #       dataset_id: brutos_recursos_humanos_ergon
-      #       table_id: vantagens
-      #     dump_mode: append
-      #     read:
-      #       table: ERGON.VANTAGENS
-      #     options:
-      #       columns:
-      #         add_timestamp: true
-      #       chunks:
-      #         column: DTINI
-      #         width: month
-      #         begin: "2026-11-24"
-      #         lookback: 1
+      - cron: "30 19 * * *"
+        timezone: America/Sao_Paulo
+        slug: vantagens
+        parameters:
+          table:
+            dataset_id: brutos_recursos_humanos_ergon
+            table_id: vantagens
+          dump_mode: append
+          read:
+            table: ERGON.VANTAGENS
+          options:
+            columns:
+              add_timestamp: true
+            chunks:
+              column: DTINI
+              width: month
+              begin: "2026-11-24"
+              lookback: 1
       - cron: "10 20 * * *"
         timezone: America/Sao_Paulo
         slug: vw_averbacoes_conta_gbp
