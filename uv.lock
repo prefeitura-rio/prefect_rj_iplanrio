@@ -5095,6 +5095,7 @@ source = { virtual = "pipelines/rj_pic__disparos_email" }
 dependencies = [
     { name = "google-cloud-bigquery" },
     { name = "jinja2" },
+    { name = "prefect-rj-iplanrio" },
     { name = "python-dotenv" },
     { name = "requests" },
 ]
@@ -5103,6 +5104,7 @@ dependencies = [
 requires-dist = [
     { name = "google-cloud-bigquery", specifier = ">=3.25.0" },
     { name = "jinja2", specifier = ">=3.1.2" },
+    { name = "prefect-rj-iplanrio", editable = "." },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "requests", specifier = ">=2.31.0" },
 ]
