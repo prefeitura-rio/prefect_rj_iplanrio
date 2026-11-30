@@ -1,15 +1,20 @@
 from dataclasses import replace
+from datetime import datetime
 from json import loads
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
-from deltalake import DeltaTable
-from fixtures import PEOPLE, UPDATE_SEQ, all_docs_page, cpf_document, revision
+from deltalake import DeltaTable, write_deltalake
+from fixtures import PEOPLE, UPDATE_SEQ, all_docs_page, changes_page, cpf_document, revision
+from pyarrow import Table as ArrowTable
+from pyarrow import schema as arrow_schema
+from pyarrow import string
 from pyarrow.parquet import ParquetWriter, read_table
 from pydantic import JsonValue
 from toolkit.executor.couchdb import convert_change
 from toolkit.executor.engines.couchdb import write_page
-from toolkit.executor.requests import Table
+from toolkit.executor.requests import Changes, Table
 from toolkit.executor.sources.backends.couchdb import CouchDBSource
 from toolkit.executor.sources.models import CouchDBChanges
 from toolkit.executor.sources.protocols import DBConn
@@ -17,12 +22,15 @@ from toolkit.types import Chunks
 from yaml import safe_load
 
 from utils import tasks
-from utils.couchdb import BCADASTRO
+from utils.couchdb import BCADASTRO, read_resume_sequence
 from utils.delta import dump_to_delta
 from utils.origins import read_request
-from utils.types import Database, Read
+from utils.types import Database, DumpOptions, Read
 
 CPF_IDS = ["00000000272", "00000000353", "00000008001"]
+
+CAPTURED = datetime(2026, 11, 25, 3, 30, tzinfo=ZoneInfo("America/Sao_Paulo"))
+"""The capture time of a daily run of a bcadastro schedule."""
 
 
 def test_the_bcadastro_columns_are_those_of_the_destination_without_the_airbyte_ones() -> None:
@@ -255,12 +263,13 @@ async def test_a_database_that_reads_one_chunk_at_a_time_refuses_concurrency(mon
         pytest.param("rj_iplanrio__bcadastro_chcaepf", "chcaepf_bcadastros", None, id="activities"),
     ],
 )
-async def test_a_bcadastro_pipeline_dumps_what_its_prod_schedule_says(
+async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_reloads_monthly(
     monkeypatch, pipeline, database, key_width
 ) -> None:
-    """Build the dump from the parameters of the prod schedule.
+    """Build both dumps from the parameters of the prod schedules.
 
-    They are the database, shape, chunks and more.
+    The daily one appends the changes after the sequence of the table as the capture of
+    the run, and the monthly one overwrites every chunk from `_all_docs`.
     """
     seen = {}
 
@@ -270,28 +279,148 @@ async def test_a_bcadastro_pipeline_dumps_what_its_prod_schedule_says(
 
     config = safe_load((Path(__file__).parent.parent / "pipelines" / pipeline / "prefect.yaml").read_text())
     [prod] = [deployment for deployment in config["deployments"] if deployment["name"].endswith("--prod")]
-    [schedule] = prod["schedules"]
-    parameters = schedule["parameters"]
+    schedules = {schedule["slug"].rsplit("-", 1)[1]: schedule["parameters"] for schedule in prod["schedules"]}
     monkeypatch.setattr(tasks, "load_to_delta", load)
+    monkeypatch.setattr(tasks, "read_resume_sequence", lambda uri: f"42-{uri}")
+    monkeypatch.setattr(tasks, "capture_time", lambda: CAPTURED)
     monkeypatch.setenv("DB_USERNAME", "user")
     monkeypatch.setenv("DB_PASSWORD", "password")
 
-    await tasks.dump_db_to_gcs.fn(
-        parameters["database"], parameters["table"], parameters["read"], bucket="b", options=parameters["options"]
-    )
+    async def dump(parameters) -> None:
+        """Run the dump of one schedule."""
+        await tasks.dump_db_to_gcs.fn(
+            parameters["database"],
+            parameters["table"],
+            parameters["read"],
+            bucket="b",
+            dump_mode=parameters.get("dump_mode", "append"),
+            options=parameters["options"],
+        )
 
+    assert sorted(schedules) == ["daily", "monthly"]
+
+    await dump(schedules["daily"])
     source = seen["source"]
-    assert (source.shape, source.origin, source.conn.hostname, source.conn.port) == (
-        BCADASTRO,
-        Table(database),
-        "10.2.231.241",
-        6984,
-    )
+    assert (source.shape, source.conn.hostname, source.conn.port) == (BCADASTRO, "10.2.231.241", 6984)
+    assert source.origin == Changes(f"42-{seen['destination'].uri}", database)
     assert (seen["destination"].dataset_id, seen["destination"].table_id, seen["mode"]) == (
         "brutos_bcadastro",
         database,
         "append",
     )
+    assert seen["options"] == {"columns": {"add_timestamp": True}, "capture": CAPTURED}
+
+    await dump(schedules["monthly"])
+    source = seen["source"]
+    assert (source.shape, source.origin, seen["destination"].table_id, seen["mode"]) == (
+        BCADASTRO,
+        Table(database),
+        database,
+        "overwrite",
+    )
     assert source.key_width == key_width
     assert seen["options"]["chunks"]["column"] == "id"
     assert seen["options"]["columns"] == {"add_timestamp": True}
+
+
+def write_sequences(uri: str, rows: list[tuple[str | None, str]]) -> None:
+    """Write a bcadastro table of ids with the `seq` and `last_seq` of each row."""
+    write_deltalake(
+        uri,
+        ArrowTable.from_pylist(
+            [{"id": str(index), "seq": seq, "last_seq": last} for index, (seq, last) in enumerate(rows)],
+            schema=arrow_schema([("id", string()), ("seq", string()), ("last_seq", string())]),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        pytest.param(
+            [(None, "12-b"), (None, "9-a"), (None, "10-c")],
+            "9-a",
+            id="after_a_load_the_earliest_page_by_its_number",
+        ),
+        pytest.param(
+            [(None, "9-a"), ("15-x", "20-d"), ("21-y", "30-e"), ("8-z", "11-f")],
+            "30-e",
+            id="after_merges_the_end_of_the_latest_changes",
+        ),
+        pytest.param(
+            [(None, "40-a"), (None, "45-b"), ("21-y", "30-e")],
+            "40-a",
+            id="after_a_reload_the_load_when_it_is_later_than_the_changes",
+        ),
+    ],
+)
+def test_the_changes_resume_from_the_sequence_that_the_table_holds(tmp_path, rows, expected) -> None:
+    """Resume from the later of the earliest loaded page and the end of the changes."""
+    uri = str(tmp_path / "table")
+    write_sequences(uri, rows)
+
+    assert read_resume_sequence(uri) == expected
+
+
+def test_changes_cannot_resume_without_a_loaded_table(tmp_path) -> None:
+    """Refuse to guess a sequence for a table that was never loaded."""
+    with pytest.raises(ValueError, match=r"load .* from _all_docs first"):
+        read_resume_sequence(str(tmp_path / "missing"))
+
+
+async def test_the_changes_are_appended_to_a_loaded_table_and_the_reload_drops_them(fake_api, tmp_path) -> None:
+    """Load the people in chunks, append the changes after the load, then reload.
+
+    A person changed twice keeps its last change in the capture, the newest
+    `_prefect_extracted_at` of an id is its current version, the next read resumes from
+    the end of the changes, and the monthly overwrite leaves one row for each document.
+    """
+    uri = str(tmp_path / "t")
+    people = [cpf_document(number) for number in PEOPLE]
+    first, second, _ = CPF_IDS
+    renamed = {**people[0], "_rev": f"2-{revision(first)[2:]}", "nomeContribuinte": "NOVO NOME"}
+    again = {**renamed, "_rev": f"3-{revision(first)[2:]}", "nomeContribuinte": "OUTRO NOME"}
+    newcomer: dict[str, JsonValue] = {"_id": "00000009999", "_rev": revision("00000009999")}
+    conn = DBConn("127.0.0.1", fake_api.server.server_port, "ignored", "user", "password")
+    source = CouchDBSource(conn, shape=BCADASTRO, secure=False, key_width=11, concurrency=1)
+    chunks: Chunks = {"column": "id", "width": 5_000, "begin": 0, "end": 9_999}
+    load: DumpOptions = {"chunks": chunks, "columns": {"add_timestamp": True}}
+    append: DumpOptions = {"columns": {"add_timestamp": True}, "capture": CAPTURED}
+    table = replace(source, origin=read_request("couchdb", {"table": "chcpf_bcadastros"}, True))
+
+    def reply_all_docs(documents: list[dict[str, JsonValue]]) -> None:
+        """Queue an `_all_docs` read: two documents in chunk one, one in chunk two."""
+        fake_api.replies.append((200, {"db_name": "ignored"}))
+        fake_api.replies.extend(
+            (200, loads(all_docs_page(page, 3))) for page in [documents[:2], [documents[2]], [], []]
+        )
+
+    reply_all_docs(people)
+    await dump_to_delta(table, uri, "overwrite", load)
+    since = read_resume_sequence(uri)
+    changes = [(616823200, renamed), (616823201, newcomer), (616823202, again)]
+    fake_api.replies.append((200, {"db_name": "ignored"}))
+    fake_api.replies.append((200, loads(changes_page(changes, pending=0))))
+
+    await dump_to_delta(
+        replace(source, origin=read_request("couchdb", {"table": "chcpf_bcadastros", "since": since}, False)),
+        uri,
+        "append",
+        append,
+    )
+    rows = DeltaTable(uri).to_pyarrow_table().to_pylist()
+    latest = {row["id"]: row for row in sorted(rows, key=lambda row: row["_prefect_extracted_at"])}
+
+    assert since == UPDATE_SEQ
+    assert sorted(row["id"] for row in rows) == sorted([*CPF_IDS, first, "00000009999"])
+    assert {row["batch"] for row in rows if row["seq"]} == {CAPTURED.date().isoformat()}
+    assert loads(latest[first]["doc"])["nomeContribuinte"] == "OUTRO NOME"
+    assert (latest[second]["seq"], loads(latest[second]["doc"])) == (None, people[1])
+    assert read_resume_sequence(uri) == "616823202-g1AAAAKTeJzLYWBg"
+
+    reply_all_docs([again, people[1], people[2]])
+    await dump_to_delta(table, uri, "overwrite", load)
+    reloaded = DeltaTable(uri).to_pyarrow_table().to_pylist()
+
+    assert sorted(row["id"] for row in reloaded) == CPF_IDS
+    assert {row["seq"] for row in reloaded} == {None}

@@ -421,18 +421,29 @@ def compact(uri: str) -> None:
 
 
 def maintain(uri: str) -> None:
-    """Write a checkpoint and remove the files that no version reads any more.
+    """Write a checkpoint and remove the files that the current version does not read.
 
-    BigQuery replays the log of the table, so a checkpoint keeps its queries fast.
+    BigQuery replays the log of the table, so a checkpoint keeps its queries fast. The
+    vacuum is full: it also removes the files that no commit ever added, which a write
+    leaves when its commit fails. A file younger than the retention is kept, since a
+    write may still be about to commit it.
     """
     table = DeltaTable(uri)
     table.create_checkpoint()
-    table.vacuum(retention_hours=VACUUM_RETENTION_HOURS, dry_run=False)
+    table.vacuum(retention_hours=VACUUM_RETENTION_HOURS, dry_run=False, full=True)
 
 
 def table_exists(uri: str) -> bool:
     """Return whether a Delta table lives at `uri`."""
     return DeltaTable.is_deltatable(uri)
+
+
+def open_dataset(uri: str) -> Dataset:
+    """Return the current version of the Delta table at `uri`, read lazily.
+
+    Raise `TableNotFoundError` if no Delta table lives at `uri`.
+    """
+    return cast("Dataset", DeltaTable(uri).to_pyarrow_dataset())  # pyright: ignore[reportUnknownMemberType]  # deltalake types it loosely
 
 
 def inspect_table(uri: str) -> TableReport:
@@ -444,8 +455,7 @@ def inspect_table(uri: str) -> TableReport:
     sizes = cast(
         "list[int]", arrow_table(table.get_add_actions())["size_bytes"].to_pylist()
     )
-    source = cast("Dataset", table.to_pyarrow_dataset())  # pyright: ignore[reportUnknownMemberType]  # deltalake types it loosely
-    chunks = source.to_table(columns=[BATCH_COLUMN])
+    chunks = open_dataset(uri).to_table(columns=[BATCH_COLUMN])
     keys = cast("list[str]", chunks.column(BATCH_COLUMN).unique().to_pylist())
     stamp = cast("int", table.history(1)[0]["timestamp"])
 

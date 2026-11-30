@@ -45,6 +45,7 @@ deployments:
         namespace: pipelines-staging
         secretName: pipelines-infisical
         image_pull_policy: Always
+        active_deadline_seconds: 172800
         env:
           INFISICAL_URL: https://infisical.iplan.dados.rio
           INFISICAL_PROJECT_ID: 17f5c1ee-4ee5-446e-9ce4-9910b2657fd0
@@ -67,6 +68,7 @@ deployments:
         namespace: pipelines-prod
         secretName: pipelines-infisical
         image_pull_policy: Always
+        active_deadline_seconds: 172800
         env:
           INFISICAL_URL: https://infisical.iplan.dados.rio
           INFISICAL_PROJECT_ID: 17f5c1ee-4ee5-446e-9ce4-9910b2657fd0
@@ -74,7 +76,7 @@ deployments:
           INFISICAL_PATHS: /rj_iplanrio__bcadastro_chcno,/shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
     schedules:
-      - cron: "0 4 * * *"
+      - cron: "0 4 1-2,4-31 * *"
         timezone: America/Sao_Paulo
         slug: chcno-daily
         parameters:
@@ -88,6 +90,27 @@ deployments:
           table:
             dataset_id: brutos_bcadastro
             table_id: chcno_bcadastros
+          read:
+            table: chcno_bcadastros
+            since: table
+          options:
+            columns:
+              add_timestamp: true
+      - cron: "0 4 3 * *"
+        timezone: America/Sao_Paulo
+        slug: chcno-monthly
+        parameters:
+          database:
+            type: couchdb
+            host: 10.2.231.241
+            port: 6984
+            database: chcno_bcadastros
+            options:
+              shape: utils.couchdb:BCADASTRO
+          table:
+            dataset_id: brutos_bcadastro
+            table_id: chcno_bcadastros
+          dump_mode: overwrite
           read:
             table: chcno_bcadastros
           options:
