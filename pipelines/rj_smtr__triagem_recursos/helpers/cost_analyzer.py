@@ -76,14 +76,15 @@ def calcular_custo_chamada(
     :param aplicar_cache_estatico: Flag para aplicar desconto no prompt de sistema padrão.
     :returns: Dicionário contendo custo_total_usd, custo_sem_cache_usd e economia_cache_usd.
     """
-    mod_clean = modelo.lower().replace("vertex/", "").replace("google/", "")
+    mod_clean = modelo.lower().rsplit("/", 1)[-1]
     tabela = TABELA_PRECOS_PADRAO.get(mod_clean)
     if not tabela:
         tabela = TabelaPrecoModelo(nome_modelo=modelo, preco_in_1m=0.75, preco_out_1m=3.75)
 
-    if aplicar_cache_estatico and cached_tokens == 0 and prompt_tokens > 1500:
-        tokens_cache = 1500
-        tokens_in_puro = max(0, prompt_tokens - 1500)
+    tokens_prompt_base = 1500
+    if aplicar_cache_estatico and cached_tokens == 0 and prompt_tokens > tokens_prompt_base:
+        tokens_cache = tokens_prompt_base
+        tokens_in_puro = max(0, prompt_tokens - tokens_prompt_base)
     else:
         tokens_cache = cached_tokens
         tokens_in_puro = max(0, prompt_tokens - cached_tokens)

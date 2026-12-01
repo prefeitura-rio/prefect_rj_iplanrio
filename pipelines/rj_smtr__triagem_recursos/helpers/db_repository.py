@@ -28,6 +28,7 @@ Fluxo de Dependências:
 import json
 import re
 import string
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -36,19 +37,28 @@ import numpy as np
 import psycopg2
 from psycopg2.extras import RealDictCursor, execute_values
 
+from pipelines.rj_smtr__triagem_recursos.constants import (
+    CLASSES_HITL_VERDE_PADRAO,
+    LOCAL_PDFS_DIR,
+    ORIGENS_ESPELHO_VALIDAS,
+    PIPELINE_DIR,
+    TABELA_CAIXA_ESPELHO,
+    TABELA_CALIBRACAO,
+    TABELA_EVENTOS,
+    TABELA_FILA,
+    TABELA_PAPEIS,
+    TABELA_PREDICOES,
+    TABELA_PROCESSOS,
+    TABELA_REVISOES,
+    TIPOS_EVENTO_VALIDOS,
+    VIEW_CAIXA_STATUS,
+    VIEW_PREDICAO_ATUAL,
+    StatusProcessamento,
+)
 from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
-
-from pipelines.rj_smtr__triagem_recursos.constants import (
-    LOCAL_PDFS_DIR,
-    PIPELINE_DIR,
-    TABELA_CALIBRACAO,
-    TABELA_FILA,
-    TABELA_PREDICOES,
-    TABELA_PROCESSOS,
-    StatusProcessamento,
-)
+MIN_PAGINAS_VAZIAS_SALTO = 2
 
 
 def load_query(anchor: str, name: str, **kwargs: Any) -> str:
@@ -61,7 +71,7 @@ def load_query(anchor: str, name: str, **kwargs: Any) -> str:
     sql_path = Path(anchor).parent / "queries" / f"{name}.sql"
     if not sql_path.exists():
         sql_path = PIPELINE_DIR / "queries" / f"{name}.sql"
-    with open(sql_path, encoding="utf-8") as sql_file:
+    with sql_path.open(encoding="utf-8") as sql_file:
         raw_sql = sql_file.read()
     raw_sql = re.sub(r"\{#.*?#\}", "", raw_sql, flags=re.DOTALL)
     template = string.Template(raw_sql)
@@ -134,7 +144,7 @@ def _parse_data_autuacao(valor: Any) -> date | None:
         return None
     for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d/%m/%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            return datetime.strptime(bruto[:19], fmt).date()
+            return datetime.strptime(bruto[:19], fmt).date()  # noqa: DTZ007
         except ValueError:
             continue
     return None
@@ -307,7 +317,7 @@ def _extrair_mensagem_erro(resultado: dict[str, Any]) -> str:
     return bruto[:1000]
 
 
-def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) -> None:
+def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) -> None:  # noqa: PLR0912, PLR0915
     """Persiste predições válidas e atualiza documentos/fila (sem predição falsa em ERRO_PROCESSAMENTO).
 
     :param db_url: URL de conexão do PostgreSQL.
@@ -351,9 +361,15 @@ def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) 
         "update_processo_protocolo_documento",
         tabela_processos=TABELA_PROCESSOS,
     )
+    query_update_data_aut = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "update_processo_data_autuacao",
+        tabela_processos=TABELA_PROCESSOS,
+    )
 
     docs_por_proc: dict[str, str] = {}
     protos_por_proc: dict[str, str] = {}
+    datas_por_proc: dict[str, date] = {}
     for r in resultados:
         proc_id = r.get("processo_id")
         if not proc_id:
@@ -367,9 +383,13 @@ def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) 
         proto_raw = str(r.get("protocolo_documento_sei") or "").strip()[:64]
         if proto_raw:
             protos_por_proc.setdefault(pid_str, proto_raw)
+        dt_aut = _parse_data_autuacao(r.get("data_autuacao"))
+        if dt_aut is not None:
+            datas_por_proc.setdefault(pid_str, dt_aut)
 
     docs_para_atualizar = list(docs_por_proc.items())
     protos_para_atualizar = list(protos_por_proc.items())
+    datas_para_atualizar = list(datas_por_proc.items())
 
     ids_sucesso = list({str(r["processo_id"]) for r in resultados_sucesso if r.get("processo_id")})
     erros_por_proc: dict[str, str] = {}
@@ -392,6 +412,9 @@ def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) 
             if protos_para_atualizar and _possui_coluna_protocolo_documento(cursor):
                 execute_values(cursor, query_update_proto, protos_para_atualizar)
 
+            if datas_para_atualizar:
+                execute_values(cursor, query_update_data_aut, datas_para_atualizar)
+
             if ids_sucesso:
                 cursor.execute(
                     query_update_fila,
@@ -413,7 +436,7 @@ def persistir_lote_resultados_ia(db_url: str, resultados: list[dict[str, Any]]) 
         conn.close()
 
 
-def registrar_processo_e_enfileirar(
+def registrar_processo_e_enfileirar(  # noqa: PLR0913, PLR0917
     cursor: Any,
     query_upsert_proc: str,
     query_enfileirar: str,
@@ -448,7 +471,31 @@ def registrar_processo_e_enfileirar(
     return proc_id
 
 
-def _avaliar_pagina_sei(
+def _resolver_data_item_sei(
+    item: dict[str, Any],
+    cliente_sei: Any | None,
+    datas_cache: dict[str, date | None],
+) -> date | None:
+    """Obtém a data de autuação de um processo SEI com cache e fallback via ``/atividade/listar``."""
+    dt_direta = _parse_data_autuacao(item.get("data_autuacao"))
+    if dt_direta is not None:
+        return dt_direta
+    id_proc = str(item.get("id_procedimento_sei") or "").strip()
+    if not id_proc:
+        return None
+    if id_proc in datas_cache:
+        return datas_cache[id_proc]
+    if cliente_sei is not None and hasattr(cliente_sei, "consultar_data_autuacao_processo"):
+        num_sei = str(item.get("numero_processo_sei") or item.get("numero_processo") or "").strip() or None
+        dt_str = cliente_sei.consultar_data_autuacao_processo(id_proc, numero_processo_sei=num_sei)
+        dt_resolvida = _parse_data_autuacao(dt_str)
+    else:
+        dt_resolvida = None
+    datas_cache[id_proc] = dt_resolvida
+    return dt_resolvida
+
+
+def _avaliar_pagina_sei(  # noqa: PLR0912, PLR0913, PLR0915
     cursor: Any,
     query_ja_triados: str,
     pagina_processos: list[dict[str, Any]],
@@ -456,8 +503,51 @@ def _avaliar_pagina_sei(
     apenas_nao_atribuidos: bool,
     ignorar_com_marcador: bool,
     ordem_mais_antigos: bool,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Filtra processos de uma página do SEI contra o banco e regras de marcador/atribuição."""
+    cliente_sei: Any | None = None,
+    dt_inicio: date | None = None,
+    dt_fim: date | None = None,
+    datas_cache: dict[str, date | None] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filtra processos de uma página do SEI contra o banco, marcador/atribuição e janela de datas."""
+    cache = datas_cache if datas_cache is not None else {}
+    filtrar_data = dt_inicio is not None or dt_fim is not None
+
+    min_dt_pg: date | None = None
+    max_dt_pg: date | None = None
+    pagina_toda_dentro = not filtrar_data
+    antes_data_inicio = False
+    apos_data_fim = False
+
+    if filtrar_data and pagina_processos:
+        dt_primeiro = _resolver_data_item_sei(pagina_processos[0], cliente_sei, cache)
+        dt_ultimo = (
+            _resolver_data_item_sei(pagina_processos[-1], cliente_sei, cache)
+            if len(pagina_processos) > 1
+            else dt_primeiro
+        )
+        datas_borda = [d for d in (dt_primeiro, dt_ultimo) if d is not None]
+        if datas_borda:
+            min_dt_pg = min(datas_borda)
+            max_dt_pg = max(datas_borda)
+            if dt_inicio is not None and max_dt_pg < dt_inicio:
+                antes_data_inicio = True
+            elif dt_fim is not None and min_dt_pg > dt_fim:
+                apos_data_fim = True
+            elif (dt_inicio is None or min_dt_pg >= dt_inicio) and (dt_fim is None or max_dt_pg <= dt_fim):
+                pagina_toda_dentro = True
+
+    if antes_data_inicio or apos_data_fim:
+        return [], {
+            "lidos": len(pagina_processos),
+            "ja_no_banco": 0,
+            "pulados_sei": 0,
+            "fora_data": len(pagina_processos),
+            "antes_data_inicio": antes_data_inicio,
+            "apos_data_fim": apos_data_fim,
+            "min_data": min_dt_pg.isoformat() if min_dt_pg else None,
+            "max_data": max_dt_pg.isoformat() if max_dt_pg else None,
+        }
+
     numeros_pagina = [
         str(p.get("numero_processo_sei") or p.get("numero_processo") or "").strip()
         for p in pagina_processos
@@ -468,6 +558,7 @@ def _avaliar_pagina_sei(
     itens_ordenados = reversed(pagina_processos) if ordem_mais_antigos else pagina_processos
     elegiveis: list[dict[str, Any]] = []
     pulados_sei = 0
+    fora_data = 0
 
     for p in itens_ordenados:
         num_sei = str(p.get("numero_processo_sei") or p.get("numero_processo") or "").strip()
@@ -479,17 +570,37 @@ def _avaliar_pagina_sei(
         if apenas_nao_atribuidos and p.get("usuario_atribuido_sigla"):
             pulados_sei += 1
             continue
-        elegiveis.append(p)
+        if filtrar_data and not pagina_toda_dentro:
+            dt_item = _resolver_data_item_sei(p, cliente_sei, cache)
+            if dt_item is None:
+                fora_data += 1
+                continue
+            if (dt_inicio is not None and dt_item < dt_inicio) or (dt_fim is not None and dt_item > dt_fim):
+                fora_data += 1
+                continue
+            item_enriquecido = {**p, "data_autuacao": dt_item.isoformat()}
+        elif filtrar_data and not p.get("data_autuacao"):
+            id_proc = str(p.get("id_procedimento_sei") or "").strip()
+            dt_cached = cache.get(id_proc)
+            item_enriquecido = {**p, "data_autuacao": dt_cached.isoformat()} if dt_cached is not None else p
+        else:
+            item_enriquecido = p
+        elegiveis.append(item_enriquecido)
 
-    stats = {
+    stats: dict[str, Any] = {
         "lidos": len(pagina_processos),
         "ja_no_banco": len(ja_triados),
         "pulados_sei": pulados_sei,
+        "fora_data": fora_data,
+        "antes_data_inicio": False,
+        "apos_data_fim": False,
+        "min_data": min_dt_pg.isoformat() if min_dt_pg else None,
+        "max_data": max_dt_pg.isoformat() if max_dt_pg else None,
     }
     return elegiveis, stats
 
 
-def _iterar_candidatos_sei_inteligente(
+def _iterar_candidatos_sei_inteligente(  # noqa: PLR0912, PLR0913, PLR0915
     cliente_sei: Any,
     cursor: Any,
     query_ja_triados: str,
@@ -499,18 +610,28 @@ def _iterar_candidatos_sei_inteligente(
     ignorar_com_marcador: bool,
     ordem_mais_antigos: bool,
     pagina_inicial_sei: int | None,
+    dt_inicio: date | None = None,
+    dt_fim: date | None = None,
 ) -> Any:
-    """Itera páginas do SEI começando pelos mais antigos (fim da caixa) com salto exponencial."""
+    """Itera páginas do SEI começando pelos mais antigos (fim da caixa) com salto exponencial e filtro de data."""
     pag_0, total_itens = cliente_sei.listar_pagina_caixa_com_total(limit=tam_pagina, start=0)
     if not pag_0:
         return
 
-    cache: dict[int, tuple[list[dict[str, Any]], dict[str, int]]] = {}
+    cache: dict[int, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+    datas_cache: dict[str, date | None] = {}
 
-    def obter_ou_avaliar(pag_idx: int, raw_preloaded: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    def obter_ou_avaliar(
+        pag_idx: int,
+        raw_preloaded: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if pag_idx in cache:
             return cache[pag_idx]
-        itens_raw = raw_preloaded if raw_preloaded is not None else cliente_sei.listar_pagina_caixa_com_total(limit=tam_pagina, start=pag_idx)[0]
+        itens_raw = (
+            raw_preloaded
+            if raw_preloaded is not None
+            else cliente_sei.listar_pagina_caixa_com_total(limit=tam_pagina, start=pag_idx)[0]
+        )
         res = _avaliar_pagina_sei(
             cursor,
             query_ja_triados,
@@ -518,6 +639,10 @@ def _iterar_candidatos_sei_inteligente(
             apenas_nao_atribuidos=apenas_nao_atribuidos,
             ignorar_com_marcador=ignorar_com_marcador,
             ordem_mais_antigos=ordem_mais_antigos,
+            cliente_sei=cliente_sei,
+            dt_inicio=dt_inicio,
+            dt_fim=dt_fim,
+            datas_cache=datas_cache,
         )
         cache[pag_idx] = res
         return res
@@ -532,22 +657,27 @@ def _iterar_candidatos_sei_inteligente(
                 if not st_p["lidos"]:
                     break
                 yield (pag_idx, ultima_pagina, el_p, st_p)
+                if dt_inicio is not None and st_p.get("antes_data_inicio"):
+                    break
         return
 
-    cache[0] = _avaliar_pagina_sei(
-        cursor,
-        query_ja_triados,
-        pag_0,
-        apenas_nao_atribuidos=apenas_nao_atribuidos,
-        ignorar_com_marcador=ignorar_com_marcador,
-        ordem_mais_antigos=ordem_mais_antigos,
-    )
     cursor_pag = ultima_pagina if pagina_inicial_sei is None else max(0, min(ultima_pagina, pagina_inicial_sei))
     vazias_consecutivas = 0
 
     while cursor_pag >= 0:
-        el_pg, st_pg = obter_ou_avaliar(cursor_pag)
+        el_pg, st_pg = obter_ou_avaliar(cursor_pag, pag_0 if cursor_pag == 0 else None)
         yield (cursor_pag, ultima_pagina, el_pg, st_pg)
+
+        # Em varredura reversa (antigos -> recentes), ao ultrapassar dt_fim não há mais itens na janela.
+        if dt_fim is not None and st_pg.get("apos_data_fim"):
+            logger.info(
+                "SEI filtro de data: página %d/%d ultrapassou data_fim (%s > %s). Encerrando varredura.",
+                cursor_pag,
+                ultima_pagina,
+                st_pg.get("min_data"),
+                dt_fim.isoformat(),
+            )
+            break
 
         if el_pg:
             vazias_consecutivas = 0
@@ -555,24 +685,42 @@ def _iterar_candidatos_sei_inteligente(
             continue
 
         vazias_consecutivas += 1
-        if vazias_consecutivas < 2 or cursor_pag == 0:
+        if vazias_consecutivas < MIN_PAGINAS_VAZIAS_SALTO or cursor_pag == 0:
             cursor_pag -= 1
             continue
 
         passo = 1
         high_vazia = cursor_pag
         low_nao_vazia: int | None = None
+        overshoot_pos_fim: int | None = None
         while high_vazia - passo >= 0:
             probe = high_vazia - passo
-            el_probe, _ = obter_ou_avaliar(probe)
+            el_probe, st_probe = obter_ou_avaliar(probe, pag_0 if probe == 0 else None)
             if el_probe:
                 low_nao_vazia = probe
+                break
+            if dt_fim is not None and st_probe.get("apos_data_fim"):
+                overshoot_pos_fim = probe
                 break
             high_vazia = probe
             passo *= 2
 
+        if low_nao_vazia is None and overshoot_pos_fim is not None:
+            # O salto ultrapassou data_fim: reduz binariamente até voltar para dentro da janela [dt_inicio, dt_fim].
+            lo_b, hi_b = overshoot_pos_fim + 1, high_vazia - 1
+            while lo_b <= hi_b:
+                mid = (lo_b + hi_b) // 2
+                el_m, st_m = obter_ou_avaliar(mid, pag_0 if mid == 0 else None)
+                if el_m:
+                    low_nao_vazia = mid
+                    break
+                if st_m.get("apos_data_fim"):
+                    lo_b = mid + 1
+                else:
+                    hi_b = mid - 1
+
         if low_nao_vazia is None:
-            if high_vazia > 0 and obter_ou_avaliar(0)[0]:
+            if overshoot_pos_fim is None and high_vazia > 0 and obter_ou_avaliar(0, pag_0)[0]:
                 low_nao_vazia = 0
             else:
                 break
@@ -581,14 +729,14 @@ def _iterar_candidatos_sei_inteligente(
         fronteira = low_nao_vazia
         while lo <= hi:
             mid = (lo + hi) // 2
-            if obter_ou_avaliar(mid)[0]:
+            if obter_ou_avaliar(mid, pag_0 if mid == 0 else None)[0]:
                 fronteira = mid
                 lo = mid + 1
             else:
                 hi = mid - 1
 
         logger.info(
-            "SEI salto inteligente: pulando páginas já processadas até a fronteira %d/%d.",
+            "SEI salto inteligente: pulando páginas já processadas/fora da janela até a fronteira %d/%d.",
             fronteira,
             ultima_pagina,
         )
@@ -596,7 +744,7 @@ def _iterar_candidatos_sei_inteligente(
         cursor_pag = fronteira
 
 
-def buscar_processos_para_triagem_ou_fallback(
+def buscar_processos_para_triagem_ou_fallback(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     db_url: str,
     is_local: bool = False,
     fonte_pdf: str = "sei",
@@ -724,12 +872,17 @@ def buscar_processos_para_triagem_ou_fallback(
     if fonte_pdf == "sei":
         if cliente_sei is None:
             raise RuntimeError("cliente_sei obrigatório quando fonte_pdf='sei'.")
+        dt_inicio_filtro = _parse_data_autuacao(data_inicio)
+        dt_fim_filtro = _parse_data_autuacao(data_fim)
         logger.info(
-            "Listando processos da caixa da JARI no SEI (limite=%d | mais_antigos=%s | sem_marcador=%s | nao_atribuidos=%s)...",
+            "Listando processos da caixa da JARI no SEI (limite=%d | mais_antigos=%s | sem_marcador=%s | "
+            "nao_atribuidos=%s | data_inicio=%s | data_fim=%s)...",
             limite,
             ordem_mais_antigos,
             ignorar_com_marcador,
             apenas_nao_atribuidos,
+            dt_inicio_filtro.isoformat() if dt_inicio_filtro else "—",
+            dt_fim_filtro.isoformat() if dt_fim_filtro else "—",
         )
 
         query_ja_triados = load_query(
@@ -752,6 +905,7 @@ def buscar_processos_para_triagem_ou_fallback(
         total_lidos = 0
         total_ja_triados = 0
         total_pulados_sei = 0
+        total_fora_data = 0
         vistos_sei: set[str] = set()
         processos_sincronizados: list[dict[str, Any]] = []
 
@@ -768,6 +922,8 @@ def buscar_processos_para_triagem_ou_fallback(
                         ignorar_com_marcador=ignorar_com_marcador,
                         ordem_mais_antigos=ordem_mais_antigos,
                         pagina_inicial_sei=pagina_inicial_sei,
+                        dt_inicio=dt_inicio_filtro,
+                        dt_fim=dt_fim_filtro,
                     )
                 else:
                     raw_iter = (
@@ -775,6 +931,7 @@ def buscar_processos_para_triagem_ou_fallback(
                         if hasattr(cliente_sei, "iterar_paginas_caixa")
                         else iter([cliente_sei.listar_processos_caixa()])
                     )
+                    datas_cache_fallback: dict[str, date | None] = {}
 
                     def _adaptar_iterador() -> Any:
                         for idx_pg, pg_bruta in enumerate(raw_iter):
@@ -787,6 +944,10 @@ def buscar_processos_para_triagem_ou_fallback(
                                 apenas_nao_atribuidos=apenas_nao_atribuidos,
                                 ignorar_com_marcador=ignorar_com_marcador,
                                 ordem_mais_antigos=False,
+                                cliente_sei=cliente_sei,
+                                dt_inicio=dt_inicio_filtro,
+                                dt_fim=dt_fim_filtro,
+                                datas_cache=datas_cache_fallback,
                             )
                             yield (idx_pg, idx_pg, el_pg, st_pg)
 
@@ -796,6 +957,7 @@ def buscar_processos_para_triagem_ou_fallback(
                     total_lidos += st_pg["lidos"]
                     total_ja_triados += st_pg["ja_no_banco"]
                     total_pulados_sei += st_pg["pulados_sei"]
+                    total_fora_data += int(st_pg.get("fora_data", 0))
 
                     for p in elegiveis_pg:
                         num_sei = str(p.get("numero_processo_sei") or p.get("numero_processo") or "").strip()
@@ -806,6 +968,7 @@ def buscar_processos_para_triagem_ou_fallback(
                         id_proc = str(p.get("id_procedimento_sei") or "")
                         id_doc = str(p.get("id_documento_sei") or "")
                         data_aut = _parse_data_autuacao(p.get("data_autuacao"))
+                        auto_sei = str(p.get("numero_auto_infracao") or "AUTO_SEI").strip()[:20] or "AUTO_SEI"
 
                         proc_id = registrar_processo_e_enfileirar(
                             cursor=cursor,
@@ -814,7 +977,7 @@ def buscar_processos_para_triagem_ou_fallback(
                             numero_sei=num_sei,
                             id_procedimento_sei=id_proc or None,
                             id_documento_sei=id_doc or None,
-                            numero_auto_infracao="AUTO_SEI",
+                            numero_auto_infracao=auto_sei,
                             origem_lote=origem_lote_val,
                             data_autuacao=data_aut,
                         )
@@ -822,7 +985,7 @@ def buscar_processos_para_triagem_ou_fallback(
                         p_item = dict(p)
                         p_item["processo_id"] = proc_id
                         p_item["id_documento_sei"] = id_doc or None
-                        p_item["numero_auto_infracao"] = "AUTO_SEI"
+                        p_item["numero_auto_infracao"] = auto_sei
                         p_item["nome_arquivo_origem"] = f"{num_sei.replace('/', '_')}.pdf"
                         processos_sincronizados.append(p_item)
 
@@ -830,12 +993,16 @@ def buscar_processos_para_triagem_ou_fallback(
                             break
 
                     logger.info(
-                        "SEI pág %d/%d: %d lido(s) | %d já no banco | %d marcador/atribuído | %d selecionado(s) (%d/%d).",
+                        "SEI pág %d/%d (datas=%s..%s): %d lido(s) | %d já no banco | %d marcador/atribuído | "
+                        "%d fora data | %d selecionado(s) (%d/%d).",
                         pag_idx,
                         ultima_pag,
+                        st_pg.get("min_data") or "—",
+                        st_pg.get("max_data") or "—",
                         st_pg["lidos"],
                         st_pg["ja_no_banco"],
                         st_pg["pulados_sei"],
+                        int(st_pg.get("fora_data", 0)),
                         len(elegiveis_pg),
                         len(processos_sincronizados),
                         limite,
@@ -851,10 +1018,12 @@ def buscar_processos_para_triagem_ou_fallback(
 
         if not processos_sincronizados:
             logger.info(
-                "SEI: %d inspecionado(s) (%d já no banco | %d marcador/atribuído); nenhum novo elegível.",
+                "SEI: %d inspecionado(s) (%d já no banco | %d marcador/atribuído | %d fora data); "
+                "nenhum novo elegível.",
                 total_lidos,
                 total_ja_triados,
                 total_pulados_sei,
+                total_fora_data,
             )
             return []
 
@@ -908,3 +1077,493 @@ def buscar_processos_para_triagem_ou_fallback(
             }
             for i, arq in enumerate(arquivos_locais[:limite], 1)
         ]
+
+
+# ==============================================================================
+# ESPELHO DA CAIXA, CARGA POR JARISTA E EVENTOS DE AÇÕES NO SEI (SCHEMA CAIXA/MCP)
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class ObservacaoEspelho:
+    """Retrato observado ou gravado no SEI de um processo conhecido pela pipeline."""
+
+    processo_id: str
+    id_procedimento_sei: str
+    observado_em: datetime
+    origem: str = "ESCRITA_PIPELINE"
+    na_caixa: bool = True
+    saiu_da_caixa_em: datetime | None = None
+    responsavel_id: str | None = None
+    responsavel_login: str | None = None
+    responsavel_nome: str | None = None
+    marcador_id: str | None = None
+    marcador_nome: str | None = None
+    parecer_assinado: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.origem not in ORIGENS_ESPELHO_VALIDAS:
+            raise ValueError(f"Origem de espelho inválida: {self.origem!r}")
+        if not self.na_caixa and self.saiu_da_caixa_em is None:
+            raise ValueError("saiu_da_caixa_em é obrigatório quando na_caixa=False.")
+        if self.responsavel_login is not None:
+            normalizado = self.responsavel_login.strip().lower() or None
+            object.__setattr__(self, "responsavel_login", normalizado)
+
+
+@dataclass(frozen=True)
+class CargaJarista:
+    """Resumo da carga aberta de um jarista no espelho da caixa."""
+
+    login: str
+    por_faixa: dict[str, int] = field(default_factory=dict)
+    total_aberto: int = 0
+    hitl_pendente: int = 0
+    pendente_revisao_total: int = 0
+
+
+def listar_jaristas_ativos(db_url: str) -> list[str]:
+    """Lista os logins SEI dos jaristas ativos cadastrados em ``public.papeis``.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :returns: Lista ordenada de logins SEI em minúsculas com papel ``JARISTA`` ativo.
+    """
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "listar_jaristas_ativos",
+        tabela_papeis=TABELA_PAPEIS,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(query)
+            return [str(row[0]).strip().lower() for row in cursor.fetchall() if row[0]]
+    finally:
+        conn.close()
+
+
+def consultar_carga_jaristas(
+    db_url: str,
+    logins: list[str] | None = None,
+    classes_hitl_verde: frozenset[str] = CLASSES_HITL_VERDE_PADRAO,
+) -> dict[str, CargaJarista]:
+    """Consulta a carga aberta por jarista no espelho da caixa, separando faixas e HITL pendente.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param logins: Lista opcional de logins SEI para filtrar e garantir retorno mesmo com carga zero.
+    :param classes_hitl_verde: Classes que contam como carga HITL mesmo quando na faixa VERDE.
+    :returns: Dicionário ``{login: CargaJarista}`` ordenado por login.
+    """
+    filtro_logins: list[str] | None = None
+    acumulado: dict[str, dict[str, Any]] = {}
+    if logins is not None:
+        filtro_logins = sorted({login.strip().lower() for login in logins if login and login.strip()})
+        for login in filtro_logins:
+            acumulado[login] = {
+                "por_faixa": {},
+                "total_aberto": 0,
+                "hitl_pendente": 0,
+                "pendente_revisao_total": 0,
+            }
+        if not filtro_logins:
+            return {}
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "consultar_carga_jaristas",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+        view_predicao_atual=VIEW_PREDICAO_ATUAL,
+        tabela_revisoes=TABELA_REVISOES,
+        tabela_eventos=TABELA_EVENTOS,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(query, (filtro_logins, filtro_logins))
+            for row in cursor.fetchall():
+                login = str(row["responsavel_login"]).strip().lower()
+                faixa = str(row["faixa_operacional"] or "SEM_FAIXA")
+                classe = str(row["classe_predita"]).strip().lower() if row["classe_predita"] else ""
+                pendente = bool(row["pendente_revisao"])
+                qtd = int(row["quantidade"])
+
+                slot = acumulado.setdefault(
+                    login,
+                    {
+                        "por_faixa": {},
+                        "total_aberto": 0,
+                        "hitl_pendente": 0,
+                        "pendente_revisao_total": 0,
+                    },
+                )
+                slot["por_faixa"][faixa] = slot["por_faixa"].get(faixa, 0) + qtd
+                slot["total_aberto"] += qtd
+                if pendente:
+                    slot["pendente_revisao_total"] += qtd
+                    if faixa != "VERDE" or classe in classes_hitl_verde:
+                        slot["hitl_pendente"] += qtd
+    finally:
+        conn.close()
+
+    return {
+        login: CargaJarista(
+            login=login,
+            por_faixa=dict(dados["por_faixa"]),
+            total_aberto=dados["total_aberto"],
+            hitl_pendente=dados["hitl_pendente"],
+            pendente_revisao_total=dados["pendente_revisao_total"],
+        )
+        for login, dados in sorted(acumulado.items())
+    }
+
+
+def upsert_caixa_espelho(
+    db_url: str,
+    observacoes: list[ObservacaoEspelho],
+    *,
+    conn: Any | None = None,
+) -> int:
+    """Atualiza ``caixa.caixa_espelho`` de forma idempotente, ignorando leituras mais antigas.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param observacoes: Lista de observações do estado do processo no SEI.
+    :param conn: Conexão ``psycopg2`` opcional para reúso dentro de um lote.
+    :returns: Quantidade de linhas efetivamente inseridas ou atualizadas.
+    """
+    if not observacoes:
+        return 0
+
+    por_processo: dict[str, ObservacaoEspelho] = {}
+    for obs in observacoes:
+        atual = por_processo.get(obs.processo_id)
+        if atual is None or obs.observado_em >= atual.observado_em:
+            por_processo[obs.processo_id] = obs
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "upsert_caixa_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    gravadas = 0
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            for obs in por_processo.values():
+                cursor.execute(
+                    query,
+                    (
+                        obs.processo_id,
+                        obs.id_procedimento_sei,
+                        obs.na_caixa,
+                        obs.saiu_da_caixa_em,
+                        obs.responsavel_id,
+                        obs.responsavel_login,
+                        obs.responsavel_nome,
+                        obs.marcador_id,
+                        obs.marcador_nome,
+                        obs.parecer_assinado,
+                        obs.observado_em,
+                        obs.origem,
+                    ),
+                )
+                if cursor.fetchone() is not None:
+                    gravadas += 1
+        active_conn.commit()
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+    logger.info(
+        "Espelho da caixa sincronizado: %d de %d processo(s) atualizado(s).",
+        gravadas,
+        len(por_processo),
+    )
+    return gravadas
+
+
+def registrar_evento_pipeline(  # noqa: PLR0913
+    db_url: str,
+    *,
+    processo_id: str | None,
+    usuario_sei: str,
+    tipo: str,
+    detalhes: dict[str, Any] | None = None,
+    conn: Any | None = None,
+) -> dict[str, Any]:
+    """Insere um evento append-only em ``public.eventos`` compatível com o contrato do MCP.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param processo_id: UUID do processo administrativo associado (ou ``None`` para evento global).
+    :param usuario_sei: Login/identificador do ator (normalizado em minúsculas).
+    :param tipo: Tipo do evento, pertencente a ``TIPOS_EVENTO_VALIDOS``.
+    :param detalhes: Metadados JSONB sem conteúdo textual sensível de documentos.
+    :param conn: Conexão ``psycopg2`` opcional para reúso dentro de um lote.
+    :returns: Dicionário contendo ``evento_id`` e ``criado_em``.
+    :raises ValueError: Se ``tipo`` não for válido ou ``usuario_sei`` estiver vazio.
+    """
+    if tipo not in TIPOS_EVENTO_VALIDOS:
+        raise ValueError(f"Tipo de evento inválido: {tipo!r}")
+    ator = usuario_sei.strip().lower()
+    if not ator:
+        raise ValueError("usuario_sei é obrigatório para registrar evento.")
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "registrar_evento_pipeline",
+        tabela_eventos=TABELA_EVENTOS,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            cursor.execute(
+                query,
+                (
+                    processo_id,
+                    ator,
+                    tipo,
+                    json.dumps(detalhes or {}, ensure_ascii=False),
+                ),
+            )
+            evento_id, criado_em = cursor.fetchone()
+        active_conn.commit()
+        return {"evento_id": str(evento_id), "criado_em": criado_em}
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def consultar_eventos_acoes_sei(
+    db_url: str,
+    processo_ids: list[str],
+    *,
+    conn: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Consulta eventos de distribuição, revisão e homologação para garantir idempotência no SEI.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param processo_ids: Lista de UUIDs de processos administrativos.
+    :param conn: Conexão ``psycopg2`` opcional para reúso dentro de um lote.
+    :returns: Mapa ``{processo_id: estado_eventos}`` com flags de idempotência e último detalhe gravado.
+    """
+    ids_limpos = list(dict.fromkeys(str(pid).strip() for pid in processo_ids if pid and str(pid).strip()))
+    if not ids_limpos:
+        return {}
+
+    resultado: dict[str, dict[str, Any]] = {
+        pid: {
+            "ja_homologado_completo": False,
+            "ja_distribuido": False,
+            "ja_revisado": False,
+            "ultimo_homologado": None,
+            "ultimo_distribuido": None,
+            "eventos": [],
+        }
+        for pid in ids_limpos
+    }
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "consultar_eventos_acoes_sei",
+        tabela_eventos=TABELA_EVENTOS,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(query, (ids_limpos,))
+            for row in cursor.fetchall():
+                pid = str(row["processo_id"])
+                slot = resultado.get(pid)
+                if slot is None:
+                    continue
+                tipo = str(row["tipo"])
+                detalhes = dict(row["detalhes"]) if isinstance(row["detalhes"], dict) else {}
+                slot["eventos"].append(
+                    {
+                        "tipo": tipo,
+                        "usuario_sei": str(row["usuario_sei"]),
+                        "detalhes": detalhes,
+                        "criado_em": row["criado_em"],
+                    }
+                )
+                if tipo == "HOMOLOGADO":
+                    if slot["ultimo_homologado"] is None:
+                        slot["ultimo_homologado"] = detalhes
+                    if detalhes.get("estado") == "completo":
+                        slot["ja_homologado_completo"] = True
+                elif tipo in ("DISTRIBUIDO", "REDISTRIBUIDO"):
+                    slot["ja_distribuido"] = True
+                    if slot["ultimo_distribuido"] is None:
+                        slot["ultimo_distribuido"] = detalhes
+                elif tipo == "REVISOU":
+                    slot["ja_revisado"] = True
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+    return resultado
+
+
+def atualizar_protocolos_documento_sei(
+    db_url: str,
+    pares: list[tuple[str, str]],
+) -> int:
+    """Persiste ``protocolo_documento_sei`` em lote por ``processo_id`` sem tocar predições.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param pares: Lista de tuplas ``(processo_id_uuid, protocolo_documento_sei)``.
+    :returns: Quantidade de linhas efetivamente atualizadas.
+    """
+    limpos = [
+        (str(pid).strip(), str(proto).strip()[:32])
+        for pid, proto in pares
+        if pid and str(pid).strip() and proto and str(proto).strip()
+    ]
+    if not limpos:
+        return 0
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "update_processo_protocolo_documento",
+        tabela_processos=TABELA_PROCESSOS,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor() as cursor:
+            execute_values(cursor, query, limpos, page_size=200)
+            atualizadas = int(cursor.rowcount)
+        conn.commit()
+        return atualizadas
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def atualizar_protocolo_documento_por_sei(
+    db_url: str,
+    *,
+    protocolo_documento_sei: str,
+    processo_id: str | None = None,
+    id_procedimento_sei: str | None = None,
+    numero_processo_sei: str | None = None,
+) -> int:
+    """Persiste ``protocolo_documento_sei`` localizando o processo por UUID, ID ou protocolo SEI.
+
+    Nunca sobrescreve um valor já preenchido e não altera registros de ``predicoes_pipeline``.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param protocolo_documento_sei: Número formatado do documento no SEI (ex.: ``"2114608"``).
+    :param processo_id: UUID opcional em ``public.processos_administrativos``.
+    :param id_procedimento_sei: ID numérico opcional do procedimento no SEI.
+    :param numero_processo_sei: Protocolo formatado opcional do processo no SEI.
+    :returns: Quantidade de linhas atualizadas (``0`` ou ``1``).
+    """
+    proto = str(protocolo_documento_sei or "").strip()[:32]
+    pid = str(processo_id).strip() if processo_id and str(processo_id).strip() else None
+    id_proc = str(id_procedimento_sei).strip() if id_procedimento_sei and str(id_procedimento_sei).strip() else None
+    num_proc = str(numero_processo_sei).strip() if numero_processo_sei and str(numero_processo_sei).strip() else None
+    if not proto or not (pid or id_proc or num_proc):
+        return 0
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "update_processo_protocolo_por_sei",
+        tabela_processos=TABELA_PROCESSOS,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(query, (proto, pid, pid, id_proc, id_proc, num_proc, num_proc))
+            atualizadas = int(cursor.rowcount)
+        conn.commit()
+        return atualizadas
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def listar_processos_prontos_para_distribuir(
+    db_url: str,
+    *,
+    limite: int = 300,
+    processo_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Lista processos já triados em ``PRONTO_PARA_DISTRIBUIR`` sem disparar nova inferência LLM.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param limite: Limite máximo de processos retornados (ordenados pelos mais antigos).
+    :param processo_ids: Lista opcional de UUIDs para restringir aos processos recém-triados.
+    :returns: Lista de dicionários com metadados SEI e predição atual de cada processo.
+    """
+    filtro_ids: list[str] | None = None
+    if processo_ids is not None:
+        filtro_ids = list(dict.fromkeys(str(pid).strip() for pid in processo_ids if pid and str(pid).strip()))
+        if not filtro_ids:
+            return []
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "listar_prontos_para_distribuir",
+        tabela_processos=TABELA_PROCESSOS,
+        view_predicao_atual=VIEW_PREDICAO_ATUAL,
+        view_caixa_status=VIEW_CAIXA_STATUS,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(query, (filtro_ids, filtro_ids, max(1, int(limite))))
+            return [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
+
+
+def listar_falhas_parciais_pipeline(
+    db_url: str,
+    *,
+    limite: int = 300,
+    processo_ids: list[str] | None = None,
+    conn: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Lista processos em ``FALHA_PARCIAL`` da pipeline preservando o jarista originalmente atribuído.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param limite: Quantidade máxima de processos parciais retornados para retomada.
+    :param processo_ids: Lista opcional de UUIDs para restringir a busca.
+    :param conn: Conexão ``psycopg2`` opcional para reúso.
+    :returns: Lista de dicionários contendo metadados do processo, predição e ``jarista_login``.
+    """
+    filtro_ids: list[str] | None = None
+    if processo_ids is not None:
+        filtro_ids = list(dict.fromkeys(str(pid).strip() for pid in processo_ids if pid and str(pid).strip()))
+        if not filtro_ids:
+            return []
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "listar_falhas_parciais_pipeline",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+        tabela_processos=TABELA_PROCESSOS,
+        view_predicao_atual=VIEW_PREDICAO_ATUAL,
+        tabela_eventos=TABELA_EVENTOS,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(query, (filtro_ids, filtro_ids, max(1, int(limite))))
+            return [dict(row) for row in cursor.fetchall()]
+    finally:
+        if conexao_propria:
+            active_conn.close()

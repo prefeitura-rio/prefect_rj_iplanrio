@@ -45,10 +45,6 @@ from typing import Any, Protocol
 
 import polars as pl
 
-from prefect_rj_iplanrio.logging import get_logger
-
-logger = get_logger(__name__)
-
 from pipelines.rj_smtr__triagem_recursos.constants import (
     BETA_CONSENSO,
     BETA_DIVERGENCIA,
@@ -56,6 +52,7 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     LIMIAR_BAIXA,
     LIMIAR_DISPERSAO_COT_MAX,
     LIMIAR_FAIXA_AMARELA_PISO,
+    LLM_PROVIDER,
     MAX_PAGINAS_PDF,
     VERTEX_LLM_MODEL,
     FaixaOperacional,
@@ -88,24 +85,27 @@ from pipelines.rj_smtr__triagem_recursos.helpers.storage import carregar_bytes_p
 from pipelines.rj_smtr__triagem_recursos.helpers.windowing import (
     extrair_smart_window_pdf,
 )
+from prefect_rj_iplanrio.logging import get_logger
 
+logger = get_logger(__name__)
+
+_TAMANHO_TUPLA_PAR = 2
 _LLM_CLIENT_LOCK = threading.Lock()
 _LLM_CLIENT_CACHE: dict[tuple[str, str, str], BaseLLMClient] = {}
 _SEI_SEMAPHORE_LOCK = threading.Lock()
-_SEI_DOWNLOAD_SEMAPHORE: threading.Semaphore | None = None
+_SEI_SEMAPHORE_STATE: dict[str, threading.Semaphore | None] = {"semaphore": None}
 
 
 def configurar_semaforo_sei(max_downloads: int | None) -> None:
     """Define ou remove o semáforo compartilhado de downloads simultâneos no SEI."""
-    global _SEI_DOWNLOAD_SEMAPHORE
     with _SEI_SEMAPHORE_LOCK:
-        _SEI_DOWNLOAD_SEMAPHORE = threading.Semaphore(max(1, max_downloads)) if max_downloads else None
+        _SEI_SEMAPHORE_STATE["semaphore"] = threading.Semaphore(max(1, max_downloads)) if max_downloads else None
 
 
 def obter_semaforo_sei() -> threading.Semaphore | None:
     """Retorna o semáforo ativo de controle de downloads no SEI (ou None se ilimitado)."""
     with _SEI_SEMAPHORE_LOCK:
-        return _SEI_DOWNLOAD_SEMAPHORE
+        return _SEI_SEMAPHORE_STATE["semaphore"]
 
 
 def limpar_cache_cliente_llm() -> None:
@@ -121,8 +121,6 @@ def limpar_cache_cliente_llm() -> None:
 
 def obter_cliente_llm(modelo: str | None = None) -> BaseLLMClient:
     """Return a thread-safe cached LLM client reusing persistent HTTP connections."""
-    from pipelines.rj_smtr__triagem_recursos.constants import LLM_PROVIDER
-
     p = (obter_env("LLM_PROVIDER") or LLM_PROVIDER or "openai").strip().lower()
     target_model = modelo or obter_env("LLM_MODEL") or VERTEX_LLM_MODEL
     base_url = (obter_env("BIFROST_BASE_URL") or "") if p not in ("google", "vertex", "gemini") else "google"
@@ -134,11 +132,15 @@ def obter_cliente_llm(modelo: str | None = None) -> BaseLLMClient:
             return cached
 
         if p in ("google", "vertex", "gemini"):
-            from pipelines.rj_smtr__triagem_recursos.helpers.providers.google_client import GoogleLLMClient
+            from pipelines.rj_smtr__triagem_recursos.helpers.providers.google_client import (  # noqa: PLC0415
+                GoogleLLMClient,
+            )
 
             cliente: BaseLLMClient = GoogleLLMClient(default_model=target_model)
         else:
-            from pipelines.rj_smtr__triagem_recursos.helpers.providers.openai_client import OpenAILLMClient
+            from pipelines.rj_smtr__triagem_recursos.helpers.providers.openai_client import (  # noqa: PLC0415
+                OpenAILLMClient,
+            )
 
             cliente = OpenAILLMClient(default_model=target_model)
 
@@ -146,7 +148,7 @@ def obter_cliente_llm(modelo: str | None = None) -> BaseLLMClient:
         return cliente
 
 
-def montar_resultado_erro_arquivo(
+def montar_resultado_erro_arquivo(  # noqa: PLR0913, PLR0917
     processo_id: str,
     id_doc_sei: Any,
     numero_sei: str,
@@ -200,7 +202,7 @@ def montar_resultado_erro_arquivo(
     }
 
 
-def preparar_documento_processo(
+def preparar_documento_processo(  # noqa: PLR0913, PLR0917
     processo: dict[str, Any],
     artefatos: dict[str, Any],
     fonte_pdf: str = "sei",
@@ -235,6 +237,10 @@ def preparar_documento_processo(
                 processo["id_documento_sei"] = id_doc_sei
                 if protocolo_doc_sei:
                     processo["protocolo_documento_sei"] = protocolo_doc_sei
+                if not processo.get("data_autuacao") and hasattr(cliente_sei, "obter_data_autuacao_em_cache"):
+                    dt_cache = cliente_sei.obter_data_autuacao_em_cache(id_procedimento_sei)
+                    if dt_cache:
+                        processo["data_autuacao"] = dt_cache
             elif hasattr(cliente_sei, "obter_pdf_recurso_processo") and id_procedimento_sei:
                 id_doc_sei, pdf_bytes = cliente_sei.obter_pdf_recurso_processo(id_procedimento_sei)
                 processo["id_documento_sei"] = id_doc_sei
@@ -295,7 +301,7 @@ def preparar_documento_processo(
     }
 
 
-def classificar_documento_preparado(
+def classificar_documento_preparado(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     documento_preparado: dict[str, Any],
     artefatos: dict[str, Any],
     limiar_alta: float = LIMIAR_ALTA,
@@ -361,7 +367,7 @@ def classificar_documento_preparado(
             idioma="por",
             frase_procurada=decisao_1.frase_justificativa,
         )
-        if resultado_ocr and isinstance(resultado_ocr, tuple) and len(resultado_ocr) == 2:
+        if resultado_ocr and isinstance(resultado_ocr, tuple) and len(resultado_ocr) == _TAMANHO_TUPLA_PAR:
             texto_ocr, ocr_conf = resultado_ocr
     t_ocr = time.perf_counter() - t0_ocr
 
@@ -442,7 +448,7 @@ def classificar_documento_preparado(
                 beta_consenso=BETA_CONSENSO,
                 beta_divergencia=BETA_DIVERGENCIA,
             )
-            if resultado_bayes and isinstance(resultado_bayes, tuple) and len(resultado_bayes) == 2:
+            if resultado_bayes and isinstance(resultado_bayes, tuple) and len(resultado_bayes) == _TAMANHO_TUPLA_PAR:
                 p_final, rota_final = resultado_bayes
             else:
                 p_final = p_cal_1
@@ -578,10 +584,11 @@ def classificar_documento_preparado(
         "custo_estimado_usd": info_custo["custo_total_usd"],
         "tempo_execucao_s": tempo_total,
         "tempos_etapas": tempos_etapas,
+        "data_autuacao": processo.get("data_autuacao"),
     }
 
 
-def triar_processo(
+def triar_processo(  # noqa: PLR0913, PLR0917
     processo: dict[str, Any],
     artefatos: dict[str, Any],
     is_local: bool = False,
@@ -661,7 +668,7 @@ def _registrar_resultado_e_flush(
         buffer_lote.clear()
 
 
-def executar_lote_com_checkpoint(
+def executar_lote_com_checkpoint(  # noqa: PLR0913, PLR0917
     processos: list[dict[str, Any]],
     submeter_processo: Callable[[dict[str, Any]], FutureProtocol],
     aguardar_concluidos: Callable[[list[Any]], Iterable[Any]],
@@ -707,11 +714,95 @@ def executar_lote_com_checkpoint(
     return resultados
 
 
-def gerar_sumario_lote(resultados: list[dict[str, Any]]) -> dict[str, Any]:
-    """Consolida as metricas operacionais e financeiras da execucao do lote."""
+def _resumir_distribuicao_sei(
+    plano_distribuicao: Any | None,
+    resultado_acoes_sei: Any | None,
+) -> dict[str, Any]:
+    """Consolida métricas de distribuição justa e ações executadas/planejadas no SEI."""
+    bloco: dict[str, Any] = {}
+    if plano_distribuicao is not None:
+        bloco.update(
+            {
+                "total_elegiveis": int(plano_distribuicao.total_elegiveis),
+                "total_alocados": int(plano_distribuicao.total_alocados),
+                "nao_alocados": int(plano_distribuicao.nao_alocados),
+                "classes_auto_parecer": sorted(plano_distribuicao.classes_auto_parecer),
+                "equilibrio_hitl_antes_dif": int(plano_distribuicao.equilibrio_antes.hitl.diferenca),
+                "equilibrio_hitl_depois_dif": int(plano_distribuicao.equilibrio_depois.hitl.diferenca),
+                "equilibrio_total_antes_dif": int(plano_distribuicao.equilibrio_antes.total.diferenca),
+                "equilibrio_total_depois_dif": int(plano_distribuicao.equilibrio_depois.total.diferenca),
+                "volume_por_jarista": {
+                    atrib.jarista.login: {
+                        "novos_total": int(atrib.novos_total),
+                        "novos_hitl": int(atrib.novos_hitl),
+                        "novos_verde_auto": int(atrib.novos_por_bucket.get("VERDE_AUTO", 0)),
+                        "final_total": int(atrib.final_total),
+                        "final_hitl": int(atrib.final_hitl),
+                    }
+                    for atrib in plano_distribuicao.atribuicoes
+                },
+            }
+        )
+    if resultado_acoes_sei is not None:
+        resultados_sei = list(resultado_acoes_sei.resultados)
+        pareceres_inseridos = sum(1 for r in resultados_sei if r.etapa_parecer == "EXECUTADA")
+        pareceres_planejados = sum(1 for r in resultados_sei if r.etapa_parecer == "PLANEJADA")
+        marcadores_aplicados = sum(1 for r in resultados_sei if r.etapa_marcador == "EXECUTADA")
+        marcadores_planejados = sum(1 for r in resultados_sei if r.etapa_marcador == "PLANEJADA")
+        bloco.update(
+            {
+                "dry_run": bool(resultado_acoes_sei.dry_run),
+                "total_planejados": int(resultado_acoes_sei.total_planejados),
+                "concluidos": int(resultado_acoes_sei.concluidos),
+                "planejados_dry_run": int(resultado_acoes_sei.planejados_dry_run),
+                "pareceres_inseridos": pareceres_inseridos,
+                "pareceres_planejados": pareceres_planejados,
+                "marcadores_aplicados": marcadores_aplicados,
+                "marcadores_planejados": marcadores_planejados,
+                "processos_pulados_guardrail": int(resultado_acoes_sei.ignorados_guardrail),
+                "falhas_parciais": int(resultado_acoes_sei.falhas_parciais),
+                "erros": int(resultado_acoes_sei.erros),
+                "contagem_por_status": dict(resultado_acoes_sei.contagem_por_status),
+                "contagem_por_motivo": dict(resultado_acoes_sei.contagem_por_motivo),
+            }
+        )
+    return bloco
+
+
+def gerar_sumario_lote(
+    resultados: list[dict[str, Any]],
+    *,
+    plano_distribuicao: Any | None = None,
+    resultado_acoes_sei: Any | None = None,
+) -> dict[str, Any]:
+    """Consolida as métricas operacionais, financeiras e de distribuição/ações no SEI do lote."""
     total = len(resultados)
+    bloco_sei = (
+        _resumir_distribuicao_sei(plano_distribuicao, resultado_acoes_sei)
+        if (plano_distribuicao is not None or resultado_acoes_sei is not None)
+        else None
+    )
+
     if total == 0:
-        return {}
+        if bloco_sei is None:
+            return {}
+        sumario_dist = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "total": 0,
+            "modo_apenas_distribuicao": True,
+            "distribuicao_sei": bloco_sei,
+        }
+        logger.info(
+            "SUMÁRIO DISTRIBUIÇÃO / SEI (apenas_distribuicao) | dry_run=%s | alocados=%d | "
+            "equilibrio_hitl_dif=%s | pareceres=%d | marcadores=%d | pulados_guardrail=%d",
+            bloco_sei.get("dry_run"),
+            bloco_sei.get("total_alocados", 0),
+            bloco_sei.get("equilibrio_hitl_depois_dif"),
+            bloco_sei.get("pareceres_inseridos", 0),
+            bloco_sei.get("marcadores_aplicados", 0),
+            bloco_sei.get("processos_pulados_guardrail", 0),
+        )
+        return sumario_dist
 
     df = pl.DataFrame(resultados)
     colunas = set(df.columns)
@@ -741,7 +832,7 @@ def gerar_sumario_lote(resultados: list[dict[str, Any]]) -> dict[str, Any]:
     total_tokens_cache = int(df["tokens_cached"].sum()) if "tokens_cached" in colunas else 0
     pct_cache = round((total_tokens_cache / total_tokens_in * 100), 1) if total_tokens_in > 0 else 0.0
 
-    sumario = {
+    sumario: dict[str, Any] = {
         "timestamp": datetime.now(UTC).isoformat(),
         "total": total,
         "faixa_verde": qtd_verde,
@@ -758,6 +849,8 @@ def gerar_sumario_lote(resultados: list[dict[str, Any]]) -> dict[str, Any]:
         "custo_usd": custo_total,
         "detalhes": resultados,
     }
+    if bloco_sei is not None:
+        sumario["distribuicao_sei"] = bloco_sei
 
     logger.info(
         "SUMÁRIO OPERACIONAL: Total: %d | Verde: %d | Amarela: %d | Vermelha: %d | Chamadas: %.2fx",
@@ -777,4 +870,15 @@ def gerar_sumario_lote(resultados: list[dict[str, Any]]) -> dict[str, Any]:
         custo_total,
         economia_cache,
     )
+    if bloco_sei is not None:
+        logger.info(
+            "SUMÁRIO DISTRIBUIÇÃO / SEI: dry_run=%s | Alocados: %d | Equilíbrio HITL (max-min): %s | "
+            "Pareceres: %d | Marcadores: %d | Pulados guardrail: %d",
+            bloco_sei.get("dry_run"),
+            bloco_sei.get("total_alocados", 0),
+            bloco_sei.get("equilibrio_hitl_depois_dif"),
+            bloco_sei.get("pareceres_inseridos", 0),
+            bloco_sei.get("marcadores_aplicados", 0),
+            bloco_sei.get("processos_pulados_guardrail", 0),
+        )
     return sumario

@@ -1,7 +1,8 @@
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+# ruff: noqa: PLR2004
 
+from concurrent.futures import ThreadPoolExecutor
 from logging import INFO
+from threading import Lock
 
 import pymupdf as fitz
 import pytest
@@ -189,9 +190,18 @@ def test_sei_config_local_preserves_orgao_12_and_allows_http_localhost(
     assert cfg.usuario == "usuario_servico"
     assert cfg.id_unidade == "110000001"
     assert cfg.orgao == 12
-    core_cfg = cfg.to_core_config()
-    assert core_cfg.url == "http://localhost:8000"
-    assert core_cfg.orgao == "12"
+    from pipelines.rj_smtr__triagem_recursos.helpers import sei_client as sei_mod  # noqa: PLC0415
+
+    if sei_mod.USANDO_CLIENTE_EXTERNO:
+        core_cfg = cfg.to_core_config()
+        assert core_cfg.url == "http://localhost:8000"
+        assert core_cfg.orgao == "12"
+    else:
+        with pytest.raises(RuntimeError, match="sei-client-smtr"):
+            cfg.to_core_config()
+        with ModWsseiClient(config=cfg) as client:
+            assert client.base_url == "http://localhost:8000"
+            assert client.config.orgao == 12
 
 
 def test_listar_processos_e_documentos_usam_atributos_numero_e_paginacao_completa() -> None:
@@ -248,7 +258,7 @@ def test_fallback_backend_works_without_external_sei_client(monkeypatch: pytest.
     counters = {"auth": 0, "download": 0}
     seen_usuario_params: list[str | None] = []
 
-    def handler(request: Request) -> Response:
+    def handler(request: Request) -> Response:  # noqa: PLR0911
         if request.url.path.endswith("/autenticar"):
             counters["auth"] += 1
             return json_response(

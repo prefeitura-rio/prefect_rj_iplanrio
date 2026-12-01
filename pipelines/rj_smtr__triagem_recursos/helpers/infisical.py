@@ -101,7 +101,8 @@ def carregar_secrets_infisical_se_necessario(
                 "include_imports": "true",
             }
             resp = client.get(INFISICAL_SECRETS_PATH, params=params, headers=headers)
-            if resp.status_code == 404 and idx > 0:
+            _http_not_found = 404
+            if resp.status_code == _http_not_found and idx > 0:
                 logger.warning("Pasta auxiliar '%s' ausente no Infisical (env=%s); ignorando.", path, environment)
                 continue
             resp.raise_for_status()

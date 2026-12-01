@@ -22,38 +22,40 @@ Fluxo de Dependências:
 """
 
 import io
-import os
 import shutil
 import threading
 from pathlib import Path
 
 import pymupdf
-from prefect_rj_iplanrio.logging import get_logger
 
 from pipelines.rj_smtr__triagem_recursos.constants import obter_env
 from pipelines.rj_smtr__triagem_recursos.helpers.windowing import FITZ_LOCK
+from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
 
-TESSERACT_CONFIGURADO = False
+_TESSERACT_STATE = {"configurado": False}
 _TESSERACT_LOCK = threading.Lock()
+_MIN_CHARS_TEXTO_FITZ = 20
+_MIN_CAMPOS_BLOCO_FITZ = 7
+_MIN_CHARS_FRASE_BUSCA = 5
+_MIN_CHARS_TEXTO_NATIVO = 30
 
 
-def configurar_tesseract_se_necessario() -> bool:
+def configurar_tesseract_se_necessario() -> bool:  # noqa: PLR0911
     """Detecta e configura o caminho do binário tesseract no ambiente (Windows e Linux).
 
     :returns: True se o binário estiver configurado e utilizável; False caso contrário.
     """
-    global TESSERACT_CONFIGURADO
-    if TESSERACT_CONFIGURADO:
+    if _TESSERACT_STATE["configurado"]:
         return True
 
     with _TESSERACT_LOCK:
-        if TESSERACT_CONFIGURADO:
+        if _TESSERACT_STATE["configurado"]:
             return True
 
         try:
-            import pytesseract
+            import pytesseract  # noqa: PLC0415
         except ImportError:
             logger.warning("pytesseract não está instalado no ambiente Python.")
             return False
@@ -61,13 +63,13 @@ def configurar_tesseract_se_necessario() -> bool:
         tess_env = obter_env("TESSERACT_CMD")
         if tess_env and Path(tess_env).exists():
             pytesseract.pytesseract.tesseract_cmd = tess_env
-            TESSERACT_CONFIGURADO = True
+            _TESSERACT_STATE["configurado"] = True
             return True
 
         caminho_which = shutil.which("tesseract")
         if caminho_which:
             pytesseract.pytesseract.tesseract_cmd = caminho_which
-            TESSERACT_CONFIGURADO = True
+            _TESSERACT_STATE["configurado"] = True
             return True
 
         candidatos_windows = [
@@ -79,14 +81,14 @@ def configurar_tesseract_se_necessario() -> bool:
             cand_path = Path(cand)
             if cand_path.exists():
                 pytesseract.pytesseract.tesseract_cmd = str(cand_path)
-                TESSERACT_CONFIGURADO = True
+                _TESSERACT_STATE["configurado"] = True
                 logger.info("Tesseract localizado automaticamente em: %s", cand_path)
                 return True
 
         for cand in ("/usr/bin/tesseract", "/usr/local/bin/tesseract"):
             if Path(cand).exists():
                 pytesseract.pytesseract.tesseract_cmd = cand
-                TESSERACT_CONFIGURADO = True
+                _TESSERACT_STATE["configurado"] = True
                 return True
 
         logger.warning("Binário do Tesseract OCR não foi localizado no sistema.")
@@ -104,12 +106,14 @@ def extrair_texto_pagina_fitz(pagina: pymupdf.Page) -> str:
     except Exception:
         texto = pagina.get_text("text").strip()
 
-    if len(texto) >= 20:
+    if len(texto) >= _MIN_CHARS_TEXTO_FITZ:
         return texto
 
     try:
         blocos = pagina.get_text("blocks")
-        linhas_validas = [b[4].strip() for b in blocos if len(b) >= 7 and b[6] == 0 and b[4] and b[4].strip()]
+        linhas_validas = [
+            b[4].strip() for b in blocos if len(b) >= _MIN_CAMPOS_BLOCO_FITZ and b[6] == 0 and b[4] and b[4].strip()
+        ]
         texto_blocos = "\n".join(linhas_validas).strip()
         if len(texto_blocos) > len(texto):
             return texto_blocos
@@ -119,7 +123,7 @@ def extrair_texto_pagina_fitz(pagina: pymupdf.Page) -> str:
     return texto
 
 
-def extrair_ocr_pagina_especifica(
+def extrair_ocr_pagina_especifica(  # noqa: PLR0911, PLR0912
     pdf_origem: bytes,
     num_pagina: int,
     dpi: int = 150,
@@ -162,7 +166,7 @@ def extrair_ocr_pagina_especifica(
                 pagina = doc[idx_alvo]
                 texto_nativo = extrair_texto_pagina_fitz(pagina)
 
-                if frase_procurada and len(frase_procurada.strip()) >= 5:
+                if frase_procurada and len(frase_procurada.strip()) >= _MIN_CHARS_FRASE_BUSCA:
                     alvo_norm = " ".join(frase_procurada.lower().split())
                     texto_norm = " ".join(texto_nativo.lower().split())
 
@@ -177,7 +181,7 @@ def extrair_ocr_pagina_especifica(
                                     pagina = pag_cand
                                     break
 
-                if len(texto_nativo) >= 30:
+                if len(texto_nativo) >= _MIN_CHARS_TEXTO_NATIVO:
                     return texto_nativo, 0.95
 
                 if not configurar_tesseract_se_necessario():
@@ -193,8 +197,8 @@ def extrair_ocr_pagina_especifica(
         if png_bytes is None:
             return texto_nativo, 0.50
 
-        import pytesseract
-        from PIL import Image
+        import pytesseract  # noqa: PLC0415
+        from PIL import Image  # noqa: PLC0415
 
         img = Image.open(io.BytesIO(png_bytes))
         dados_ocr = pytesseract.image_to_data(img, lang=idioma, output_type=pytesseract.Output.DICT)

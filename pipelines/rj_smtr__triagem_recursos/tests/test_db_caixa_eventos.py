@@ -1,0 +1,639 @@
+"""Testes da Fase 1: migrações 001-013, espelho da caixa, carga por jarista e eventos SEI."""
+
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urlunparse
+
+import psycopg2
+import pytest
+from psycopg2 import sql
+
+from pipelines.rj_smtr__triagem_recursos.constants import resolver_banco_url
+from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
+    CargaJarista,
+    ObservacaoEspelho,
+    consultar_carga_jaristas,
+    consultar_eventos_acoes_sei,
+    listar_jaristas_ativos,
+    registrar_evento_pipeline,
+    upsert_caixa_espelho,
+)
+from pipelines.rj_smtr__triagem_recursos.scripts.migrar_banco_local import (
+    DIR_MIGRACOES_MCP_PADRAO,
+    DIR_MIGRACOES_PIPELINE_PADRAO,
+    aplicar_migracoes,
+)
+
+
+def _trocar_nome_banco(db_url: str, novo_banco: str) -> str:
+    parsed = urlparse(db_url)
+    return urlunparse(parsed._replace(path=f"/{novo_banco}"))
+
+
+@pytest.fixture
+def banco_migrado() -> str:
+    """Cria um banco PostgreSQL temporário isolado, aplica 001-013 e remove ao final."""
+    base_url = resolver_banco_url(is_local=True)
+    admin_url = _trocar_nome_banco(base_url, "postgres")
+    nome_temp = f"smtr_triagem_test_{uuid.uuid4().hex[:10]}"
+
+    try:
+        conn_admin = psycopg2.connect(admin_url, connect_timeout=3)
+    except psycopg2.OperationalError as exc:
+        pytest.skip(f"PostgreSQL local indisponível para teste de integração: {exc}")
+
+    conn_admin.autocommit = True
+    try:
+        with conn_admin.cursor() as cur:
+            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(nome_temp)))
+    finally:
+        conn_admin.close()
+
+    temp_url = _trocar_nome_banco(base_url, nome_temp)
+    try:
+        aplicar_migracoes(
+            db_url=temp_url,
+            diretorios=[DIR_MIGRACOES_MCP_PADRAO, DIR_MIGRACOES_PIPELINE_PADRAO],
+            a_partir_de=1,
+            ambiente="dev",
+        )
+        yield temp_url
+    finally:
+        conn_cleanup = psycopg2.connect(admin_url)
+        conn_cleanup.autocommit = True
+        try:
+            with conn_cleanup.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT pg_terminate_backend(pid)
+                    FROM pg_stat_activity
+                    WHERE datname = %s AND pid <> pg_backend_pid();
+                    """,
+                    (nome_temp,),
+                )
+                cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(nome_temp)))
+        finally:
+            conn_cleanup.close()
+
+
+def _inserir_processo_e_predicao(  # noqa: PLR0913
+    db_url: str,
+    *,
+    numero_sei: str,
+    id_proc_sei: str,
+    faixa: str,
+    classe: str,
+    encaminhamento: str,
+    prob: float,
+    protocolo_doc: str | None = "2204001",
+) -> tuple[str, str]:
+    """Insere processo, fila concluída e predição de teste no banco temporário."""
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.processos_administrativos (
+                        numero_processo_sei, id_procedimento_sei, id_documento_sei,
+                        protocolo_documento_sei, numero_auto_infracao, data_autuacao, origem_lote
+                    )
+                    VALUES (%s, %s, %s, %s, 'AUTO_TST', '2026-03-01', 'MENSAL')
+                    RETURNING processo_id::text;
+                    """,
+                    (numero_sei, id_proc_sei, f"doc_{id_proc_sei}", protocolo_doc),
+                )
+                processo_id = str(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    INSERT INTO public.fila_trabalho (processo_id, status)
+                    VALUES (%s, 'CONCLUIDO_IA');
+                    """,
+                    (processo_id,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.predicoes_pipeline (
+                        processo_id, modelo_llm, versao_prompt, id_documento_sei,
+                        n1_classe_predita, n1_encaminhamento, n1_cot_justificativa,
+                        n1_lauda_evidencia, n1_frase_citada, n1_tipo_citacao,
+                        feat_fuzz_ratio, feat_token_containment, feat_exact_match,
+                        feat_adversarial_density, feat_sim_centroid_pred, feat_mahalanobis_dist,
+                        feat_is_manuscrito, feat_tesseract_mean_conf,
+                        probabilidade_calibrada_n1, conjunto_conformal, tamanho_conjunto_conformal,
+                        estagio2_executado, probabilidade_final, rota_execucao, faixa_operacional
+                    )
+                    VALUES (
+                        %s, 'vertex/gemini-3.7-flash', 'v4_baseline', %s,
+                        %s, %s, 'Justificativa teste',
+                        1, 'Frase teste', 'FATO_DECLARADO',
+                        0.90, 0.90, 1.00,
+                        0.05, 0.90, 1.50,
+                        0.00, 0.95,
+                        %s, ARRAY[%s], 1,
+                        FALSE, %s, 'N1_DIRETO', %s
+                    )
+                    RETURNING predicao_id::text;
+                    """,
+                    (
+                        processo_id,
+                        f"doc_{id_proc_sei}",
+                        classe,
+                        encaminhamento,
+                        prob,
+                        classe,
+                        prob,
+                        faixa,
+                    ),
+                )
+                predicao_id = str(cur.fetchone()[0])
+        return processo_id, predicao_id
+    finally:
+        conn.close()
+
+
+def test_observacao_espelho_valida_origem_saida_e_normaliza_login() -> None:
+    """Valida regras de domínio e normalização da dataclass ObservacaoEspelho."""
+    agora = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
+    obs = ObservacaoEspelho(
+        processo_id="11111111-1111-1111-1111-111111111111",
+        id_procedimento_sei="90001",
+        observado_em=agora,
+        origem="ESCRITA_PIPELINE",
+        responsavel_login="  JOAO.SMTR  ",
+    )
+    assert obs.responsavel_login == "joao.smtr"
+
+    with pytest.raises(ValueError, match="Origem de espelho inválida"):
+        ObservacaoEspelho(
+            processo_id="11111111-1111-1111-1111-111111111111",
+            id_procedimento_sei="90001",
+            observado_em=agora,
+            origem="ORIGEM_DESCONHECIDA",
+        )
+
+    with pytest.raises(ValueError, match="saiu_da_caixa_em é obrigatório"):
+        ObservacaoEspelho(
+            processo_id="11111111-1111-1111-1111-111111111111",
+            id_procedimento_sei="90001",
+            observado_em=agora,
+            na_caixa=False,
+            saiu_da_caixa_em=None,
+        )
+
+
+def test_registrar_evento_pipeline_rejeita_tipo_ou_usuario_invalido() -> None:
+    """Garante falha antecipada em tipo de evento inválido ou ator vazio."""
+    with pytest.raises(ValueError, match="Tipo de evento inválido"):
+        registrar_evento_pipeline(
+            "postgresql://unused",
+            processo_id=None,
+            usuario_sei="pipeline",
+            tipo="TIPO_INEXISTENTE",
+        )
+
+    with pytest.raises(ValueError, match="usuario_sei é obrigatório"):
+        registrar_evento_pipeline(
+            "postgresql://unused",
+            processo_id=None,
+            usuario_sei="   ",
+            tipo="DISTRIBUIDO",
+        )
+
+
+def test_migracoes_001_a_013_do_zero_e_idempotencia(banco_migrado: str) -> None:
+    """Confirma aplicação completa 001-013, reexecução idempotente e objetos criados."""
+    segunda_rodada = aplicar_migracoes(
+        db_url=banco_migrado,
+        diretorios=[DIR_MIGRACOES_MCP_PADRAO, DIR_MIGRACOES_PIPELINE_PADRAO],
+        a_partir_de=1,
+        ambiente="dev",
+    )
+    assert segunda_rodada == []
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT versao FROM public.schema_migrations ORDER BY versao;")
+            versoes = [int(r[0]) for r in cur.fetchall()]
+            assert versoes == [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+
+            cur.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'processos_administrativos'
+                  AND column_name = 'protocolo_documento_sei';
+                """
+            )
+            assert cur.fetchone() == ("protocolo_documento_sei",)
+
+            cur.execute("SELECT to_regclass('caixa.caixa_espelho');")
+            assert cur.fetchone()[0] == "caixa.caixa_espelho"
+
+            cur.execute("SELECT to_regclass('caixa.vw_metricas_triagem_looker');")
+            assert cur.fetchone()[0] == "caixa.vw_metricas_triagem_looker"
+    finally:
+        conn.close()
+
+
+def test_listar_jaristas_ativos_filtra_papel_e_ativo(banco_migrado: str) -> None:
+    """Verifica retorno apenas dos usuários com papel JARISTA ativo ordenados."""
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.papeis (usuario_sei, papel, ativo) VALUES
+                        ('joao.smtr', 'JARISTA', TRUE),
+                        ('priscila.smtr', 'JARISTA', TRUE),
+                        ('inativo.smtr', 'JARISTA', FALSE),
+                        ('somente.gestor', 'GESTOR', TRUE)
+                    ON CONFLICT (usuario_sei, papel) DO NOTHING;
+                    """
+                )
+    finally:
+        conn.close()
+
+    jaristas = listar_jaristas_ativos(banco_migrado)
+    assert "joao.smtr" in jaristas
+    assert "priscila.smtr" in jaristas
+    assert "26220216" in jaristas  # inserido pela migração 004
+    assert "inativo.smtr" not in jaristas
+    assert "somente.gestor" not in jaristas
+    assert jaristas == sorted(jaristas)
+
+
+def test_upsert_caixa_espelho_idempotente_e_monotonico(banco_migrado: str) -> None:
+    """Garante que leituras mais antigas não sobrescrevem estado mais recente no espelho."""
+    pid, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000001/2026-01",
+        id_proc_sei="910001",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.96,
+    )
+    t1 = datetime(2026, 11, 27, 11, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 11, 27, 13, 0, tzinfo=timezone.utc)
+
+    # Deduplicação no mesmo lote: mantém t2 (mais nova)
+    gravadas_1 = upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=pid,
+                id_procedimento_sei="910001",
+                observado_em=t1,
+                origem="SYNC",
+                responsavel_login="antigo.smtr",
+                marcador_nome="ANTIGO - JULGAR",
+            ),
+            ObservacaoEspelho(
+                processo_id=pid,
+                id_procedimento_sei="910001",
+                observado_em=t2,
+                origem="ESCRITA_PIPELINE",
+                responsavel_id="101",
+                responsavel_login="JOAO.SMTR",
+                responsavel_nome="João",
+                marcador_id="501",
+                marcador_nome="JOAO - JULGADOS",
+                parecer_assinado=True,
+            ),
+        ],
+    )
+    assert gravadas_1 == 1
+
+    # Observação mais antiga (t1 < t2) não pode sobrescrever
+    gravadas_antiga = upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=pid,
+                id_procedimento_sei="910001",
+                observado_em=t1,
+                origem="SYNC",
+                responsavel_login="outro.smtr",
+                marcador_nome="OUTRO - JULGAR",
+            )
+        ],
+    )
+    assert gravadas_antiga == 0
+
+    # Observação mais nova (t3 > t2) atualiza marcador mantendo parecer_assinado=True
+    gravadas_nova = upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=pid,
+                id_procedimento_sei="910001",
+                observado_em=t3,
+                origem="ESCRITA_PIPELINE",
+                responsavel_id="101",
+                responsavel_login="joao.smtr",
+                responsavel_nome="João",
+                marcador_id="502",
+                marcador_nome="JOAO - JULGAR",
+                parecer_assinado=None,
+            )
+        ],
+    )
+    assert gravadas_nova == 1
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT responsavel_login, marcador_nome, parecer_assinado, origem
+                FROM caixa.caixa_espelho
+                WHERE processo_id = %s;
+                """,
+                (pid,),
+            )
+            assert cur.fetchone() == ("joao.smtr", "JOAO - JULGAR", True, "ESCRITA_PIPELINE")
+    finally:
+        conn.close()
+
+
+def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado: str) -> None:
+    """Confirma cálculo de carga aberta/HITL por jarista e dados derivados na view do Looker."""
+    agora = datetime(2026, 11, 27, 14, 0, tzinfo=timezone.utc)
+    p1, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000010/2026-10",
+        id_proc_sei="920010",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.97,
+    )
+    p2, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000011/2026-11",
+        id_proc_sei="920011",
+        faixa="VERDE",
+        classe="citran",
+        encaminhamento="abrir_processo_citran",
+        prob=0.95,
+    )
+    p3, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000012/2026-12",
+        id_proc_sei="920012",
+        faixa="VERMELHA",
+        classe="prescricao",
+        encaminhamento="encaminhar_git",
+        prob=0.35,
+    )
+    p4, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000013/2026-13",
+        id_proc_sei="920013",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.98,
+    )
+    p5, pred5 = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000014/2026-14",
+        id_proc_sei="920014",
+        faixa="AMARELA",
+        classe="prescricao",
+        encaminhamento="encaminhar_git",
+        prob=0.72,
+    )
+
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p1,
+                id_procedimento_sei="920010",
+                observado_em=agora,
+                responsavel_login="joao.smtr",
+                marcador_nome="JOAO - JULGAR",
+            ),
+            ObservacaoEspelho(
+                processo_id=p2,
+                id_procedimento_sei="920011",
+                observado_em=agora,
+                responsavel_login="joao.smtr",
+                marcador_nome="JOAO - JULGAR",
+            ),
+            ObservacaoEspelho(
+                processo_id=p3,
+                id_procedimento_sei="920012",
+                observado_em=agora,
+                responsavel_login="joao.smtr",
+                marcador_nome="JOAO - JULGAR",
+            ),
+            ObservacaoEspelho(
+                processo_id=p4,
+                id_procedimento_sei="920013",
+                observado_em=agora,
+                responsavel_login="joao.smtr",
+                marcador_nome="JOAO - JULGADOS",
+            ),
+            ObservacaoEspelho(
+                processo_id=p5,
+                id_procedimento_sei="920014",
+                observado_em=agora,
+                responsavel_login="maria.smtr",
+                marcador_nome="MARIA - JULGAR",
+            ),
+        ],
+    )
+
+    # p4 homologado completo pela pipeline (não conta como pendente_revisao)
+    registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p4,
+        usuario_sei="pipeline_smtr",
+        tipo="HOMOLOGADO",
+        detalhes={"estado": "completo", "origem": "pipeline", "id_documento": "88001"},
+    )
+
+    # p5 já revisado manualmente por maria.smtr (não conta como hitl_pendente)
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.revisoes (
+                        predicao_id, processo_id, usuario_sei, classe_final,
+                        encaminhamento_final, fundamento, recomendacao_exibida, concordou
+                    )
+                    VALUES (%s, %s, 'maria.smtr', 'prescricao', 'encaminhar_git', NULL, TRUE, TRUE);
+                    """,
+                    (pred5, p5),
+                )
+    finally:
+        conn.close()
+
+    cargas = consultar_carga_jaristas(
+        banco_migrado,
+        logins=["joao.smtr", "maria.smtr", "pedro.smtr"],
+    )
+    assert cargas["joao.smtr"] == CargaJarista(
+        login="joao.smtr",
+        por_faixa={"VERDE": 3, "VERMELHA": 1},
+        total_aberto=4,
+        hitl_pendente=2,  # p2 (VERDE citran) + p3 (VERMELHA)
+        pendente_revisao_total=3,  # p1 + p2 + p3 (p4 já homologado completo)
+    )
+    assert cargas["maria.smtr"] == CargaJarista(
+        login="maria.smtr",
+        por_faixa={"AMARELA": 1},
+        total_aberto=1,
+        hitl_pendente=0,  # p5 já revisado
+        pendente_revisao_total=0,
+    )
+    assert cargas["pedro.smtr"] == CargaJarista(
+        login="pedro.smtr",
+        por_faixa={},
+        total_aberto=0,
+        hitl_pendente=0,
+        pendente_revisao_total=0,
+    )
+
+    # Confere view analítica do Looker
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT numero_processo_sei, status_caixa, eh_hitl, homologado_completo,
+                       homologacao_origem, id_documento_parecer, revisado, concordou_ia
+                FROM caixa.vw_metricas_triagem_looker
+                ORDER BY numero_processo_sei;
+                """
+            )
+            linhas = {r[0]: r[1:] for r in cur.fetchall()}
+            assert linhas["000351.000010/2026-10"] == ("AGUARDANDO_JARISTA", False, False, None, None, False, None)
+            assert linhas["000351.000011/2026-11"] == ("AGUARDANDO_JARISTA", True, False, None, None, False, None)
+            assert linhas["000351.000013/2026-13"] == (
+                "ENVIADO_PARA_ASSINATURA",
+                False,
+                True,
+                "pipeline",
+                "88001",
+                False,
+                None,
+            )
+            assert linhas["000351.000014/2026-14"] == ("REVISADO", True, False, None, None, True, True)
+    finally:
+        conn.close()
+
+
+def test_registrar_e_consultar_eventos_acoes_sei_e_append_only(banco_migrado: str) -> None:
+    """Valida consulta de idempotência em eventos e trigger append-only em public.eventos."""
+    p_comp, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000020/2026-20",
+        id_proc_sei="930020",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.96,
+    )
+    p_parc, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000021/2026-21",
+        id_proc_sei="930021",
+        faixa="VERDE",
+        classe="prescricao",
+        encaminhamento="encaminhar_git",
+        prob=0.92,
+    )
+    p_novo, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000022/2026-22",
+        id_proc_sei="930022",
+        faixa="VERMELHA",
+        classe="citran",
+        encaminhamento="abrir_processo_citran",
+        prob=0.30,
+    )
+
+    ev_dist = registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p_comp,
+        usuario_sei="PIPELINE_SMTR",
+        tipo="DISTRIBUIDO",
+        detalhes={"destino_login": "joao.smtr", "origem": "pipeline"},
+    )
+    assert ev_dist["evento_id"]
+
+    registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p_comp,
+        usuario_sei="pipeline_smtr",
+        tipo="HOMOLOGADO",
+        detalhes={"estado": "parcial", "id_documento": "77001", "etapas": {"parecer": "gravado"}},
+    )
+    registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p_comp,
+        usuario_sei="pipeline_smtr",
+        tipo="HOMOLOGADO",
+        detalhes={
+            "estado": "completo",
+            "id_documento": "77001",
+            "marcador": "JOAO - JULGADOS",
+            "origem": "pipeline",
+        },
+    )
+
+    registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p_parc,
+        usuario_sei="pipeline_smtr",
+        tipo="HOMOLOGADO",
+        detalhes={"estado": "parcial", "id_documento": "77002", "falhou_em": "marcador"},
+    )
+
+    estados = consultar_eventos_acoes_sei(banco_migrado, [p_comp, p_parc, p_novo])
+    assert estados[p_comp]["ja_distribuido"] is True
+    assert estados[p_comp]["ja_homologado_completo"] is True
+    assert estados[p_comp]["ultimo_homologado"]["estado"] == "completo"
+    assert estados[p_comp]["ultimo_distribuido"]["destino_login"] == "joao.smtr"
+
+    assert estados[p_parc]["ja_distribuido"] is False
+    assert estados[p_parc]["ja_homologado_completo"] is False
+    assert estados[p_parc]["ultimo_homologado"]["id_documento"] == "77002"
+
+    assert estados[p_novo]["ja_distribuido"] is False
+    assert estados[p_novo]["ja_homologado_completo"] is False
+    assert estados[p_novo]["eventos"] == []
+
+    # Trigger append-only deve impedir UPDATE e DELETE em public.eventos
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        def _executar_dml(query: str, params: tuple[object, ...]) -> None:
+            with conn, conn.cursor() as cur:
+                cur.execute(query, params)
+
+        with pytest.raises(psycopg2.Error, match="append-only"):
+            _executar_dml(
+                "UPDATE public.eventos SET usuario_sei = 'hack' WHERE evento_id = %s;",
+                (ev_dist["evento_id"],),
+            )
+        with pytest.raises(psycopg2.Error, match="append-only"):
+            _executar_dml(
+                "DELETE FROM public.eventos WHERE evento_id = %s;",
+                (ev_dist["evento_id"],),
+            )
+    finally:
+        conn.close()
