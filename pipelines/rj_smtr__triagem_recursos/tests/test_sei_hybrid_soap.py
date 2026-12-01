@@ -1225,3 +1225,66 @@ def test_descoberta_automatica_serie_modelo_via_soap_com_cache_parecer_vs_despac
     assert s2_cached == s2
     assert soap_consultas == ["0135601", "3037983"]
     assert client.metricas_cache["serie_modelo"] == {"hits": 2, "misses": 2, "chaves": 2}
+
+
+def test_soap_atribuir_recusado_por_tipo_processo_mantem_soap_ativo_para_outros() -> None:
+    """Recusa SOAP restrita 'com tipo de processo [...]' cai para REST só naquele caso sem desligar SOAP."""
+    soap_calls: list[str] = []
+    rest_calls: list[str] = []
+
+    def _fault(msg: str) -> bytes:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<SOAP-ENV:Body><SOAP-ENV:Fault>"
+            "<faultcode>INFRA_VALIDACAO</faultcode>"
+            f"<faultstring>{msg}</faultstring>"
+            "</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+        ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and (path.endswith("SeiWS.php") or path.endswith("controlador_ws.php")):
+            return httpx.Response(status_code=200, content=mock_sei_server._gerar_wsdl_sei_mock())
+        if path.endswith("SeiWS.php") and request.method == "POST":
+            body = request.content.decode("utf-8", errors="replace")
+            if "2026-0001/LEGADO" in body:
+                soap_calls.append("2026-0001/LEGADO")
+                return httpx.Response(
+                    status_code=500,
+                    content=_fault(
+                        "Nenhuma operação configurada para [atribuirProcesso] no serviço [Integração] "
+                        "com tipo de processo [SERVIÇOS PRESTADOS AO CIDADÃO] na unidade [110000715]."
+                    ),
+                )
+            soap_calls.append("2026-0002/MULTA")
+            return httpx.Response(
+                status_code=200,
+                content=(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">'
+                    "<SOAP-ENV:Body><atribuirProcessoResponse><parametros>true</parametros>"
+                    "</atribuirProcessoResponse></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+                ),
+            )
+        if path.endswith("/processo/atribuir"):
+            rest_calls.append(request.content.decode("utf-8"))
+            return httpx.Response(status_code=200, json={"sucesso": True, "data": {}})
+        return httpx.Response(status_code=404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    soap = SeiSoapClient(_soap_config(), http_client=http_client)
+    client = SeiHybridClient(
+        config=_rest_config(),
+        soap_client=soap,
+        http_client=http_client,
+        usar_cliente_externo=False,
+    )
+    client.token = "tok"
+
+    assert client.atribuir_processo("2026-0001/LEGADO", "1001") is True
+    assert client.atribuir_processo("2026-0002/MULTA", "1001") is True
+    http_client.close()
+
+    assert soap_calls == ["2026-0001/LEGADO", "2026-0002/MULTA"]
+    assert len(rest_calls) == 1

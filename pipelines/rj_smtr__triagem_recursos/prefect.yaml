@@ -69,7 +69,7 @@ deployments:
         - "hipotese_esgotada"
         - "prescricao"
       max_rps_soap: 2.0
-      max_downloads_sei: 2
+      max_downloads_sei: 4
 
   - name: rj-smtr--triagem-recursos--prod
     tags:
@@ -116,10 +116,10 @@ deployments:
         - "hipotese_esgotada"
         - "prescricao"
       max_rps_soap: 2.0
-      max_downloads_sei: 2
+      max_downloads_sei: 4
     schedules:
       - interval: 86400
-        anchor_date: "2026-01-01T03:00:00"
+        anchor_date: "2026-01-01T09:00:00"
         timezone: America/Sao_Paulo
         slug: triagem_recursos_smtr_diario
         parameters:
@@ -140,4 +140,4 @@ deployments:
             - "hipotese_esgotada"
             - "prescricao"
           max_rps_soap: 2.0
-          max_downloads_sei: 2
+          max_downloads_sei: 4

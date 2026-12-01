@@ -233,6 +233,7 @@ class ConfigAcoesSEI:
     texto_marcador_julgar: str = "Distribuído pela pipeline SMTR"
     processos_recem_triados: frozenset[str] = frozenset()
     max_workers_prechecagem_soap: int = 4
+    max_falhas_consecutivas_sei: int = 5
 
 
 @dataclass(frozen=True)
@@ -279,6 +280,7 @@ class ResultadoExecucaoAcoesSEI:
     contagem_por_status: dict[str, int]
     contagem_por_motivo: dict[str, int]
     resultados: tuple[ResultadoAcaoProcesso, ...]
+    circuit_breaker_acionado: bool = False
 
 
 class RepositorioAcoesSEI(Protocol):
@@ -1497,6 +1499,54 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
     )
 
 
+def _log_resultado_acao_sei(res: ResultadoAcaoProcesso, *, dry_run: bool) -> None:
+    """Emite linha única resumida com processo, jarista, parecer/despacho e marcador para auditoria."""
+    id_ref = res.id_procedimento_sei or "-"
+    if res.status in ("CONCLUIDO", "PLANEJADO_DRY_RUN"):
+        tag = "DRY-RUN" if dry_run else "CONCLUIDO"
+        if res.protocolo_parecer or res.id_documento_parecer:
+            doc_ref = res.protocolo_parecer or res.id_documento_parecer
+            serie_ref = res.nome_serie_documento or "Parecer"
+            parecer_txt = f"{doc_ref} ({serie_ref})"
+        elif res.etapa_parecer == "PLANEJADA":
+            parecer_txt = f"modelo={res.protocolo_modelo or '-'}"
+        else:
+            parecer_txt = "-"
+        marc_txt = res.marcador_alvo_nome or "-"
+        logger.info(
+            "SEI [%s] %s (id=%s) | jarista=%s | modo=%s | parecer=%s | marcador=%s",
+            tag,
+            res.numero_processo_sei,
+            id_ref,
+            res.jarista_login,
+            res.modo_acao,
+            parecer_txt,
+            marc_txt,
+        )
+        return
+
+    if res.status == "IGNORADO_GUARDRAIL":
+        logger.info(
+            "SEI [IGNORADO] %s (id=%s) | jarista=%s | motivo=%s",
+            res.numero_processo_sei,
+            id_ref,
+            res.jarista_login,
+            res.motivo or "-",
+        )
+        return
+
+    logger.warning(
+        "SEI [%s] %s (id=%s) | jarista=%s | etapa=%s | motivo=%s | erro=%s",
+        res.status,
+        res.numero_processo_sei,
+        id_ref,
+        res.jarista_login,
+        res.etapa_falha or "-",
+        res.motivo or "-",
+        (res.erro or "")[:180],
+    )
+
+
 def _prechecar_estado_soap_lote(
     cliente_sei: ModWsseiClient,
     itens_plano: list[tuple[str, str, CandidatoDistribuicao]],
@@ -1629,8 +1679,17 @@ def executar_acoes_plano_sei(  # noqa: PLR0913
 
         resultados: list[ResultadoAcaoProcesso] = []
         total_itens = len(itens_plano)
+        falhas_consecutivas = 0
+        circuit_breaker_acionado = False
+        limite_cb_sei = max(0, int(cfg.max_falhas_consecutivas_sei))
         for idx, (login, id_hint, proc) in enumerate(itens_plano, start=1):
-            resultados.append(_processar_item_plano(ctx, login, id_hint, proc))
+            item_res = _processar_item_plano(ctx, login, id_hint, proc)
+            resultados.append(item_res)
+            _log_resultado_acao_sei(item_res, dry_run=cfg.dry_run)
+            if item_res.status in ("ERRO_EXECUCAO", "FALHA_PARCIAL"):
+                falhas_consecutivas += 1
+            elif item_res.status in ("CONCLUIDO", "PLANEJADO_DRY_RUN"):
+                falhas_consecutivas = 0
             if idx % 25 == 0 or idx == total_itens:
                 logger.info(
                     "Ações SEI progresso (%s): %d/%d processo(s) avaliado(s).",
@@ -1638,21 +1697,39 @@ def executar_acoes_plano_sei(  # noqa: PLR0913
                     idx,
                     total_itens,
                 )
+            if limite_cb_sei > 0 and falhas_consecutivas >= limite_cb_sei:
+                circuit_breaker_acionado = True
+                logger.error(
+                    "CIRCUIT BREAKER SEI ACIONADO após %d falhas consecutivas (%d/%d avaliados; ultimo_motivo=%s). "
+                    "Interrompendo lote com checkpoints já salvos no banco.",
+                    falhas_consecutivas,
+                    idx,
+                    total_itens,
+                    item_res.motivo or item_res.status,
+                )
+                break
     finally:
         if repo_proprio and isinstance(repo, RepositorioPostgresAcoesSEI):
             repo.close()
 
     por_status = dict(Counter(r.status for r in resultados))
     por_motivo = dict(Counter(r.motivo for r in resultados if r.motivo))
+    pareceres_exec = sum(1 for r in resultados if r.etapa_parecer == "EXECUTADA")
+    marcadores_exec = sum(1 for r in resultados if r.etapa_marcador == "EXECUTADA")
 
     logger.info(
-        "Ações SEI finalizadas | dry_run=%s | planejados=%d | concluidos=%d | ignorados=%d | parciais=%d | erros=%d",
+        "Ações SEI finalizadas | dry_run=%s | planejados=%d | avaliados=%d | concluidos=%d | "
+        "pareceres=%d | marcadores=%d | ignorados=%d | parciais=%d | erros=%d | circuit_breaker=%s",
         cfg.dry_run,
+        total_itens,
         len(resultados),
         por_status.get("CONCLUIDO", 0),
+        pareceres_exec,
+        marcadores_exec,
         por_status.get("IGNORADO_GUARDRAIL", 0),
         por_status.get("FALHA_PARCIAL", 0),
         por_status.get("ERRO_CONFIGURACAO", 0) + por_status.get("ERRO_EXECUCAO", 0),
+        circuit_breaker_acionado,
     )
 
     return ResultadoExecucaoAcoesSEI(
@@ -1666,4 +1743,5 @@ def executar_acoes_plano_sei(  # noqa: PLR0913
         contagem_por_status=por_status,
         contagem_por_motivo=por_motivo,
         resultados=tuple(resultados),
+        circuit_breaker_acionado=circuit_breaker_acionado,
     )

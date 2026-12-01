@@ -638,19 +638,110 @@ class FutureProtocol(Protocol):
         ...
 
 
-def resolver_futuro_seguro(futuro: Any, etapa: str) -> Any | None:
-    """Resolve futuro Prefect ou padrão registrando falha sem interromper o lote."""
+_STATUS_HTTP_NAO_RETENTAVEIS = frozenset({400, 401, 402, 403})
+_PADROES_ERRO_PERMANENTE_LLM = (
+    "budget exceeded",
+    "not allowed for virtual key",
+    "cannot exceed",
+    "invalid api key",
+    "permissiondenied",
+    "authenticationerror",
+    "badrequesterror",
+    "error code: 400",
+    "error code: 401",
+    "error code: 402",
+    "error code: 403",
+)
+_PADROES_ERRO_DADO_ISOLADO_SEI = (
+    "documento não encontrado",
+    "documento nao encontrado",
+    "arquivo não encontrado no repositório",
+    "arquivo nao encontrado no repositorio",
+    "nenhum documento anexado",
+    "nenhum pdf valido",
+    "nenhum pdf válido",
+)
+_PADROES_ERRO_INFRA_SEI = (
+    "502",
+    "503",
+    "504",
+    "upstream request timeout",
+    "timed out",
+    "timeout",
+    "erro de transporte",
+    "indisponivel",
+    "indisponível",
+    "connection",
+)
+
+
+class CircuitBreakerTriagemError(RuntimeError):
+    """Exceção levantada quando falhas consecutivas de sistema acionam parada segura com checkpoint salvo."""
+
+    def __init__(
+        self,
+        mensagem: str,
+        *,
+        motivo: str,
+        falhas_consecutivas: int,
+        total_processados: int,
+        total_persistidos: int,
+    ) -> None:
+        super().__init__(mensagem)
+        self.motivo = motivo
+        self.falhas_consecutivas = falhas_consecutivas
+        self.total_processados = total_processados
+        self.total_persistidos = total_persistidos
+
+
+def eh_erro_permanente_llm(exc_or_msg: Any) -> bool:
+    """Identifica falhas não retentáveis de billing/auth/payload (HTTP 400/401/402/403)."""
+    if exc_or_msg is None:
+        return False
+    status_code = getattr(exc_or_msg, "status_code", None)
+    if isinstance(status_code, int) and status_code in _STATUS_HTTP_NAO_RETENTAVEIS:
+        return True
+    nome_cls = type(exc_or_msg).__name__.lower() if isinstance(exc_or_msg, BaseException) else ""
+    texto = f"{nome_cls} {exc_or_msg}".lower()
+    return any(p in texto for p in _PADROES_ERRO_PERMANENTE_LLM)
+
+
+def eh_erro_infra_sei(erro_detalhado: str | None) -> bool:
+    """Diferencia falha sistêmica/timeout no SEI de processo isolado sem anexo/arquivo."""
+    texto = str(erro_detalhado or "").strip().lower()
+    if not texto or any(p in texto for p in _PADROES_ERRO_DADO_ISOLADO_SEI):
+        return False
+    return any(p in texto for p in _PADROES_ERRO_INFRA_SEI)
+
+
+def resolver_futuro_com_diagnostico(futuro: Any, etapa: str) -> tuple[Any | None, str | None]:
+    """Resolve futuro Prefect ou padrão retornando ``(resultado, erro_texto)`` sem interromper o lote."""
     try:
-        return futuro.result(raise_on_failure=False)
+        res = futuro.result(raise_on_failure=False)
     except TypeError:
         try:
-            return futuro.result()
+            return futuro.result(), None
         except Exception as exc:
             logger.error("Falha irrecuperável na etapa %s: %s", etapa, exc)
-            return None
+            return None, f"{type(exc).__name__}: {exc}"
     except Exception as exc:
         logger.error("Falha irrecuperável na etapa %s: %s", etapa, exc)
-        return None
+        return None, f"{type(exc).__name__}: {exc}"
+
+    if isinstance(res, BaseException):
+        logger.error("Falha irrecuperável na etapa %s: %s", etapa, res)
+        return None, f"{type(res).__name__}: {res}"
+    if hasattr(res, "is_failed") and callable(res.is_failed) and res.is_failed():
+        msg = str(getattr(res, "message", None) or res)
+        logger.error("Falha irrecuperável na etapa %s: %s", etapa, msg)
+        return None, msg
+    return res, None
+
+
+def resolver_futuro_seguro(futuro: Any, etapa: str) -> Any | None:
+    """Resolve futuro Prefect ou padrão registrando falha sem interromper o lote."""
+    res, _ = resolver_futuro_com_diagnostico(futuro, etapa)
+    return res
 
 
 def _registrar_resultado_e_flush(
@@ -668,6 +759,59 @@ def _registrar_resultado_e_flush(
         buffer_lote.clear()
 
 
+def _classificar_falha_sistema(res: Any, erro_texto: str | None) -> tuple[bool, str | None]:
+    """Indica se o desfecho do item representa falha sistêmica contável para circuit breaker."""
+    if not isinstance(res, dict) or "processo_id" not in res:
+        return True, erro_texto or "excecao_ou_timeout_task"
+    if res.get("status_fila") == StatusProcessamento.ERRO_PROCESSAMENTO.value:
+        aud = res.get("auditoria_sistema") or {}
+        det = str(aud.get("erro_detalhado") or res.get("n1_cot_justificativa") or "").strip()
+        if eh_erro_infra_sei(det):
+            return True, det
+        return False, None
+    return False, None
+
+
+def _desarmar_futuros_e_flush(  # noqa: PLR0913
+    *,
+    futuros_restantes: list[Any],
+    buffer_lote: list[dict[str, Any]],
+    ao_concluir_lote: Callable[[list[dict[str, Any]]], None] | None,
+    resultados: list[dict[str, Any]],
+    falhas_consecutivas: int,
+    erros_recentes: list[str],
+) -> None:
+    """Cancela futuros ainda não iniciados, salva resultados pendentes e levanta erro descritivo."""
+    for fut in futuros_restantes:
+        cancel_fn = getattr(fut, "cancel", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+
+    persistidos_flush = 0
+    if buffer_lote and ao_concluir_lote is not None:
+        persistidos_flush = len(buffer_lote)
+        ao_concluir_lote(list(buffer_lote))
+        buffer_lote.clear()
+
+    ultimo_erro = (erros_recentes[-1] if erros_recentes else "erro_sistema")[:220]
+    msg = (
+        f"CIRCUIT BREAKER ACIONADO após {falhas_consecutivas} falhas consecutivas de sistema "
+        f"(ex.: {ultimo_erro}). {len(resultados)} resultado(s) processado(s) e salvos com segurança no banco "
+        f"(flush final={persistidos_flush})."
+    )
+    logger.error(msg)
+    raise CircuitBreakerTriagemError(
+        msg,
+        motivo=ultimo_erro,
+        falhas_consecutivas=falhas_consecutivas,
+        total_processados=len(resultados),
+        total_persistidos=len(resultados),
+    )
+
+
 def executar_lote_com_checkpoint(  # noqa: PLR0913, PLR0917
     processos: list[dict[str, Any]],
     submeter_processo: Callable[[dict[str, Any]], FutureProtocol],
@@ -676,8 +820,9 @@ def executar_lote_com_checkpoint(  # noqa: PLR0913, PLR0917
     tamanho_lote_persistencia: int = 20,
     tamanho_onda: int = 100,
     aquecer_primeiro: bool = True,
+    max_falhas_consecutivas_sistema: int = 5,
 ) -> list[dict[str, Any]]:
-    """Orquestra triagem por processo unico com warmup, ondas limitadas e checkpoint no banco."""
+    """Orquestra triagem por processo único com warmup, ondas, checkpoint e circuit breaker seguro."""
     if not processos:
         return []
 
@@ -685,15 +830,47 @@ def executar_lote_com_checkpoint(  # noqa: PLR0913, PLR0917
     resultados: list[dict[str, Any]] = []
     buffer_lote: list[dict[str, Any]] = []
     lote_cap = max(1, tamanho_lote_persistencia)
+    limite_cb = max(0, int(max_falhas_consecutivas_sistema))
+    falhas_consecutivas = 0
+    erros_recentes: list[str] = []
+
+    def _contabilizar_e_checar_cb(res: Any, erro_texto: str | None, futuros_em_aberto: list[Any]) -> None:
+        nonlocal falhas_consecutivas
+        eh_falha_sis, desc = _classificar_falha_sistema(res, erro_texto)
+        if eh_falha_sis:
+            falhas_consecutivas += 1
+            if desc:
+                erros_recentes.append(desc)
+        elif isinstance(res, dict) and res.get("status_fila") != StatusProcessamento.ERRO_PROCESSAMENTO.value:
+            falhas_consecutivas = 0
+            erros_recentes.clear()
+
+        if limite_cb > 0 and falhas_consecutivas >= limite_cb:
+            _desarmar_futuros_e_flush(
+                futuros_restantes=futuros_em_aberto,
+                buffer_lote=buffer_lote,
+                ao_concluir_lote=ao_concluir_lote,
+                resultados=resultados,
+                falhas_consecutivas=falhas_consecutivas,
+                erros_recentes=erros_recentes,
+            )
 
     if aquecer_primeiro and len(pendentes) > 1:
         while pendentes:
             proc_warmup = pendentes.popleft()
-            res_warmup = resolver_futuro_seguro(submeter_processo(proc_warmup), "warmup_triagem")
+            res_warmup, err_warmup = resolver_futuro_com_diagnostico(
+                submeter_processo(proc_warmup),
+                f"warmup_triagem[{proc_warmup.get('numero_processo_sei', '?')}]",
+            )
             if isinstance(res_warmup, dict) and "processo_id" in res_warmup:
                 _registrar_resultado_e_flush(res_warmup, resultados, buffer_lote, ao_concluir_lote, lote_cap)
-                if res_warmup.get("status_fila") != StatusProcessamento.ERRO_PROCESSAMENTO.value:
-                    break
+            _contabilizar_e_checar_cb(res_warmup, err_warmup, [])
+            if (
+                isinstance(res_warmup, dict)
+                and "processo_id" in res_warmup
+                and res_warmup.get("status_fila") != StatusProcessamento.ERRO_PROCESSAMENTO.value
+            ):
+                break
 
     onda_cap = max(lote_cap, tamanho_onda)
     while pendentes:
@@ -702,10 +879,14 @@ def executar_lote_com_checkpoint(  # noqa: PLR0913, PLR0917
             lote_atual.append(pendentes.popleft())
 
         futuros = [submeter_processo(proc) for proc in lote_atual]
+        concluidos_set: set[int] = set()
         for done_fut in aguardar_concluidos(futuros):
-            res = resolver_futuro_seguro(done_fut, "triagem_individual")
+            concluidos_set.add(id(done_fut))
+            res, err_txt = resolver_futuro_com_diagnostico(done_fut, "triagem_individual")
             if isinstance(res, dict) and "processo_id" in res:
                 _registrar_resultado_e_flush(res, resultados, buffer_lote, ao_concluir_lote, lote_cap)
+            restantes = [f for f in futuros if id(f) not in concluidos_set]
+            _contabilizar_e_checar_cb(res, err_txt, restantes)
 
     if buffer_lote and ao_concluir_lote is not None:
         ao_concluir_lote(list(buffer_lote))
@@ -764,6 +945,7 @@ def _resumir_distribuicao_sei(
                 "erros": int(resultado_acoes_sei.erros),
                 "contagem_por_status": dict(resultado_acoes_sei.contagem_por_status),
                 "contagem_por_motivo": dict(resultado_acoes_sei.contagem_por_motivo),
+                "circuit_breaker_acionado": bool(getattr(resultado_acoes_sei, "circuit_breaker_acionado", False)),
             }
         )
     return bloco

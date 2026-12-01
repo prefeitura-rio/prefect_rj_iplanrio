@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -1230,3 +1231,44 @@ def test_prechecagem_paralela_soap_rate_limiter_quarentena_e_reuso_conexao_pg(
             assert esp == (False, "CONFERENCIA")
     finally:
         conn.close()
+
+
+def test_circuit_breaker_acoes_sei_e_log_conciso_por_processo(caplog: pytest.LogCaptureFixture) -> None:
+    """Interrompe ações SEI após 5 erros consecutivos e emite 1 linha resumida por processo."""
+    candidatos = [
+        CandidatoDistribuicao(
+            f"p-{i}",
+            f"2026-080{i}/JARI",
+            f"80{i}",
+            "VERDE",
+            "hipotese_esgotada",
+            "publicar_intempestivo",
+            date(2026, 3, 1),
+        )
+        for i in range(8)
+    ]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(f"80{i}", f"2026-080{i}/JARI") for i in range(8)]
+    )
+    for i in range(1, 8):
+        sei_fake.falhar_em_marcador.add(f"2026-080{i}/JARI")
+
+    caplog.set_level(logging.INFO, logger="pipelines.rj_smtr__triagem_recursos")
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, max_falhas_consecutivas_sei=5),
+    )
+
+    assert res.circuit_breaker_acionado is True
+    assert res.concluidos == 1
+    assert res.falhas_parciais == 5
+    assert res.total_planejados == 6  # parou após 1 ok + 5 falhas consecutivas (sem tentar p-6 e p-7)
+
+    mensagens = [rec.getMessage() for rec in caplog.records]
+    assert any(
+        "SEI [CONCLUIDO] 2026-0800/JARI (id=800)" in m and "jarista=joao" in m and "marcador=JOAO - JULGADOS" in m
+        for m in mensagens
+    )
+    assert any("CIRCUIT BREAKER SEI ACIONADO" in m for m in mensagens)

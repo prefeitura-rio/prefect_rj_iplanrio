@@ -223,7 +223,9 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                     aguardar_concluidos=as_completed,
                     ao_concluir_lote=lambda lote: task_persistir_lote_resultados(lote, is_local=is_local),
                     tamanho_lote_persistencia=20,
+                    tamanho_onda=20,
                     aquecer_primeiro=True,
+                    max_falhas_consecutivas_sistema=5,
                 )
 
         plano_distribuicao = None

@@ -241,6 +241,9 @@ def test_configuracao_tasks_prefect_yaml_e_cli_run_local() -> None:
     assert args.data_fim == "2026-03-31"
     assert args.pagina_inicial_sei == 280
 
+    args_padrao = run_local.parse_args([])
+    assert args_padrao.max_downloads_sei == 4
+
     args_escrita = run_local.parse_args(["--aplicar-acoes-sei", "--executar-escrita-sei"])
     assert args_escrita.executar_escrita_sei is True
 
@@ -252,13 +255,14 @@ def test_configuracao_tasks_prefect_yaml_e_cli_run_local() -> None:
 
     assert stg_params["aplicar_acoes_sei"] is True
     assert stg_params["dry_run_acoes_sei"] is False
-    assert stg_params["max_downloads_sei"] == 2
+    assert stg_params["max_downloads_sei"] == 4
     assert stg_params["max_rps_soap"] == 2.0
     assert stg_params["classes_auto_parecer"] == ["hipotese_esgotada", "prescricao"]
 
     assert prod_params["aplicar_acoes_sei"] is True
     assert prod_params["dry_run_acoes_sei"] is True
-    assert prod_params["max_downloads_sei"] == 2
+    assert prod_params["max_downloads_sei"] == 4
+    assert deps["rj-smtr--triagem-recursos--prod"]["schedules"][0]["anchor_date"] == "2026-01-01T09:00:00"
 
 
 @pytest.mark.filterwarnings("ignore:.*timeout.*:DeprecationWarning:starlette.testclient")

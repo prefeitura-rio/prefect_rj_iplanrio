@@ -1277,11 +1277,11 @@ def upsert_caixa_espelho(
         if conexao_propria:
             active_conn.close()
 
-    logger.info(
-        "Espelho da caixa sincronizado: %d de %d processo(s) atualizado(s).",
-        gravadas,
-        len(por_processo),
-    )
+    log_msg = "Espelho da caixa sincronizado: %d de %d processo(s) atualizado(s)."
+    if len(por_processo) > 1:
+        logger.info(log_msg, gravadas, len(por_processo))
+    else:
+        logger.debug(log_msg, gravadas, len(por_processo))
     return gravadas
 
 

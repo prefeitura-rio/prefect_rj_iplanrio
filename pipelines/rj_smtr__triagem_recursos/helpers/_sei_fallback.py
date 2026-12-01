@@ -381,10 +381,10 @@ class FallbackSeiSync:
     def _backoff(self, attempt: int, retry_after: str | None = None) -> float:
         if retry_after:
             try:
-                return min(max(0.0, float(retry_after.strip())), 60.0)
+                return min(max(0.0, float(retry_after.strip())), 30.0)
             except ValueError:
                 pass
-        return float(random.uniform(0.0, min(1.0 * (2.0**attempt), 8.0)))
+        return float(random.uniform(0.0, min(1.0 * (2.0**attempt), 4.0)))
 
     def autenticar(
         self,
@@ -439,7 +439,7 @@ class FallbackSeiSync:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         req_timeout = self._build_timeout(timeout)
         eh_idempotente = (method.upper() in ("GET", "HEAD", "OPTIONS")) if idempotente is None else idempotente
-        max_attempts = 5 if eh_idempotente else 1
+        max_attempts = 3 if eh_idempotente else 1
 
         for attempt in range(max_attempts):
             tok_usado, headers = self._headers()
@@ -877,7 +877,7 @@ class FallbackSeiSync:
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         limite = max_bytes if max_bytes is not None else self.max_download_bytes
         req_timeout = self._build_timeout(timeout)
-        max_attempts = 5
+        max_attempts = 3
 
         for attempt in range(max_attempts):
             tok_usado, headers = self._headers()

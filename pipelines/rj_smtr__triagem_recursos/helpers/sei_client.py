@@ -82,7 +82,7 @@ except ImportError:
 logger = get_logger(__name__)
 
 MAX_DOCUMENT_BYTES = DEFAULT_MAX_DOWNLOAD_BYTES  # 30 MB teto de memória por documento
-MAX_DOWNLOADS_SEI_PADRAO = 2
+MAX_DOWNLOADS_SEI_PADRAO = 4
 MODO_PARECER_PADRAO = "rest_modelo"
 MODOS_PARECER_VALIDOS: frozenset[str] = frozenset({"rest_modelo", "soap_html"})
 _NIVEL_ACESSO_NOME = {
@@ -145,7 +145,7 @@ class SeiConfig:
             senha=env_senha or "senha_servico",
             id_unidade=env_unidade or "110000001",
             orgao=int(obter_env("SEI_ORGAO", "12") or "12"),
-            timeout=int(obter_env("SEI_TIMEOUT", "60") or "60"),
+            timeout=int(obter_env("SEI_TIMEOUT", "45") or "45"),
             verify_ssl=env_verify_ssl,
         )
 
@@ -394,6 +394,7 @@ class ModWsseiClient:
         self._datas_autuacao_cache: dict[str, str | None] = {}
         self._rest_proc_snapshot_cache: dict[str, tuple[ProcedimentoSoapSEI, list[AndamentoMarcadorSEI]]] = {}
         self._soap_escritas_nao_configuradas: set[str] = set()
+        self._soap_tipos_processo_recusados: set[tuple[str, str]] = set()
         self._template_cache_lock = threading.Lock()
         self._template_cache: dict[tuple[str, str], FallbackTemplateDocumento] = {}
         self._template_cache_hits = 0
@@ -1486,6 +1487,31 @@ class ModWsseiClient:
                 raise RuntimeError(f"Erro ao marcar processo via REST: {payload}")
             return True
 
+    def _registrar_recusa_soap_escrita(self, operacao: str, texto: str, destino_rest: str) -> None:
+        """Registra recusa de configuração SOAP; mantém SOAP ativo se a restrição for só de tipo de processo."""
+        texto_limpo = texto.strip()
+        if "com tipo de processo" in texto_limpo.lower():
+            chave = (operacao, texto_limpo[:240])
+            if chave not in self._soap_tipos_processo_recusados:
+                self._soap_tipos_processo_recusados.add(chave)
+                logger.warning(
+                    "SOAP %s recusado apenas para este tipo de processo (%s). "
+                    "Alternando com segurança para REST %s neste processo.",
+                    operacao,
+                    texto_limpo[:300],
+                    destino_rest,
+                )
+            return
+
+        self._soap_escritas_nao_configuradas.add(operacao)
+        logger.warning(
+            "SOAP %s recusado por configuração/acesso no serviço (%s). "
+            "Alternando com segurança para REST %s (sem retry cego).",
+            operacao,
+            texto_limpo[:300],
+            destino_rest,
+        )
+
     def atribuir_processo(
         self,
         protocolo: str,
@@ -1501,12 +1527,7 @@ class ModWsseiClient:
             except SeiSoapFault as exc:
                 if exc.categoria not in ("configuracao", "acesso"):
                     raise
-                self._soap_escritas_nao_configuradas.add("atribuirProcesso")
-                logger.warning(
-                    "SOAP atribuirProcesso recusado por configuração/acesso no serviço (%s). "
-                    "Alternando com segurança para REST POST /processo/atribuir (sem retry cego).",
-                    exc.texto[:180],
-                )
+                self._registrar_recusa_soap_escrita("atribuirProcesso", exc.texto, "POST /processo/atribuir")
         return self._atribuir_processo_via_rest(protocolo, id_usuario)
 
     def definir_marcadores(
@@ -1523,11 +1544,10 @@ class ModWsseiClient:
             except SeiSoapFault as exc:
                 if exc.categoria not in ("configuracao", "acesso"):
                     raise
-                self._soap_escritas_nao_configuradas.add("definirMarcador")
-                logger.warning(
-                    "SOAP definirMarcador recusado por configuração/acesso no serviço (%s). "
-                    "Alternando com segurança para REST POST /marcador/processo/{id}/marcar (sem retry cego).",
-                    exc.texto[:180],
+                self._registrar_recusa_soap_escrita(
+                    "definirMarcador",
+                    exc.texto,
+                    "POST /marcador/processo/{id}/marcar",
                 )
         mapa_ids = ids_procedimento or {}
         for item in definicoes:

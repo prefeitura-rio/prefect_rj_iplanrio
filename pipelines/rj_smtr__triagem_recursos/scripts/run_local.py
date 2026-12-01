@@ -125,8 +125,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-downloads-sei",
         type=int,
-        default=2,
-        help="Máximo de downloads REST simultâneos no mod-wssei (padrão: 2).",
+        default=4,
+        help="Máximo de downloads REST simultâneos no mod-wssei (padrão: 4).",
     )
     parser.add_argument(
         "--cota-por-jarista",

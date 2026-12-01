@@ -48,12 +48,25 @@ from pipelines.rj_smtr__triagem_recursos.helpers.distribuicao import (
     propor_distribuicao_equitativa,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.triage import (
+    eh_erro_permanente_llm,
     gerar_sumario_lote,
     triar_processo,
 )
 from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def deve_retentar_triagem_individual(_task: Any, _task_run: Any, state: Any) -> bool:
+    """Evita retentativas inúteis em erros permanentes de billing/auth/payload (400/401/402/403) ou timeout."""
+    exc = getattr(state, "data", None)
+    msg = str(getattr(state, "message", "") or exc or "")
+    if eh_erro_permanente_llm(exc) or eh_erro_permanente_llm(msg):
+        return False
+    cls_nome = type(exc).__name__ if isinstance(exc, BaseException) else ""
+    if "Timeout" in cls_nome or "TaskRunTimeoutError" in msg:
+        return False
+    return not isinstance(exc, (ValueError, FileNotFoundError, RuntimeError))
 
 
 @task(
@@ -123,9 +136,10 @@ def task_buscar_processos_pendentes(  # noqa: PLR0913, PLR0917
     cache_policy=NO_CACHE,
     cache_result_in_memory=False,
     persist_result=False,
-    retries=2,
+    retries=1,
     retry_delay_seconds=5,
     timeout_seconds=240,
+    retry_condition_fn=deve_retentar_triagem_individual,
 )
 def task_triar_processo_individual(  # noqa: PLR0913, PLR0917
     processo: dict[str, Any],
@@ -169,13 +183,10 @@ def task_triar_processo_individual(  # noqa: PLR0913, PLR0917
 def task_persistir_lote_resultados(resultados: list[dict[str, Any]], is_local: bool = False) -> None:
     """Persiste as predições e atualiza a fila de trabalho no banco de dados."""
     db_url = resolver_banco_url(is_local)
-
-    logger.info("Gravando %d resultado(s) no banco de dados...", len(resultados))
     try:
         persistir_lote_resultados_ia(db_url, resultados)
-        logger.info("Resultados persistidos com sucesso.")
     except Exception as exc:
-        logger.error("Falha ao persistir no banco de dados: %s", exc)
+        logger.error("Falha ao persistir lote (%d item(ns)) no banco: %s", len(resultados), exc)
         raise
 
 

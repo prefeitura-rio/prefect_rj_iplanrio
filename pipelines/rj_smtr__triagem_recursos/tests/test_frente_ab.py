@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import date
 from threading import Lock
 from time import sleep
+from types import SimpleNamespace
 from typing import Any, final
 
 import pymupdf as fitz
@@ -18,13 +19,17 @@ from pipelines.rj_smtr__triagem_recursos.helpers.feature_extractor import VetorS
 from pipelines.rj_smtr__triagem_recursos.helpers.ocr_engine import extrair_ocr_pagina_especifica
 from pipelines.rj_smtr__triagem_recursos.helpers.sei_client import ModWsseiClient, SeiConfig
 from pipelines.rj_smtr__triagem_recursos.helpers.triage import (
+    CircuitBreakerTriagemError,
     classificar_documento_preparado,
     configurar_semaforo_sei,
+    eh_erro_infra_sei,
+    eh_erro_permanente_llm,
     executar_lote_com_checkpoint,
     preparar_documento_processo,
     triar_processo,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.windowing import extrair_smart_window_pdf
+from pipelines.rj_smtr__triagem_recursos.tasks import deve_retentar_triagem_individual
 from pipelines.rj_smtr__triagem_recursos.tests.conftest import (
     DummyCalibrator,
     DummyConformal,
@@ -644,3 +649,74 @@ def test_fitz_lock_multithread_windowing_and_ocr() -> None:
 
     assert all(pags == 2 for pags, _, _ in outputs)
     assert all("Auto infracao" in texto and conf >= 0.9 for _, texto, conf in outputs)
+
+
+def test_circuit_breaker_triagem_faz_flush_antes_de_abortar_e_ignora_doc_faltante() -> None:
+    """5 falhas sistêmicas consecutivas fazem flush do buffer antes de abortar; docs faltantes isolados não."""
+
+    # 1. Retry condition não repete 400/401/402/403 nem Timeout, mas repete 429/502 transiente
+    class _FakeHttpError(Exception):
+        def __init__(self, status_code: int, msg: str) -> None:
+            super().__init__(msg)
+            self.status_code = status_code
+
+    assert eh_erro_permanente_llm(_FakeHttpError(402, "Budget exceeded")) is True
+    assert eh_erro_permanente_llm(_FakeHttpError(403, "Model not allowed for virtual key")) is True
+    assert deve_retentar_triagem_individual(None, None, SimpleNamespace(data=_FakeHttpError(402, "Budget"))) is False
+    assert deve_retentar_triagem_individual(None, None, SimpleNamespace(data=_FakeHttpError(429, "Rate limit"))) is True
+    assert eh_erro_infra_sei("Documento não encontrado!") is False
+    assert eh_erro_infra_sei("Arquivo não encontrado no repositório.") is False
+    assert eh_erro_infra_sei("Falha em /documento/listar/123 (504): upstream request timeout") is True
+
+    # 2. Docs faltantes isolados (6x seguidos) NÃO disparam circuit breaker
+    processos_doc_faltante = [{"processo_id": f"m-{i}", "numero_processo_sei": f"SEI-M-{i}"} for i in range(6)]
+    res_doc_faltante = executar_lote_com_checkpoint(
+        processos=processos_doc_faltante,
+        submeter_processo=lambda proc: _fut_ok(
+            {
+                "processo_id": proc["processo_id"],
+                "status_fila": StatusProcessamento.ERRO_PROCESSAMENTO.value,
+                "auditoria_sistema": {"erro_detalhado": "Documento não encontrado!"},
+            }
+        ),
+        aguardar_concluidos=as_completed,
+        max_falhas_consecutivas_sistema=5,
+    )
+    assert len(res_doc_faltante) == 6
+
+    # 3. 2 sucessos seguidos de 5 falhas sistêmicas (402): salva os 2 no banco e corta antes dos últimos 5!
+    lotes_salvos: list[list[str]] = []
+    submetidos: list[str] = []
+    processos_cb = [{"processo_id": f"p-{i}", "numero_processo_sei": f"SEI-{i}"} for i in range(12)]
+
+    def _submeter_cb(proc: dict[str, Any]) -> Future[dict[str, Any]]:
+        pid = proc["processo_id"]
+        submetidos.append(pid)
+        idx = int(pid.split("-")[1])
+        fut: Future[dict[str, Any]] = Future()
+        if idx < 2:
+            fut.set_result({"processo_id": pid, "status_fila": StatusProcessamento.CONCLUIDO_IA.value})
+        else:
+            fut.set_exception(_FakeHttpError(402, "Budget exceeded: 20.00 >= 20.00"))
+        return fut
+
+    with pytest.raises(CircuitBreakerTriagemError, match="5 falhas consecutivas"):
+        executar_lote_com_checkpoint(
+            processos=processos_cb,
+            submeter_processo=_submeter_cb,
+            aguardar_concluidos=as_completed,
+            ao_concluir_lote=lambda lote: lotes_salvos.append([str(r["processo_id"]) for r in lote]),
+            tamanho_lote_persistencia=1,
+            tamanho_onda=1,
+            aquecer_primeiro=True,
+            max_falhas_consecutivas_sistema=5,
+        )
+
+    assert lotes_salvos == [["p-0"], ["p-1"]]
+    assert len(submetidos) == 7  # 2 ok + 5 falhas consecutivas (p-7..p-11 nunca submetidos!)
+
+
+def _fut_ok(payload: dict[str, Any]) -> Future[dict[str, Any]]:
+    fut: Future[dict[str, Any]] = Future()
+    fut.set_result(payload)
+    return fut
