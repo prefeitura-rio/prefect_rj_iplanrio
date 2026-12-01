@@ -67,6 +67,7 @@ DB_URL_LOCAL = (
 )
 DB_URL_CLOUD = obter_env("DATABASE_URL") or obter_env("DB_URL_CLOUD")
 
+
 TABELA_PROCESSOS = "processos_administrativos"
 TABELA_PREDICOES = "predicoes_pipeline"
 TABELA_FILA = "fila_trabalho"
