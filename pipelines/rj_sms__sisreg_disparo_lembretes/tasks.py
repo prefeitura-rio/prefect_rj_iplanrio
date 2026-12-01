@@ -26,6 +26,11 @@ _LONG_DIGITS_PATTERN = re.compile(r"\d[\d.\-/() ]{4,}\d")
 
 
 def _payload_values(value: Any) -> Iterable[str]:
+    """Percorre um destino (ou lista de destinos) e devolve cada valor escalar como texto.
+
+    :param value: Destino do lote, lista de destinos ou um valor dentro deles.
+    :returns: Valores com pelo menos ``_MIN_REDACTED_VALUE_LENGTH`` caracteres, a mascarar no resumo.
+    """
     if isinstance(value, dict):
         for item in value.values():
             yield from _payload_values(item)
@@ -70,7 +75,9 @@ def summarize_dispatch_error(response: Any, batch: List[Dict]) -> str:
 
     summary = " ".join(parts)
     for value in sorted(set(_payload_values(batch)), key=len, reverse=True):
-        summary = summary.replace(value, _REDACTED)
+        # Sem diferenciar maiúsculas e com qualquer espaço entre as palavras: a API pode reformatar o valor.
+        pattern = r"\s+".join(re.escape(word) for word in value.split())
+        summary = re.sub(pattern, _REDACTED, summary, flags=re.IGNORECASE)
     summary = _EMAIL_PATTERN.sub(_REDACTED, summary)
     summary = _LONG_DIGITS_PATTERN.sub(_REDACTED, summary)
 

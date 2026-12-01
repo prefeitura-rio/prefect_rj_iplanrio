@@ -122,6 +122,17 @@ def test_mensagem_com_numero_ou_email_fora_do_lote_e_mascarada(logs):
     assert "[omitido]" in texto
 
 
+def test_valor_do_lote_com_outra_caixa_ou_espacos_e_mascarado(logs):
+    nome = DESTINOS[0]["vars"]["NOME"]
+    endereco = DESTINOS[1]["vars"]["ENDERECO"]
+    corpo = json.dumps({"message": f"{nome.upper()} /  {'   '.join(endereco.lower().split())} recusado"}).encode()
+    texto = _falha(_Api(_resposta(400, corpo)), logs)
+
+    assert nome.lower() not in texto.lower()
+    assert "avenida imaginaria" not in texto.lower()
+    assert "recusado" in texto
+
+
 def test_resumo_tem_tamanho_limitado(logs):
     corpo = json.dumps({"message": "x" * 5000}).encode()
     with pytest.raises(Exception, match="Dispatch failed for batch") as erro:
