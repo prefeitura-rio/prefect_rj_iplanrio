@@ -930,6 +930,7 @@ def _resumir_distribuicao_sei(
         pareceres_planejados = sum(1 for r in resultados_sei if r.etapa_parecer == "PLANEJADA")
         marcadores_aplicados = sum(1 for r in resultados_sei if r.etapa_marcador == "EXECUTADA")
         marcadores_planejados = sum(1 for r in resultados_sei if r.etapa_marcador == "PLANEJADA")
+        tempos_sei = getattr(resultado_acoes_sei, "tempos_por_etapa", None) or {}
         bloco.update(
             {
                 "dry_run": bool(resultado_acoes_sei.dry_run),
@@ -946,6 +947,7 @@ def _resumir_distribuicao_sei(
                 "contagem_por_status": dict(resultado_acoes_sei.contagem_por_status),
                 "contagem_por_motivo": dict(resultado_acoes_sei.contagem_por_motivo),
                 "circuit_breaker_acionado": bool(getattr(resultado_acoes_sei, "circuit_breaker_acionado", False)),
+                "tempos_por_etapa_sei": dict(tempos_sei),
             }
         )
     return bloco

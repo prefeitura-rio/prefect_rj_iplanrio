@@ -15,6 +15,7 @@ from typing import Any
 
 from prefect import flow
 from prefect.futures import as_completed
+from prefect.runtime import flow_run as prefect_flow_run
 from prefect.task_runners import ThreadPoolTaskRunner
 
 from pipelines.rj_smtr__triagem_recursos.constants import (
@@ -23,8 +24,11 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     LIMIAR_DISPERSAO_COT_MAX,
     MAX_DOWNLOADS_SEI_SIMULTANEOS,
     MAX_PAGINAS_PDF,
+    MAX_REST_WRITES_SEI,
     MAX_RPS_SOAP_PADRAO,
+    MAX_WORKERS_ACOES_SEI,
     MAX_WORKERS_PIPELINE,
+    MAX_WORKERS_PRECHECAGEM_SOAP,
     VERSAO_PROMPT_PADRAO,
     VERTEX_LLM_MODEL,
     StatusProcessamento,
@@ -32,21 +36,28 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     resolver_banco_url,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers import garantir_nivel_logs_pipeline
+from pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei import _converter_resultados_para_erros_db
+from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
+    finalizar_execucao_pipeline,
+    iniciar_execucao_pipeline,
+    resumir_erros_execucao_texto,
+)
 from pipelines.rj_smtr__triagem_recursos.helpers.infisical import carregar_secrets_infisical_se_necessario
 from pipelines.rj_smtr__triagem_recursos.helpers.sei_client import SeiConfig, SeiHybridClient
 from pipelines.rj_smtr__triagem_recursos.helpers.sei_soap import SeiSoapConfig
 from pipelines.rj_smtr__triagem_recursos.helpers.triage import (
+    CircuitBreakerTriagemError,
     configurar_semaforo_sei,
     executar_lote_com_checkpoint,
     limpar_cache_cliente_llm,
 )
 from pipelines.rj_smtr__triagem_recursos.tasks import (
-    task_aplicar_acoes_sei_lote,
+    task_aplicar_acoes_sei_dinamicas,
     task_buscar_processos_pendentes,
     task_carregar_artefatos_referencia,
     task_gerar_sumario_lote,
     task_persistir_lote_resultados,
-    task_planejar_distribuicao_lote,
+    task_sanear_candidatos_sei,
     task_sincronizar_referencias_sei,
     task_triar_processo_individual,
 )
@@ -55,10 +66,83 @@ from prefect_rj_iplanrio.logging import get_logger
 logger = get_logger(__name__)
 
 
-def _criar_cliente_sei_padrao(
+def _obter_flow_run_id_prefect() -> str | None:
+    """Retorna o ID da execução corrente no Prefect (ou ``None`` fora do runtime)."""
+    try:
+        run_id = prefect_flow_run.id
+        return str(run_id).strip() if run_id else None
+    except Exception:
+        return None
+
+
+def _consolidar_tempos_por_etapa(
+    resultados: list[dict[str, Any]],
+    resultado_acoes_sei: Any | None,
+) -> dict[str, float]:
+    """Consolida soma de segundos por etapa compatível com ``caixa.execucoes_pipeline.tempos_por_etapa``."""
+    download_s = 0.0
+    ia_s = 0.0
+    for item in resultados:
+        etapas = item.get("tempos_etapas")
+        if isinstance(etapas, dict) and etapas:
+            download_s += float(etapas.get("download_sei_s") or 0.0)
+            ia_s += (
+                float(etapas.get("janela_extracao_s") or 0.0)
+                + float(etapas.get("gemini_n1_s") or 0.0)
+                + float(etapas.get("ocr_s") or 0.0)
+                + float(etapas.get("sinais_s") or 0.0)
+                + float(etapas.get("calibracao_s") or 0.0)
+                + float(etapas.get("gemini_n2_s") or 0.0)
+            )
+        else:
+            ia_s += float(item.get("tempo_execucao_s") or 0.0)
+
+    tempos: dict[str, float] = {}
+    if resultados:
+        tempos["download"] = round(max(0.0, download_s), 3)
+        tempos["ia"] = round(max(0.0, ia_s), 3)
+
+    tempos_sei = getattr(resultado_acoes_sei, "tempos_por_etapa", None)
+    if isinstance(tempos_sei, dict):
+        for chave in ("saneamento_soap", "atribuicao", "parecer", "marcador"):
+            if chave in tempos_sei:
+                val = float(tempos_sei.get(chave) or 0.0)
+                tempos[chave] = round(max(0.0, val), 3)
+    return tempos
+
+
+def _contar_processados_e_erros(
+    resultados: list[dict[str, Any]],
+    resultado_acoes_sei: Any | None,
+    *,
+    somente_distribuir: bool,
+) -> tuple[int, int]:
+    """Calcula totais de ``processados`` e ``erros`` da rodada para ``caixa.execucoes_pipeline``."""
+    erros_triagem = sum(
+        1 for r in resultados if r.get("status_fila") == StatusProcessamento.ERRO_PROCESSAMENTO.value
+    )
+    erros_sei = (
+        int(getattr(resultado_acoes_sei, "erros", 0)) + int(getattr(resultado_acoes_sei, "falhas_parciais", 0))
+        if resultado_acoes_sei is not None
+        else 0
+    )
+    if somente_distribuir or not resultados:
+        if resultado_acoes_sei is None:
+            return 0, erros_triagem
+        proc_sei = (
+            int(getattr(resultado_acoes_sei, "planejados_dry_run", 0))
+            if getattr(resultado_acoes_sei, "dry_run", False)
+            else int(getattr(resultado_acoes_sei, "concluidos", 0))
+        )
+        return proc_sei, erros_sei
+    return len(resultados), erros_triagem + erros_sei
+
+
+def _criar_cliente_sei_padrao(  # noqa: PLR0913
     *,
     is_local: bool,
     max_downloads_sei: int,
+    max_rest_writes_sei: int,
     max_rps_soap: float,
     habilitar_soap: bool,
     permitir_fallback_rest_leitura: bool = False,
@@ -85,6 +169,7 @@ def _criar_cliente_sei_padrao(
         soap_config=soap_cfg,
         is_local=is_local,
         max_downloads_sei=max_downloads_sei,
+        max_rest_writes_sei=max_rest_writes_sei,
         db_url=db_url,
         permitir_fallback_rest_leitura=fallback_leitura,
     )
@@ -124,6 +209,9 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     incluir_parecer_verdes: bool = True,
     classes_auto_parecer: list[str] | None = None,
     max_rps_soap: float = MAX_RPS_SOAP_PADRAO,
+    max_rest_writes_sei: int = MAX_REST_WRITES_SEI,
+    max_workers_acoes_sei: int = MAX_WORKERS_ACOES_SEI,
+    max_workers_prechecagem_soap: int = MAX_WORKERS_PRECHECAGEM_SOAP,
     cota_por_jarista: int | None = None,
     jaristas_override: list[str] | None = None,
     mapa_modelos: dict[str, Any] | None = None,
@@ -136,7 +224,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
 
     logger.info(
         "Iniciando pipeline | Local=%s | Fonte=%s | Modo=%s | ApenasDistribuicao=%s | AcoesSEI=%s (dry_run=%s) | "
-        "Limite=%d | DownloadsSEI=%d | MaxRpsSOAP=%.1f",
+        "Limite=%d | DownloadsSEI=%d | RestWritesSEI=%d | WorkersAcoes=%d | WorkersSOAP=%d | MaxRpsSOAP=%.1f",
         is_local,
         fonte_pdf,
         modo_execucao,
@@ -145,6 +233,9 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
         dry_run_acoes_sei,
         limite_lote,
         max_downloads_sei,
+        max_rest_writes_sei,
+        max_workers_acoes_sei,
+        max_workers_prechecagem_soap,
         max_rps_soap,
     )
 
@@ -166,6 +257,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             cliente_sei = _criar_cliente_sei_padrao(
                 is_local=is_local,
                 max_downloads_sei=max_downloads_sei,
+                max_rest_writes_sei=max_rest_writes_sei,
                 max_rps_soap=max_rps_soap,
                 habilitar_soap=executar_fase_sei,
                 permitir_fallback_rest_leitura=bool(executar_fase_sei and dry_run_acoes_sei),
@@ -175,9 +267,26 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             cliente_sei.autenticar()
 
     configurar_semaforo_sei(max_downloads_sei if fonte_pdf == "sei" else None)
-    try:
-        resultados: list[dict[str, Any]] = []
 
+    db_url_exec: str | None = None
+    execucao_id: str | None = None
+    try:
+        db_url_exec = resolver_banco_url(is_local)
+        execucao_id = iniciar_execucao_pipeline(
+            db_url_exec,
+            flow_run_id=_obter_flow_run_id_prefect(),
+            limite=limite_lote,
+        )
+    except Exception as exc_exec:
+        logger.warning("Não foi possível abrir telemetria em caixa.execucoes_pipeline: %s", exc_exec)
+
+    resultados: list[dict[str, Any]] = []
+    plano_distribuicao = None
+    resultado_acoes_sei = None
+    estado_execucao = "CONCLUIDA"
+    erro_execucao: str | None = None
+
+    try:
         if not somente_distribuir:
             artefatos = task_carregar_artefatos_referencia(
                 is_local=is_local,
@@ -228,9 +337,6 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                     max_falhas_consecutivas_sistema=5,
                 )
 
-        plano_distribuicao = None
-        resultado_acoes_sei = None
-
         if executar_fase_sei:
             referencias_sei = task_sincronizar_referencias_sei(
                 cliente_sei=cliente_sei,
@@ -247,7 +353,8 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                 ]
                 ids_recem_triados = ids_validos or None
 
-            plano_distribuicao = task_planejar_distribuicao_lote(
+            pool_saneado = task_sanear_candidatos_sei(
+                cliente_sei=cliente_sei,
                 is_local=is_local,
                 limite_lote=limite_lote,
                 processo_ids=ids_recem_triados,
@@ -258,20 +365,32 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                 jaristas_override=jaristas_override,
                 incluir_falhas_parciais=True,
                 retomar_todos_parciais=True,
+                mapa_modelos=mapa_modelos,
+                modo_parecer=modo_parecer,
+                dry_run_acoes_sei=dry_run_acoes_sei,
+                max_workers_prechecagem_soap=max_workers_prechecagem_soap,
             )
 
-            if plano_distribuicao.total_alocados > 0:
-                resultado_acoes_sei = task_aplicar_acoes_sei_lote(
-                    plano=plano_distribuicao,
-                    cliente_sei=cliente_sei,
-                    is_local=is_local,
-                    dry_run_acoes_sei=dry_run_acoes_sei,
-                    incluir_parecer_verdes=incluir_parecer_verdes,
-                    classes_auto_parecer=classes_auto_parecer,
-                    mapa_modelos=mapa_modelos,
-                    modo_parecer=modo_parecer,
-                    referencias_sei=referencias_sei,
-                    processos_recem_triados=ids_recem_triados,
+            plano_distribuicao, resultado_acoes_sei = task_aplicar_acoes_sei_dinamicas(
+                pool_saneado=pool_saneado,
+                cliente_sei=cliente_sei,
+                is_local=is_local,
+                dry_run_acoes_sei=dry_run_acoes_sei,
+                incluir_parecer_verdes=incluir_parecer_verdes,
+                classes_auto_parecer=classes_auto_parecer,
+                mapa_modelos=mapa_modelos,
+                modo_parecer=modo_parecer,
+                referencias_sei=referencias_sei,
+                processos_recem_triados=ids_recem_triados,
+                execucao_id=execucao_id,
+                max_workers_acoes_sei=max_workers_acoes_sei,
+                max_workers_prechecagem_soap=max_workers_prechecagem_soap,
+            )
+            if getattr(resultado_acoes_sei, "circuit_breaker_acionado", False):
+                estado_execucao = "INTERROMPIDA"
+                erro_execucao = (
+                    f"CircuitBreakerSEI(erros={resultado_acoes_sei.erros},"
+                    f"parciais={resultado_acoes_sei.falhas_parciais})"
                 )
 
         if not resultados and plano_distribuicao is None:
@@ -282,15 +401,54 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             plano_distribuicao=plano_distribuicao,
             resultado_acoes_sei=resultado_acoes_sei,
         )
-        if cliente_sei is not None and isinstance(sumario_final, dict):
-            if hasattr(cliente_sei, "metricas_rest"):
-                sumario_final["telemetria_sei_rest"] = cliente_sei.metricas_rest
-            if hasattr(cliente_sei, "metricas_soap") and cliente_sei.metricas_soap is not None:
-                sumario_final["telemetria_sei_soap"] = cliente_sei.metricas_soap
-            if hasattr(cliente_sei, "metricas_cache"):
-                sumario_final["telemetria_sei_cache"] = cliente_sei.metricas_cache
+        tempos_rodada = _consolidar_tempos_por_etapa(resultados, resultado_acoes_sei)
+        if isinstance(sumario_final, dict):
+            if execucao_id is not None:
+                sumario_final["execucao_pipeline_id"] = execucao_id
+            if tempos_rodada:
+                sumario_final["tempos_por_etapa"] = tempos_rodada
+            if cliente_sei is not None:
+                if hasattr(cliente_sei, "metricas_rest"):
+                    sumario_final["telemetria_sei_rest"] = cliente_sei.metricas_rest
+                if hasattr(cliente_sei, "metricas_soap") and cliente_sei.metricas_soap is not None:
+                    sumario_final["telemetria_sei_soap"] = cliente_sei.metricas_soap
+                if hasattr(cliente_sei, "metricas_cache"):
+                    sumario_final["telemetria_sei_cache"] = cliente_sei.metricas_cache
         return sumario_final
+    except CircuitBreakerTriagemError as exc:
+        estado_execucao = "INTERROMPIDA"
+        erro_execucao = (
+            f"CircuitBreakerTriagemError(falhas={exc.falhas_consecutivas},"
+            f"categoria={exc.categoria})"
+        )
+        raise
+    except Exception as exc:
+        estado_execucao = "ERRO"
+        erro_execucao = type(exc).__name__
+        raise
     finally:
+        if db_url_exec and execucao_id:
+            try:
+                qtd_proc, qtd_err = _contar_processados_e_erros(
+                    resultados,
+                    resultado_acoes_sei,
+                    somente_distribuir=somente_distribuir,
+                )
+                erro_final_exec = erro_execucao
+                if erro_final_exec is None and resultado_acoes_sei is not None:
+                    erros_sei_lista = _converter_resultados_para_erros_db(resultado_acoes_sei.resultados)
+                    erro_final_exec = resumir_erros_execucao_texto(erros_sei_lista)
+                finalizar_execucao_pipeline(
+                    db_url_exec,
+                    execucao_id,
+                    estado=estado_execucao,
+                    processados=qtd_proc,
+                    erros=qtd_err,
+                    tempos_por_etapa=_consolidar_tempos_por_etapa(resultados, resultado_acoes_sei),
+                    erro=erro_final_exec,
+                )
+            except Exception as exc_fin:
+                logger.warning("Não foi possível encerrar telemetria em caixa.execucoes_pipeline: %s", exc_fin)
         configurar_semaforo_sei(None)
         limpar_cache_cliente_llm()
         if cliente_proprio and cliente_sei is not None:

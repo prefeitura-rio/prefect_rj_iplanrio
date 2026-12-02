@@ -9,6 +9,7 @@ primeiro a disparidade de carga ``HITL`` e depois o volume total e por faixa/buc
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Any
@@ -120,8 +121,9 @@ class EstadoCargaJarista:
     por_bucket: dict[str, int] = field(default_factory=dict)
     total_aberto: int = 0
     hitl_pendente: int = 0
+    verde_auto_aberto: int = 0
 
-    def __post_init__(self) -> None:  # noqa: PLR0912
+    def __post_init__(self) -> None:  # noqa: PLR0912, PLR0915
         login_norm = (self.login or "").strip().lower()
         if not login_norm:
             raise ValueError("login do jarista é obrigatório.")
@@ -133,6 +135,9 @@ class EstadoCargaJarista:
         buckets_norm = {
             str(k).strip().upper(): max(0, int(v)) for k, v in (self.por_bucket or {}).items() if int(v) > 0
         }
+        verde_auto_informado = max(0, int(self.verde_auto_aberto))
+        if verde_auto_informado > 0 and BUCKET_VERDE_AUTO not in buckets_norm:
+            buckets_norm[BUCKET_VERDE_AUTO] = verde_auto_informado
 
         if buckets_norm and not faixas_norm:
             verde = buckets_norm.get(BUCKET_VERDE_AUTO, 0) + buckets_norm.get(BUCKET_HITL_VERDE, 0)
@@ -172,10 +177,24 @@ class EstadoCargaJarista:
         hitl_efetivo = max(int(self.hitl_pendente), hitl_buckets)
         hitl_efetivo = min(hitl_efetivo, total_efetivo) if total_efetivo > 0 else hitl_efetivo
 
+        if verde_auto_informado > 0:
+            verde_auto_efetivo = max(verde_auto_informado, buckets_norm.get(BUCKET_VERDE_AUTO, 0))
+        elif BUCKET_VERDE_AUTO in buckets_norm:
+            verde_auto_efetivo = buckets_norm[BUCKET_VERDE_AUTO]
+        elif not faixas_norm and total_efetivo > hitl_efetivo:
+            verde_auto_efetivo = total_efetivo - hitl_efetivo
+        else:
+            verde_auto_efetivo = 0
+
+        if verde_auto_efetivo > 0:
+            buckets_norm[BUCKET_VERDE_AUTO] = verde_auto_efetivo
+        total_efetivo = max(total_efetivo, hitl_efetivo + verde_auto_efetivo)
+
         object.__setattr__(self, "por_faixa", faixas_norm)
         object.__setattr__(self, "por_bucket", buckets_norm)
         object.__setattr__(self, "total_aberto", total_efetivo)
         object.__setattr__(self, "hitl_pendente", hitl_efetivo)
+        object.__setattr__(self, "verde_auto_aberto", verde_auto_efetivo)
 
     @classmethod
     def de_carga_db(
@@ -193,6 +212,7 @@ class EstadoCargaJarista:
             por_faixa=dict(getattr(carga, "por_faixa", {}) or {}),
             total_aberto=int(getattr(carga, "total_aberto", 0)),
             hitl_pendente=int(getattr(carga, "hitl_pendente", 0)),
+            verde_auto_aberto=int(getattr(carga, "verde_auto_aberto", 0)),
         )
 
 
@@ -272,6 +292,7 @@ class _SlotTrabalho:
     processos: list[CandidatoDistribuicao] = field(default_factory=list)
     total_atual: int = 0
     hitl_atual: int = 0
+    verde_auto_atual: int = 0
     por_bucket: dict[str, int] = field(default_factory=dict)
     por_faixa: dict[str, int] = field(default_factory=dict)
 
@@ -280,6 +301,8 @@ class _SlotTrabalho:
         self.total_atual += 1
         if eh_bucket_hitl(proc.bucket_carga):
             self.hitl_atual += 1
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_atual += 1
         self.por_bucket[proc.bucket_carga] = self.por_bucket.get(proc.bucket_carga, 0) + 1
         self.por_faixa[proc.faixa_operacional] = self.por_faixa.get(proc.faixa_operacional, 0) + 1
         if self.vagas is not None:
@@ -290,6 +313,8 @@ class _SlotTrabalho:
         self.total_atual -= 1
         if eh_bucket_hitl(proc.bucket_carga):
             self.hitl_atual -= 1
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_atual -= 1
         self.por_bucket[proc.bucket_carga] = self.por_bucket.get(proc.bucket_carga, 0) - 1
         self.por_faixa[proc.faixa_operacional] = self.por_faixa.get(proc.faixa_operacional, 0) - 1
         if self.vagas is not None:
@@ -363,7 +388,7 @@ def _equilibrar(slots: list[_SlotTrabalho]) -> None:  # noqa: PLR0912, PLR0915
     for _ in range(max_iteracoes):
         melhorou = False
 
-        # 1. Troca HITL <-> VERDE_AUTO para fechar qualquer diferença >= 2 em HITL sem alterar total
+        # 1. Troca HITL <-> VERDE_AUTO para fechar diferença >= 2 em HITL sem piorar a fila VERDE_AUTO
         candidato_a = max(
             (s for s in slots if s.indice_novo_hitl() is not None),
             key=lambda s: (s.hitl_atual, s.jarista.login),
@@ -371,7 +396,7 @@ def _equilibrar(slots: list[_SlotTrabalho]) -> None:  # noqa: PLR0912, PLR0915
         )
         candidato_b = min(
             (s for s in slots if s.indice_novo_por_bucket(BUCKET_VERDE_AUTO) is not None),
-            key=lambda s: (s.hitl_atual, s.jarista.login),
+            key=lambda s: (s.hitl_atual, -s.verde_auto_atual, s.jarista.login),
             default=None,
         )
         if (
@@ -379,6 +404,7 @@ def _equilibrar(slots: list[_SlotTrabalho]) -> None:  # noqa: PLR0912, PLR0915
             and candidato_b is not None
             and candidato_a is not candidato_b
             and (candidato_a.hitl_atual - candidato_b.hitl_atual) >= MIN_DIF_EQUILIBRIO
+            and candidato_b.verde_auto_atual >= candidato_a.verde_auto_atual
         ):
             idx_a = candidato_a.indice_novo_hitl()
             idx_b = candidato_b.indice_novo_por_bucket(BUCKET_VERDE_AUTO)
@@ -422,27 +448,33 @@ def _equilibrar(slots: list[_SlotTrabalho]) -> None:  # noqa: PLR0912, PLR0915
                 slot_a.adicionar(proc_g)
                 melhorou = True
 
-        # 3. Transferência de VERDE_AUTO para fechar qualquer diferença >= 2 no total geral
-        slot_max_total = max(
+        # 3. Transferência de VERDE_AUTO respeitando o water-filling da fila VERDE_AUTO (e total como desempate)
+        slot_max_auto = max(
             (s for s in slots if s.indice_novo_por_bucket(BUCKET_VERDE_AUTO) is not None),
-            key=lambda s: (s.total_atual, s.jarista.login),
+            key=lambda s: (s.verde_auto_atual, s.total_atual, s.jarista.login),
             default=None,
         )
-        slot_min_total = min(
+        slot_min_auto = min(
             (s for s in slots if s.tem_vaga()),
-            key=lambda s: (s.total_atual, s.jarista.login),
+            key=lambda s: (s.verde_auto_atual, s.total_atual, s.jarista.login),
             default=None,
         )
         if (
-            slot_max_total is not None
-            and slot_min_total is not None
-            and slot_max_total is not slot_min_total
-            and (slot_max_total.total_atual - slot_min_total.total_atual) >= MIN_DIF_EQUILIBRIO
+            slot_max_auto is not None
+            and slot_min_auto is not None
+            and slot_max_auto is not slot_min_auto
+            and (
+                (slot_max_auto.verde_auto_atual - slot_min_auto.verde_auto_atual) >= MIN_DIF_EQUILIBRIO
+                or (
+                    slot_max_auto.verde_auto_atual > slot_min_auto.verde_auto_atual
+                    and (slot_max_auto.total_atual - slot_min_auto.total_atual) >= MIN_DIF_EQUILIBRIO
+                )
+            )
         ):
-            idx_auto = slot_max_total.indice_novo_por_bucket(BUCKET_VERDE_AUTO)
+            idx_auto = slot_max_auto.indice_novo_por_bucket(BUCKET_VERDE_AUTO)
             if idx_auto is not None:
-                proc_auto = slot_max_total.remover_indice(idx_auto)
-                slot_min_total.adicionar(proc_auto)
+                proc_auto = slot_max_auto.remover_indice(idx_auto)
+                slot_min_auto.adicionar(proc_auto)
                 melhorou = True
 
         if not melhorou:
@@ -510,6 +542,7 @@ def propor_distribuicao_equitativa(  # noqa: PLR0912, PLR0913, PLR0915
                 vagas=vagas,
                 total_atual=j.total_aberto,
                 hitl_atual=j.hitl_pendente,
+                verde_auto_atual=j.verde_auto_aberto,
                 por_bucket=dict(j.por_bucket),
                 por_faixa=dict(j.por_faixa),
             )
@@ -556,7 +589,7 @@ def propor_distribuicao_equitativa(  # noqa: PLR0912, PLR0913, PLR0915
         )
         destino.adicionar(proc)
 
-    # Fase 2: Alocação gulosa de VERDE_AUTO equalizando o volume total por jarista
+    # Fase 2: Water-filling da fila VERDE_AUTO por menor estoque VERDE_AUTO acumulado (total apenas no desempate)
     for proc in auto_procs:
         disponiveis = [s for s in slots if s.tem_vaga()]
         if not disponiveis:
@@ -564,9 +597,9 @@ def propor_distribuicao_equitativa(  # noqa: PLR0912, PLR0913, PLR0915
         destino = min(
             disponiveis,
             key=lambda s: (
+                s.verde_auto_atual,
                 s.total_atual,
                 s.por_bucket.get(proc.bucket_carga, 0),
-                s.por_faixa.get(proc.faixa_operacional, 0),
                 s.hitl_atual,
                 s.jarista.login,
             ),
@@ -692,3 +725,316 @@ def anexar_retomadas_parciais_ao_plano(
         equilibrio_depois=plano.equilibrio_depois,
         classes_auto_parecer=classes_norm,
     )
+
+
+def intercalar_atribuicoes_round_robin(
+    plano: PlanoDistribuicao,
+) -> list[tuple[str, str, CandidatoDistribuicao]]:
+    """Intercala processos de um ``PlanoDistribuicao`` estático em round-robin entre jaristas."""
+    filas = [
+        (atrib.jarista.login, atrib.jarista.id_usuario, list(atrib.processos))
+        for atrib in plano.atribuicoes
+        if atrib.processos
+    ]
+    intercalados: list[tuple[str, str, CandidatoDistribuicao]] = []
+    idx = 0
+    while filas:
+        proximas: list[tuple[str, str, list[CandidatoDistribuicao]]] = []
+        for login, id_usuario, procs in filas:
+            if idx < len(procs):
+                intercalados.append((login, id_usuario, procs[idx]))
+                if idx + 1 < len(procs):
+                    proximas.append((login, id_usuario, procs))
+        filas = proximas
+        idx += 1
+    return intercalados
+
+
+@dataclass
+class _SlotDinamico:
+    """Estado mutável por jarista com separação entre saldo confirmado e reservas em voo."""
+
+    jarista: EstadoCargaJarista
+    vagas: int | None
+    total_confirmado: int = 0
+    hitl_confirmado: int = 0
+    verde_auto_confirmado: int = 0
+    por_bucket_confirmado: dict[str, int] = field(default_factory=dict)
+    por_faixa_confirmado: dict[str, int] = field(default_factory=dict)
+    total_em_voo: int = 0
+    hitl_em_voo: int = 0
+    verde_auto_em_voo: int = 0
+    por_bucket_em_voo: dict[str, int] = field(default_factory=dict)
+    por_faixa_em_voo: dict[str, int] = field(default_factory=dict)
+    processos_confirmados: list[CandidatoDistribuicao] = field(default_factory=list)
+
+    def tem_vaga(self) -> bool:
+        return self.vagas is None or self.vagas > 0
+
+    @property
+    def total_efetivo(self) -> int:
+        return self.total_confirmado + self.total_em_voo
+
+    @property
+    def hitl_efetivo(self) -> int:
+        return self.hitl_confirmado + self.hitl_em_voo
+
+    @property
+    def verde_auto_efetivo(self) -> int:
+        return self.verde_auto_confirmado + self.verde_auto_em_voo
+
+    def bucket_efetivo(self, bucket: str) -> int:
+        return self.por_bucket_confirmado.get(bucket, 0) + self.por_bucket_em_voo.get(bucket, 0)
+
+    def faixa_efetiva(self, faixa: str) -> int:
+        return self.por_faixa_confirmado.get(faixa, 0) + self.por_faixa_em_voo.get(faixa, 0)
+
+    def reservar(self, proc: CandidatoDistribuicao) -> None:
+        self.total_em_voo += 1
+        if eh_bucket_hitl(proc.bucket_carga):
+            self.hitl_em_voo += 1
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_em_voo += 1
+        self.por_bucket_em_voo[proc.bucket_carga] = self.por_bucket_em_voo.get(proc.bucket_carga, 0) + 1
+        self.por_faixa_em_voo[proc.faixa_operacional] = self.por_faixa_em_voo.get(proc.faixa_operacional, 0) + 1
+        if self.vagas is not None:
+            self.vagas -= 1
+
+    def liberar(self, proc: CandidatoDistribuicao) -> None:
+        self.total_em_voo = max(0, self.total_em_voo - 1)
+        if eh_bucket_hitl(proc.bucket_carga):
+            self.hitl_em_voo = max(0, self.hitl_em_voo - 1)
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_em_voo = max(0, self.verde_auto_em_voo - 1)
+        self.por_bucket_em_voo[proc.bucket_carga] = max(0, self.por_bucket_em_voo.get(proc.bucket_carga, 0) - 1)
+        self.por_faixa_em_voo[proc.faixa_operacional] = max(
+            0, self.por_faixa_em_voo.get(proc.faixa_operacional, 0) - 1
+        )
+        if self.vagas is not None:
+            self.vagas += 1
+
+    def confirmar(self, proc: CandidatoDistribuicao) -> None:
+        self.total_em_voo = max(0, self.total_em_voo - 1)
+        if eh_bucket_hitl(proc.bucket_carga):
+            self.hitl_em_voo = max(0, self.hitl_em_voo - 1)
+            self.hitl_confirmado += 1
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_em_voo = max(0, self.verde_auto_em_voo - 1)
+            self.verde_auto_confirmado += 1
+        self.por_bucket_em_voo[proc.bucket_carga] = max(0, self.por_bucket_em_voo.get(proc.bucket_carga, 0) - 1)
+        self.por_faixa_em_voo[proc.faixa_operacional] = max(
+            0, self.por_faixa_em_voo.get(proc.faixa_operacional, 0) - 1
+        )
+        self.total_confirmado += 1
+        self.por_bucket_confirmado[proc.bucket_carga] = self.por_bucket_confirmado.get(proc.bucket_carga, 0) + 1
+        self.por_faixa_confirmado[proc.faixa_operacional] = (
+            self.por_faixa_confirmado.get(proc.faixa_operacional, 0) + 1
+        )
+        self.processos_confirmados.append(proc)
+
+    def registrar_externo(self, proc: CandidatoDistribuicao, *, tem_cota_total: bool) -> None:
+        self.total_confirmado += 1
+        if eh_bucket_hitl(proc.bucket_carga):
+            self.hitl_confirmado += 1
+        elif proc.bucket_carga == BUCKET_VERDE_AUTO:
+            self.verde_auto_confirmado += 1
+        self.por_bucket_confirmado[proc.bucket_carga] = self.por_bucket_confirmado.get(proc.bucket_carga, 0) + 1
+        self.por_faixa_confirmado[proc.faixa_operacional] = (
+            self.por_faixa_confirmado.get(proc.faixa_operacional, 0) + 1
+        )
+        if tem_cota_total and self.vagas is not None:
+            self.vagas = max(0, self.vagas - 1)
+
+    def como_slot_resumo(self) -> _SlotTrabalho:
+        return _SlotTrabalho(
+            jarista=self.jarista,
+            vagas=self.vagas,
+            processos=list(self.processos_confirmados),
+            total_atual=self.total_confirmado,
+            hitl_atual=self.hitl_confirmado,
+            verde_auto_atual=self.verde_auto_confirmado,
+            por_bucket=dict(self.por_bucket_confirmado),
+            por_faixa=dict(self.por_faixa_confirmado),
+        )
+
+
+class AlocadorDinamicoJaristas:
+    """Alocador thread-safe *Just-in-Time* com reservas *in-flight* e reposição automática em falhas.
+
+    Mantém o estoque real de cada jarista em memória (inicializado pós-Fase A SOAP) e decide o
+    relator de cada processo somente no instante do despacho, evitando perda de vagas quando um
+    item falha antes da Etapa 1 ou cai em guardrail tardio.
+    """
+
+    def __init__(
+        self,
+        jaristas: list[EstadoCargaJarista],
+        *,
+        cota_por_jarista: int | None = None,
+        cota_novos_por_jarista: int | None = None,
+        classes_auto_parecer: frozenset[str] = CLASSES_AUTO_PARECER_PADRAO,
+    ) -> None:
+        if not jaristas:
+            raise ValueError("É necessário informar ao menos um jarista ativo para alocação dinâmica.")
+        if cota_por_jarista is not None and cota_por_jarista < 0:
+            raise ValueError("cota_por_jarista não pode ser negativo.")
+        if cota_novos_por_jarista is not None and cota_novos_por_jarista < 0:
+            raise ValueError("cota_novos_por_jarista não pode ser negativo.")
+
+        self._lock = threading.Lock()
+        self._classes_auto_parecer = frozenset(c.strip().lower() for c in classes_auto_parecer if c and c.strip())
+        self._tem_cota_total = cota_por_jarista is not None
+
+        por_login: dict[str, EstadoCargaJarista] = {}
+        for j in jaristas:
+            if j.login in por_login:
+                raise ValueError(f"Jarista duplicado no alocador dinâmico: {j.login!r}.")
+            por_login[j.login] = j
+
+        self._slots: list[_SlotDinamico] = []
+        self._por_login: dict[str, _SlotDinamico] = {}
+        for login in sorted(por_login):
+            j = por_login[login]
+            vagas_total = max(0, cota_por_jarista - j.total_aberto) if cota_por_jarista is not None else None
+            if cota_novos_por_jarista is not None:
+                vagas = min(vagas_total, cota_novos_por_jarista) if vagas_total is not None else cota_novos_por_jarista
+            else:
+                vagas = vagas_total
+            slot = _SlotDinamico(
+                jarista=j,
+                vagas=vagas,
+                total_confirmado=j.total_aberto,
+                hitl_confirmado=j.hitl_pendente,
+                verde_auto_confirmado=j.verde_auto_aberto,
+                por_bucket_confirmado=dict(j.por_bucket),
+                por_faixa_confirmado=dict(j.por_faixa),
+            )
+            self._slots.append(slot)
+            self._por_login[login] = slot
+
+        self.equilibrio_antes: ResumoEquilibrio = _resumo_equilibrio([s.como_slot_resumo() for s in self._slots])
+
+    @property
+    def classes_auto_parecer(self) -> frozenset[str]:
+        """Conjunto imutável de classes Verdes habilitadas para auto-parecer."""
+        return self._classes_auto_parecer
+
+    def ordenar_pool_jit(self, candidatos: list[CandidatoDistribuicao]) -> list[CandidatoDistribuicao]:
+        """Deduplica, normaliza buckets e ordena o pool: ``HITL`` mais antigos primeiro, depois ``VERDE_AUTO``."""
+        vistos: set[str] = set()
+        normalizados: list[CandidatoDistribuicao] = []
+        for cand in candidatos:
+            norm = cand.com_bucket(self._classes_auto_parecer)
+            if norm.processo_id in vistos:
+                continue
+            vistos.add(norm.processo_id)
+            normalizados.append(norm)
+        normalizados.sort(key=_chave_idade)
+        hitl = [p for p in normalizados if eh_bucket_hitl(p.bucket_carga)]
+        auto = [p for p in normalizados if not eh_bucket_hitl(p.bucket_carga)]
+        return hitl + auto
+
+    def reservar_jarista(self, proc: CandidatoDistribuicao) -> EstadoCargaJarista | None:
+        """Escolhe e reserva atomicamente o jarista elegível com menor saldo efetivo na fila do processo."""
+        proc_norm = proc if proc.bucket_carga else proc.com_bucket(self._classes_auto_parecer)
+        with self._lock:
+            disponiveis = [s for s in self._slots if s.tem_vaga()]
+            if not disponiveis:
+                return None
+            if eh_bucket_hitl(proc_norm.bucket_carga):
+                destino = min(
+                    disponiveis,
+                    key=lambda s: (
+                        s.hitl_efetivo,
+                        s.bucket_efetivo(proc_norm.bucket_carga),
+                        s.faixa_efetiva(proc_norm.faixa_operacional),
+                        s.total_efetivo,
+                        s.jarista.login,
+                    ),
+                )
+            else:
+                destino = min(
+                    disponiveis,
+                    key=lambda s: (
+                        s.verde_auto_efetivo,
+                        s.total_efetivo,
+                        s.bucket_efetivo(proc_norm.bucket_carga),
+                        s.hitl_efetivo,
+                        s.jarista.login,
+                    ),
+                )
+            destino.reservar(proc_norm)
+            return destino.jarista
+
+    def confirmar_reserva(self, login: str, proc: CandidatoDistribuicao) -> None:
+        """Converte uma reserva *in-flight* em carga confirmada após efetivação da Etapa 1 no SEI."""
+        proc_norm = proc if proc.bucket_carga else proc.com_bucket(self._classes_auto_parecer)
+        chave = (login or "").strip().lower()
+        with self._lock:
+            slot = self._por_login.get(chave)
+            if slot is not None:
+                slot.confirmar(proc_norm)
+
+    def liberar_reserva(self, login: str, proc: CandidatoDistribuicao) -> None:
+        """Libera reserva *in-flight* quando o processo falha antes/na Etapa 1 ou cai em guardrail tardio."""
+        proc_norm = proc if proc.bucket_carga else proc.com_bucket(self._classes_auto_parecer)
+        chave = (login or "").strip().lower()
+        with self._lock:
+            slot = self._por_login.get(chave)
+            if slot is not None:
+                slot.liberar(proc_norm)
+
+    def registrar_carga_externa(self, login: str, proc: CandidatoDistribuicao) -> None:
+        """Incorpora carga descoberta em tempo real (ex.: conflito humano concorrente na Etapa 1)."""
+        proc_norm = proc if proc.bucket_carga else proc.com_bucket(self._classes_auto_parecer)
+        chave = (login or "").strip().lower()
+        with self._lock:
+            slot = self._por_login.get(chave)
+            if slot is not None:
+                slot.registrar_externo(proc_norm, tem_cota_total=self._tem_cota_total)
+
+    def exportar_plano_efetivo(
+        self,
+        *,
+        total_elegiveis: int,
+        retomadas: list[tuple[EstadoCargaJarista, CandidatoDistribuicao]] | None = None,
+    ) -> PlanoDistribuicao:
+        """Constrói ``PlanoDistribuicao`` imutável refletindo as alocações efetivamente confirmadas."""
+        with self._lock:
+            equilibrio_depois = _resumo_equilibrio([s.como_slot_resumo() for s in self._slots])
+            atribuicoes: list[AtribuicaoJarista] = []
+            for slot in self._slots:
+                novos_bucket: dict[str, int] = {}
+                novos_faixa: dict[str, int] = {}
+                novos_hitl = 0
+                for p in slot.processos_confirmados:
+                    novos_bucket[p.bucket_carga] = novos_bucket.get(p.bucket_carga, 0) + 1
+                    novos_faixa[p.faixa_operacional] = novos_faixa.get(p.faixa_operacional, 0) + 1
+                    if eh_bucket_hitl(p.bucket_carga):
+                        novos_hitl += 1
+                atribuicoes.append(
+                    AtribuicaoJarista(
+                        jarista=slot.jarista,
+                        processos=tuple(slot.processos_confirmados),
+                        novos_por_bucket=novos_bucket,
+                        novos_por_faixa=novos_faixa,
+                        novos_hitl=novos_hitl,
+                        novos_total=len(slot.processos_confirmados),
+                        final_hitl=slot.hitl_confirmado,
+                        final_total=slot.total_confirmado,
+                    )
+                )
+
+        total_alocados = sum(a.novos_total for a in atribuicoes)
+        plano_base = PlanoDistribuicao(
+            atribuicoes=tuple(atribuicoes),
+            total_elegiveis=max(total_elegiveis, total_alocados),
+            total_alocados=total_alocados,
+            nao_alocados=max(0, total_elegiveis - total_alocados),
+            equilibrio_antes=self.equilibrio_antes,
+            equilibrio_depois=equilibrio_depois,
+            classes_auto_parecer=self._classes_auto_parecer,
+        )
+        if retomadas:
+            return anexar_retomadas_parciais_ao_plano(plano_base, retomadas)
+        return plano_base

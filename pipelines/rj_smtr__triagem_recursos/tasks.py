@@ -17,6 +17,8 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     LIMIAR_BAIXA,
     LIMIAR_DISPERSAO_COT_MAX,
     MAX_PAGINAS_PDF,
+    MAX_WORKERS_ACOES_SEI,
+    MAX_WORKERS_PRECHECAGEM_SOAP,
     NIVEL_ACESSO_PARECER_PADRAO,
     TODAS_HIPOTESES,
     VERSAO_PROMPT_PADRAO,
@@ -26,10 +28,17 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei import (
     ConfigAcoesSEI,
+    PoolSaneadoDistribuicao,
+    RepositorioPostgresAcoesSEI,
+    ResultadoAcaoProcesso,
     ResultadoExecucaoAcoesSEI,
+    aplicar_delta_conferencia_em_memoria,
     carregar_mapa_modelos,
+    executar_acoes_dinamicas_sei,
     executar_acoes_plano_sei,
     resolver_classes_auto_parecer,
+    sanear_candidatos_soap,
+    validar_elegibilidade_jaristas,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.artifacts import carregar_artefatos_pipeline
 from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
@@ -254,8 +263,10 @@ def task_planejar_distribuicao_lote(  # noqa: PLR0913, PLR0917
     jaristas_override: list[str] | None = None,
     incluir_falhas_parciais: bool = True,
     retomar_todos_parciais: bool = False,
+    mapa_modelos: dict[str, Any] | None = None,
+    modo_parecer: str | None = None,
 ) -> PlanoDistribuicao:
-    """Calcula plano determinístico de distribuição justa com auto-retomada de ``FALHA_PARCIAL``."""
+    """Calcula plano determinístico de distribuição justa com filtro fail-fast e auto-retomada."""
     db_url = resolver_banco_url(is_local)
     logins = (
         sorted({login.strip().lower() for login in jaristas_override if login and login.strip()})
@@ -268,6 +279,25 @@ def task_planejar_distribuicao_lote(  # noqa: PLR0913, PLR0917
     classes_efetivas = (
         resolver_classes_auto_parecer(classes_auto_parecer) if incluir_parecer_verdes else frozenset()
     )
+
+    if referencias_sei is not None:
+        elig = validar_elegibilidade_jaristas(
+            logins,
+            usuarios_sei=list(referencias_sei.get("usuarios") or []),
+            marcadores_sei=list(referencias_sei.get("marcadores") or []),
+            classes_auto_parecer=classes_efetivas,
+            mapa_modelos=carregar_mapa_modelos(mapa_modelos),
+            incluir_parecer_verdes=incluir_parecer_verdes,
+            modo_parecer=modo_parecer,
+        )
+        if not elig.aptos:
+            detalhes_exc = "; ".join(f"{e.login}: {', '.join(e.motivos)}" for e in elig.excluidos)
+            raise RuntimeError(
+                "Nenhum jarista apto no SEI/HOMOLOGAR_MODELOS para receber distribuição automática. "
+                f"Excluídos: {detalhes_exc}"
+            )
+        logins = list(elig.aptos)
+
     classes_hitl_verde = frozenset(TODAS_HIPOTESES) - classes_efetivas
     cargas_db = consultar_carga_jaristas(
         db_url,
@@ -302,6 +332,13 @@ def task_planejar_distribuicao_lote(  # noqa: PLR0913, PLR0917
                 continue
             jar_orig = jaristas_por_login.get(login_orig)
             if jar_orig is None:
+                if referencias_sei is not None:
+                    logger.warning(
+                        "Ignorando retomada parcial %s do jarista '%s' (fora dos jaristas aptos no SEI neste lote).",
+                        row.get("numero_processo_sei"),
+                        login_orig,
+                    )
+                    continue
                 u_sei = usuarios_sei.get(login_orig)
                 jar_orig = EstadoCargaJarista(
                     login=login_orig,
@@ -378,15 +415,245 @@ def task_planejar_distribuicao_lote(  # noqa: PLR0913, PLR0917
     return plano
 
 
+def _montar_candidato_row(row: dict[str, Any], classes_efetivas: frozenset[str]) -> CandidatoDistribuicao:
+    return CandidatoDistribuicao(
+        processo_id=str(row["processo_id"]),
+        numero_processo_sei=str(row["numero_processo_sei"]),
+        id_procedimento_sei=str(row["id_procedimento_sei"]),
+        faixa_operacional=str(row.get("faixa_operacional") or ""),
+        classe_predita=str(row.get("n1_classe_predita") or ""),
+        encaminhamento=str(row.get("n1_encaminhamento") or ""),
+        data_autuacao=row.get("data_autuacao"),
+        criado_em=row.get("criado_em"),
+        id_documento_sei=row.get("id_documento_sei"),
+        protocolo_documento_sei=row.get("protocolo_documento_sei"),
+    ).com_bucket(classes_efetivas)
+
+
 @task(
-    name="aplicar_acoes_sei_lote",
+    name="sanear_candidatos_sei",
     cache_policy=NO_CACHE,
     cache_result_in_memory=False,
     persist_result=False,
     retries=0,
 )
-def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
-    plano: PlanoDistribuicao,
+def task_sanear_candidatos_sei(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
+    cliente_sei: Any,
+    is_local: bool = False,
+    limite_lote: int = 300,
+    processo_ids: list[str] | None = None,
+    classes_auto_parecer: list[str] | None = None,
+    incluir_parecer_verdes: bool = True,
+    cota_por_jarista: int | None = None,
+    cota_novos_por_jarista: int | None = None,
+    referencias_sei: dict[str, Any] | None = None,
+    jaristas_override: list[str] | None = None,
+    incluir_falhas_parciais: bool = True,
+    retomar_todos_parciais: bool = True,
+    mapa_modelos: dict[str, Any] | None = None,
+    modo_parecer: str | None = None,
+    dry_run_acoes_sei: bool = True,
+    max_workers_prechecagem_soap: int = MAX_WORKERS_PRECHECAGEM_SOAP,
+) -> PoolSaneadoDistribuicao:
+    """Fase A: saneia candidatos via SOAP paralelo, grava ``CONFERENCIA`` e recarrega estoque real.
+
+    Quando ``processo_ids is None`` (fila aberta ``PRONTO_PARA_DISTRIBUIR``), repõe automaticamente
+    o pool até reunir ``limite_novos`` candidatos livres no SEI (com teto de segurança de ``2x``).
+    """
+    db_url = resolver_banco_url(is_local)
+    logins = (
+        sorted({login.strip().lower() for login in jaristas_override if login and login.strip()})
+        if jaristas_override is not None
+        else listar_jaristas_ativos(db_url)
+    )
+    if not logins:
+        raise RuntimeError("Nenhum jarista ativo encontrado em public.papeis para saneamento/distribuição.")
+
+    classes_efetivas = (
+        resolver_classes_auto_parecer(classes_auto_parecer) if incluir_parecer_verdes else frozenset()
+    )
+    mapa_modelos_efetivo = carregar_mapa_modelos(mapa_modelos)
+    if referencias_sei is not None:
+        elig = validar_elegibilidade_jaristas(
+            logins,
+            usuarios_sei=list(referencias_sei.get("usuarios") or []),
+            marcadores_sei=list(referencias_sei.get("marcadores") or []),
+            classes_auto_parecer=classes_efetivas,
+            mapa_modelos=mapa_modelos_efetivo,
+            incluir_parecer_verdes=incluir_parecer_verdes,
+            modo_parecer=modo_parecer,
+        )
+        if not elig.aptos:
+            detalhes_exc = "; ".join(f"{e.login}: {', '.join(e.motivos)}" for e in elig.excluidos)
+            raise RuntimeError(
+                "Nenhum jarista apto no SEI/HOMOLOGAR_MODELOS para receber distribuição automática. "
+                f"Excluídos: {detalhes_exc}"
+            )
+        logins = list(elig.aptos)
+
+    usuarios_sei = {u.sigla.lower(): u for u in ((referencias_sei or {}).get("usuarios") or [])}
+    logins_aptos_set = set(logins)
+
+    # 1. Retomadas de FALHA_PARCIAL (somente jaristas ativos em public.papeis e aptos no SEI)
+    retomadas_brutas: list[tuple[str, str, str, CandidatoDistribuicao]] = []
+    if incluir_falhas_parciais:
+        parciais_rows = listar_falhas_parciais_pipeline(
+            db_url,
+            limite=limite_lote,
+            processo_ids=None if retomar_todos_parciais else processo_ids,
+        )
+        for row in parciais_rows:
+            login_orig = str(row.get("jarista_login") or "").strip().lower()
+            if not login_orig:
+                continue
+            if referencias_sei is not None and login_orig not in logins_aptos_set:
+                logger.warning(
+                    "Fase A: ignorando retomada parcial %s do jarista '%s' (inapto/ausente no SEI).",
+                    row.get("numero_processo_sei"),
+                    login_orig,
+                )
+                continue
+            retomadas_brutas.append(
+                (
+                    login_orig,
+                    str(row.get("jarista_id") or ""),
+                    str(row.get("jarista_nome") or ""),
+                    _montar_candidato_row(row, classes_efetivas),
+                )
+            )
+
+    ids_parciais = {cand.processo_id for _, _, _, cand in retomadas_brutas}
+    limite_novos = max(0, int(limite_lote) - len(retomadas_brutas))
+    permitir_reposicao = processo_ids is None and limite_novos > 0
+    teto_inspecao = max(limite_novos, limite_novos * 2) if permitir_reposicao else limite_novos
+
+    cfg_fase_a = ConfigAcoesSEI(
+        dry_run=dry_run_acoes_sei,
+        classes_auto_parecer=classes_efetivas,
+        mapa_modelos=mapa_modelos_efetivo,
+        modo_parecer=modo_parecer,
+        max_workers_prechecagem_soap=max(1, int(max_workers_prechecagem_soap)),
+    )
+
+    livres_acum: list[CandidatoDistribuicao] = []
+    snapshots_acum: dict[str, Any] = {}
+    eventos_acum: dict[str, dict[str, Any]] = {}
+    observacoes_conf_acum: list[Any] = []
+    resultados_a_acum: list[ResultadoAcaoProcesso] = []
+    candidatos_inspecionados_por_id: dict[str, CandidatoDistribuicao] = {}
+    ids_ja_inspecionados: list[str] = list(ids_parciais)
+    tempo_saneamento_total = 0.0
+    total_inspecionados = 0
+
+    with RepositorioPostgresAcoesSEI(db_url) as repo_a:
+        while limite_novos > 0 and len(livres_acum) < limite_novos and total_inspecionados < teto_inspecao:
+            faltam_livres = limite_novos - len(livres_acum)
+            restante_teto = teto_inspecao - total_inspecionados
+            pedir = min(faltam_livres, restante_teto)
+            if pedir <= 0:
+                break
+            brutos = listar_processos_prontos_para_distribuir(
+                db_url,
+                limite=pedir,
+                processo_ids=processo_ids,
+                excluir_ids=ids_ja_inspecionados or None,
+            )
+            if not brutos:
+                break
+
+            lote_cands = [
+                _montar_candidato_row(row, classes_efetivas)
+                for row in brutos
+                if str(row["processo_id"]) not in candidatos_inspecionados_por_id
+                and str(row["processo_id"]) not in ids_parciais
+            ]
+            if not lote_cands:
+                break
+
+            for c in lote_cands:
+                candidatos_inspecionados_por_id[c.processo_id] = c
+                ids_ja_inspecionados.append(c.processo_id)
+            total_inspecionados += len(lote_cands)
+
+            eventos_lote = repo_a.consultar_eventos([c.processo_id for c in lote_cands])
+            eventos_acum.update(eventos_lote)
+            livres_lote, snaps_lote, obs_lote, res_lote, t_s = sanear_candidatos_soap(
+                lote_cands,
+                cliente_sei,
+                cfg_fase_a,
+                repositorio=repo_a,
+                eventos_por_proc=eventos_lote,
+            )
+            livres_acum.extend(livres_lote)
+            snapshots_acum.update(snaps_lote)
+            observacoes_conf_acum.extend(obs_lote)
+            resultados_a_acum.extend(res_lote)
+            tempo_saneamento_total += t_s
+
+            if not permitir_reposicao:
+                break
+
+    # 2. Recarrega a carga REAL dos jaristas APÓS a gravação de CONFERENCIA da Fase A
+    classes_hitl_verde = frozenset(TODAS_HIPOTESES) - classes_efetivas
+    cargas_db = consultar_carga_jaristas(
+        db_url,
+        logins=logins,
+        classes_hitl_verde=classes_hitl_verde,
+    )
+    if dry_run_acoes_sei and observacoes_conf_acum:
+        cargas_db = aplicar_delta_conferencia_em_memoria(
+            cargas_db,
+            observacoes_conf_acum,
+            candidatos_inspecionados_por_id,
+            classes_efetivas,
+        )
+
+    jaristas = tuple(
+        EstadoCargaJarista.de_carga_db(
+            cargas_db[login],
+            id_usuario=usuarios_sei[login].id_usuario if login in usuarios_sei else "",
+            nome=usuarios_sei[login].nome if login in usuarios_sei else "",
+        )
+        for login in logins
+    )
+    jaristas_por_login = {j.login: j for j in jaristas}
+
+    retomadas_finais: list[tuple[EstadoCargaJarista, CandidatoDistribuicao]] = []
+    for login_orig, j_id, j_nome, cand_ret in retomadas_brutas:
+        jar_orig = jaristas_por_login.get(login_orig)
+        if jar_orig is None:
+            u_sei = usuarios_sei.get(login_orig)
+            jar_orig = EstadoCargaJarista(
+                login=login_orig,
+                id_usuario=u_sei.id_usuario if u_sei else j_id,
+                nome=u_sei.nome if u_sei else j_nome,
+            )
+        retomadas_finais.append((jar_orig, cand_ret))
+
+    return PoolSaneadoDistribuicao(
+        jaristas=jaristas,
+        retomadas=tuple(retomadas_finais),
+        candidatos_livres=tuple(livres_acum[:limite_novos]),
+        snapshots_soap=snapshots_acum,
+        eventos_por_proc=eventos_acum,
+        resultados_fase_a=tuple(resultados_a_acum),
+        classes_auto_parecer=classes_efetivas,
+        cota_por_jarista=cota_por_jarista,
+        cota_novos_por_jarista=cota_novos_por_jarista,
+        total_inspecionados=total_inspecionados,
+        tempo_saneamento_s=round(tempo_saneamento_total, 3),
+    )
+
+
+@task(
+    name="aplicar_acoes_sei_dinamicas",
+    cache_policy=NO_CACHE,
+    cache_result_in_memory=False,
+    persist_result=False,
+    retries=0,
+)
+def task_aplicar_acoes_sei_dinamicas(  # noqa: PLR0913, PLR0917
+    pool_saneado: PoolSaneadoDistribuicao,
     cliente_sei: Any,
     is_local: bool = False,
     dry_run_acoes_sei: bool = True,
@@ -396,8 +663,11 @@ def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
     modo_parecer: str | None = None,
     referencias_sei: dict[str, Any] | None = None,
     processos_recem_triados: list[str] | None = None,
-) -> ResultadoExecucaoAcoesSEI:
-    """Executa ações no SEI (ou simula em dry-run) via máquina de estados idempotente sem retries cegos."""
+    execucao_id: str | None = None,
+    max_workers_acoes_sei: int = MAX_WORKERS_ACOES_SEI,
+    max_workers_prechecagem_soap: int = MAX_WORKERS_PRECHECAGEM_SOAP,
+) -> tuple[PlanoDistribuicao, ResultadoExecucaoAcoesSEI]:
+    """Fase B: executa ações no SEI com alocação dinâmica *Just-in-Time* sobre o pool saneado."""
     db_url = resolver_banco_url(is_local)
     classes_efetivas = (
         resolver_classes_auto_parecer(classes_auto_parecer) if incluir_parecer_verdes else frozenset()
@@ -418,6 +688,62 @@ def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
         processos_recem_triados=frozenset(
             str(pid).strip() for pid in (processos_recem_triados or ()) if pid and str(pid).strip()
         ),
+        max_workers_acoes_sei=max(1, int(max_workers_acoes_sei)),
+        max_workers_prechecagem_soap=max(1, int(max_workers_prechecagem_soap)),
+    )
+    return executar_acoes_dinamicas_sei(
+        pool_saneado=pool_saneado,
+        cliente_sei=cliente_sei,
+        config=config,
+        db_url=db_url,
+        referencias_sei=referencias_sei,
+        execucao_id=execucao_id,
+    )
+
+
+@task(
+    name="aplicar_acoes_sei_lote",
+    cache_policy=NO_CACHE,
+    cache_result_in_memory=False,
+    persist_result=False,
+    retries=0,
+)
+def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
+    plano: PlanoDistribuicao,
+    cliente_sei: Any,
+    is_local: bool = False,
+    dry_run_acoes_sei: bool = True,
+    incluir_parecer_verdes: bool = True,
+    classes_auto_parecer: list[str] | None = None,
+    mapa_modelos: dict[str, Any] | None = None,
+    modo_parecer: str | None = None,
+    referencias_sei: dict[str, Any] | None = None,
+    processos_recem_triados: list[str] | None = None,
+    execucao_id: str | None = None,
+    max_workers_acoes_sei: int = MAX_WORKERS_ACOES_SEI,
+) -> ResultadoExecucaoAcoesSEI:
+    """Executa ações no SEI sobre um plano estático (mantida por retrocompatibilidade)."""
+    db_url = resolver_banco_url(is_local)
+    classes_efetivas = (
+        resolver_classes_auto_parecer(classes_auto_parecer) if incluir_parecer_verdes else frozenset()
+    )
+    nivel_acesso_efetivo = (
+        obter_env("HOMOLOGAR_NIVEL_ACESSO") or obter_env("NIVEL_ACESSO_PARECER") or NIVEL_ACESSO_PARECER_PADRAO
+    ).strip()
+    hipotese_legal_efetiva = (
+        obter_env("HOMOLOGAR_HIPOTESE_LEGAL") or obter_env("HIPOTESE_LEGAL_PARECER") or HIPOTESE_LEGAL_PARECER_PADRAO
+    ).strip()
+    config = ConfigAcoesSEI(
+        dry_run=dry_run_acoes_sei,
+        classes_auto_parecer=classes_efetivas,
+        mapa_modelos=carregar_mapa_modelos(mapa_modelos),
+        modo_parecer=modo_parecer,
+        nivel_acesso_parecer=nivel_acesso_efetivo,
+        id_hipotese_legal_parecer=hipotese_legal_efetiva,
+        processos_recem_triados=frozenset(
+            str(pid).strip() for pid in (processos_recem_triados or ()) if pid and str(pid).strip()
+        ),
+        max_workers_acoes_sei=max(1, int(max_workers_acoes_sei)),
     )
     return executar_acoes_plano_sei(
         plano=plano,
@@ -425,6 +751,7 @@ def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
         config=config,
         db_url=db_url,
         referencias_sei=referencias_sei,
+        execucao_id=execucao_id,
     )
 
 

@@ -129,6 +129,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Máximo de downloads REST simultâneos no mod-wssei (padrão: 4).",
     )
     parser.add_argument(
+        "--max-rest-writes-sei",
+        type=int,
+        default=2,
+        help="Máximo de escritas REST simultâneas no mod-wssei (padrão: 2).",
+    )
+    parser.add_argument(
+        "--max-workers-acoes-sei",
+        type=int,
+        default=3,
+        help="Workers simultâneos na Fase B de ações SEI (padrão: 3).",
+    )
+    parser.add_argument(
+        "--max-workers-prechecagem-soap",
+        type=int,
+        default=6,
+        help="Workers paralelos na Fase A de saneamento SOAP (padrão: 6).",
+    )
+    parser.add_argument(
         "--cota-por-jarista",
         type=int,
         default=None,
@@ -202,6 +220,9 @@ def main(argv: list[str] | None = None) -> None:
         "classes_auto_parecer": classes_lista,
         "max_rps_soap": args.max_rps_soap,
         "max_downloads_sei": args.max_downloads_sei,
+        "max_rest_writes_sei": args.max_rest_writes_sei,
+        "max_workers_acoes_sei": args.max_workers_acoes_sei,
+        "max_workers_prechecagem_soap": args.max_workers_prechecagem_soap,
         "cota_por_jarista": args.cota_por_jarista,
     }
     if args.modelo_llm:
