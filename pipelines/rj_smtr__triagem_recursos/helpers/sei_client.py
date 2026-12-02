@@ -29,6 +29,7 @@ import pymupdf as fitz
 
 from pipelines.rj_smtr__triagem_recursos.constants import (
     HIPOTESE_LEGAL_PARECER_PADRAO,
+    MAX_REST_WRITES_SEI,
     NIVEL_ACESSO_PARECER_PADRAO,
     obter_env,
 )
@@ -99,6 +100,13 @@ _DIA_MAX = 31
 _NIVEL_ACESSO_GLOBAL_MAP = {"0": "publico", "1": "restrito", "2": "sigiloso"}
 _RE_DATA_ARQUIVO_YYMMDD = re.compile(r"(?:^|[^0-9])(\d{2})(\d{2})(\d{2})(?:_|[^0-9]|$)")
 _RE_SIGLA_PARENTESES = re.compile(r"\(([^()]+)\)\s*$")
+_RE_TIPO_PROCESSO_FAULT = re.compile(r"com\s+tipo\s+de\s+processo\s*(?:\[([^\]]+)\]|([^\.\n]+))", re.IGNORECASE)
+
+
+def _normalizar_tipo_processo_soap(texto: str | None) -> str:
+    """Normaliza nome ou ID de tipo de processo SEI para chave estável de cache de fault."""
+    sem_acento = "".join(c for c in unicodedata.normalize("NFD", texto or "") if unicodedata.category(c) != "Mn")
+    return " ".join(sem_acento.casefold().split())
 
 
 @dataclass(frozen=True)
@@ -345,6 +353,7 @@ class ModWsseiClient:
         soap_client: SeiSoapClient | None = None,
         soap_http_client: httpx.Client | None = None,
         max_downloads_sei: int = MAX_DOWNLOADS_SEI_PADRAO,
+        max_rest_writes_sei: int = MAX_REST_WRITES_SEI,
         modo_parecer: str = MODO_PARECER_PADRAO,
         db_url: str | None = None,
         permitir_fallback_rest_leitura: bool = False,
@@ -395,6 +404,9 @@ class ModWsseiClient:
         self._rest_proc_snapshot_cache: dict[str, tuple[ProcedimentoSoapSEI, list[AndamentoMarcadorSEI]]] = {}
         self._soap_escritas_nao_configuradas: set[str] = set()
         self._soap_tipos_processo_recusados: set[tuple[str, str]] = set()
+        self._tipo_procedimento_por_protocolo: dict[str, tuple[str, str]] = {}
+        self._soap_fault_bypass_hits = 0
+        self._soap_fallback_lock = threading.Lock()
         self._template_cache_lock = threading.Lock()
         self._template_cache: dict[tuple[str, str], FallbackTemplateDocumento] = {}
         self._template_cache_hits = 0
@@ -414,8 +426,10 @@ class ModWsseiClient:
         self._sei: Any = self._criar_backend(http_client=http_client, max_connections=max_connections)
 
         self._max_downloads_sei = max(1, int(max_downloads_sei))
+        self._max_rest_writes_sei = max(1, int(max_rest_writes_sei))
         self._rest_download_semaphore = threading.BoundedSemaphore(self._max_downloads_sei)
-        self._rest_write_lock = threading.Lock()
+        self._rest_write_semaphore = threading.BoundedSemaphore(self._max_rest_writes_sei)
+        self._rest_write_lock = self._rest_write_semaphore
         self.modo_parecer = modo_parecer
         self._db_url = db_url.strip() if isinstance(db_url, str) and db_url.strip() else None
 
@@ -519,10 +533,14 @@ class ModWsseiClient:
             doc_hits = self._documentos_cache_hits
             doc_misses = self._documentos_cache_misses
             doc_entries = len(self._documentos_cache)
+        with self._soap_fallback_lock:
+            soap_bypass_hits = self._soap_fault_bypass_hits
+            soap_tipos_recusados = len(self._soap_tipos_processo_recusados)
         return {
             "template_documento": {"hits": tpl_hits, "misses": tpl_misses, "chaves": tpl_entries},
             "serie_modelo": {"hits": mod_hits, "misses": mod_misses, "chaves": mod_entries},
             "documentos_processo": {"hits": doc_hits, "misses": doc_misses, "chaves": doc_entries},
+            "soap_fault_bypass": {"hits": soap_bypass_hits, "tipos_recusados": soap_tipos_recusados},
         }
 
     @property
@@ -1392,8 +1410,17 @@ class ModWsseiClient:
     ) -> ProcedimentoSoapSEI:
         """Consulta metadados, nível de acesso e atribuição atual via SOAP (ou fallback REST somente leitura)."""
         if self.soap_habilitado or not self._permitir_fallback_rest_leitura:
-            return self._exigir_soap().consultar_procedimento(protocolo)
-        proc_soap, _ = self._carregar_snapshot_processo_rest(protocolo, id_procedimento=id_procedimento)
+            proc_soap = self._exigir_soap().consultar_procedimento(protocolo)
+        else:
+            proc_soap, _ = self._carregar_snapshot_processo_rest(protocolo, id_procedimento=id_procedimento)
+        tipo_id = (proc_soap.tipo_procedimento_id or "").strip()
+        tipo_nome = (proc_soap.tipo_procedimento_nome or "").strip()
+        if tipo_id or tipo_nome:
+            chave_proto = protocolo.strip()
+            with self._soap_fallback_lock:
+                self._tipo_procedimento_por_protocolo[chave_proto] = (tipo_id, tipo_nome)
+                if proc_soap.protocolo and proc_soap.protocolo.strip() != chave_proto:
+                    self._tipo_procedimento_por_protocolo[proc_soap.protocolo.strip()] = (tipo_id, tipo_nome)
         return proc_soap
 
     def consultar_documento_soap(
@@ -1487,30 +1514,109 @@ class ModWsseiClient:
                 raise RuntimeError(f"Erro ao marcar processo via REST: {payload}")
             return True
 
-    def _registrar_recusa_soap_escrita(self, operacao: str, texto: str, destino_rest: str) -> None:
-        """Registra recusa de configuração SOAP; mantém SOAP ativo se a restrição for só de tipo de processo."""
+    @staticmethod
+    def _eh_recusa_soap_com_fallback_rest(exc: SeiSoapFault) -> bool:
+        """Identifica SOAP Fault de configuração/acesso ou recusa por tipo de processo elegível ao REST."""
+        if exc.categoria in ("configuracao", "acesso"):
+            return True
+        texto_low = (exc.texto or "").lower()
+        return (exc.tipo_excecao or "").upper() == "INFRA_VALIDACAO" and "tipo de processo" in texto_low
+
+    def _chaves_tipo_processo_protocolo(
+        self,
+        protocolo: str,
+        *,
+        tipo_procedimento: str | None = None,
+    ) -> list[str]:
+        chaves: list[str] = []
+        if tipo_procedimento:
+            norm = _normalizar_tipo_processo_soap(tipo_procedimento)
+            if norm:
+                chaves.append(norm)
+        with self._soap_fallback_lock:
+            cached = self._tipo_procedimento_por_protocolo.get(protocolo.strip())
+        if cached:
+            for parte in cached:
+                norm = _normalizar_tipo_processo_soap(parte)
+                if norm and norm not in chaves:
+                    chaves.append(norm)
+        return chaves
+
+    def _soap_operacao_recusada_para_protocolo(
+        self,
+        operacao: str,
+        protocolo: str,
+        *,
+        tipo_procedimento: str | None = None,
+    ) -> bool:
+        chaves_tipo = self._chaves_tipo_processo_protocolo(protocolo, tipo_procedimento=tipo_procedimento)
+        with self._soap_fallback_lock:
+            if operacao in self._soap_escritas_nao_configuradas:
+                return True
+            for chave_tipo in chaves_tipo:
+                if (operacao, chave_tipo) in self._soap_tipos_processo_recusados:
+                    self._soap_fault_bypass_hits += 1
+                    return True
+        return False
+
+    def _registrar_recusa_soap_escrita(  # noqa: PLR0912
+        self,
+        operacao: str,
+        texto: str,
+        destino_rest: str,
+        *,
+        protocolo: str | None = None,
+        tipo_procedimento: str | None = None,
+    ) -> None:
+        """Registra recusa SOAP global ou por tipo de processo (ativando bypass direto para REST)."""
         texto_limpo = texto.strip()
-        if "com tipo de processo" in texto_limpo.lower():
-            chave = (operacao, texto_limpo[:240])
-            if chave not in self._soap_tipos_processo_recusados:
-                self._soap_tipos_processo_recusados.add(chave)
+        if "tipo de processo" in texto_limpo.lower():
+            chaves_norm: list[str] = []
+            match_tipo = _RE_TIPO_PROCESSO_FAULT.search(texto_limpo)
+            if match_tipo:
+                extraido = (match_tipo.group(1) or match_tipo.group(2) or "").strip()
+                norm_extraido = _normalizar_tipo_processo_soap(extraido)
+                if norm_extraido:
+                    chaves_norm.append(norm_extraido)
+            if protocolo:
+                for ch in self._chaves_tipo_processo_protocolo(protocolo, tipo_procedimento=tipo_procedimento):
+                    if ch not in chaves_norm:
+                        chaves_norm.append(ch)
+            elif tipo_procedimento:
+                norm_arg = _normalizar_tipo_processo_soap(tipo_procedimento)
+                if norm_arg and norm_arg not in chaves_norm:
+                    chaves_norm.append(norm_arg)
+            if not chaves_norm:
+                chaves_norm.append(_normalizar_tipo_processo_soap(texto_limpo[:240]))
+
+            logar = False
+            with self._soap_fallback_lock:
+                for ch in chaves_norm:
+                    chave = (operacao, ch)
+                    if chave not in self._soap_tipos_processo_recusados:
+                        self._soap_tipos_processo_recusados.add(chave)
+                        logar = True
+            if logar:
                 logger.warning(
-                    "SOAP %s recusado apenas para este tipo de processo (%s). "
-                    "Alternando com segurança para REST %s neste processo.",
+                    "SOAP %s recusado para este tipo de processo (%s). "
+                    "Ativando bypass direto para REST %s nas próximas chamadas deste tipo nesta execução.",
                     operacao,
                     texto_limpo[:300],
                     destino_rest,
                 )
             return
 
-        self._soap_escritas_nao_configuradas.add(operacao)
-        logger.warning(
-            "SOAP %s recusado por configuração/acesso no serviço (%s). "
-            "Alternando com segurança para REST %s (sem retry cego).",
-            operacao,
-            texto_limpo[:300],
-            destino_rest,
-        )
+        with self._soap_fallback_lock:
+            ja_registrada = operacao in self._soap_escritas_nao_configuradas
+            self._soap_escritas_nao_configuradas.add(operacao)
+        if not ja_registrada:
+            logger.warning(
+                "SOAP %s recusado por configuração/acesso no serviço (%s). "
+                "Alternando com segurança para REST %s (sem retry cego).",
+                operacao,
+                texto_limpo[:300],
+                destino_rest,
+            )
 
     def atribuir_processo(
         self,
@@ -1518,16 +1624,27 @@ class ModWsseiClient:
         id_usuario: str,
         *,
         reabrir: bool = False,
+        tipo_procedimento: str | None = None,
     ) -> bool:
-        """Atribui processo via SOAP ``atribuirProcesso`` com fallback REST se não liberado no serviço."""
+        """Atribui processo via SOAP ``atribuirProcesso`` com cache de fault por tipo e fallback REST."""
         soap = self._exigir_soap()
-        if "atribuirProcesso" not in self._soap_escritas_nao_configuradas:
+        if not self._soap_operacao_recusada_para_protocolo(
+            "atribuirProcesso",
+            protocolo,
+            tipo_procedimento=tipo_procedimento,
+        ):
             try:
                 return soap.atribuir_processo(protocolo, id_usuario, reabrir=reabrir)
             except SeiSoapFault as exc:
-                if exc.categoria not in ("configuracao", "acesso"):
+                if not self._eh_recusa_soap_com_fallback_rest(exc):
                     raise
-                self._registrar_recusa_soap_escrita("atribuirProcesso", exc.texto, "POST /processo/atribuir")
+                self._registrar_recusa_soap_escrita(
+                    "atribuirProcesso",
+                    exc.texto,
+                    "POST /processo/atribuir",
+                    protocolo=protocolo,
+                    tipo_procedimento=tipo_procedimento,
+                )
         return self._atribuir_processo_via_rest(protocolo, id_usuario)
 
     def definir_marcadores(
@@ -1535,19 +1652,33 @@ class ModWsseiClient:
         definicoes: list[DefinicaoMarcadorInput],
         *,
         ids_procedimento: dict[str, str] | None = None,
+        tipos_procedimento: dict[str, str] | None = None,
     ) -> bool:
-        """Aplica marcadores via SOAP ``definirMarcador`` com fallback REST se não liberado no serviço."""
+        """Aplica marcadores via SOAP ``definirMarcador`` com cache de fault por tipo e fallback REST."""
         soap = self._exigir_soap()
-        if "definirMarcador" not in self._soap_escritas_nao_configuradas:
+        mapa_tipos = tipos_procedimento or {}
+        pular_soap = bool(definicoes) and all(
+            self._soap_operacao_recusada_para_protocolo(
+                "definirMarcador",
+                item.protocolo_procedimento,
+                tipo_procedimento=mapa_tipos.get(item.protocolo_procedimento.strip()),
+            )
+            for item in definicoes
+        )
+        if not pular_soap:
             try:
                 return soap.definir_marcadores(definicoes)
             except SeiSoapFault as exc:
-                if exc.categoria not in ("configuracao", "acesso"):
+                if not self._eh_recusa_soap_com_fallback_rest(exc):
                     raise
+                proto_ref = definicoes[0].protocolo_procedimento if len(definicoes) == 1 else None
+                tipo_ref = mapa_tipos.get(proto_ref.strip()) if proto_ref else None
                 self._registrar_recusa_soap_escrita(
                     "definirMarcador",
                     exc.texto,
                     "POST /marcador/processo/{id}/marcar",
+                    protocolo=proto_ref,
+                    tipo_procedimento=tipo_ref,
                 )
         mapa_ids = ids_procedimento or {}
         for item in definicoes:
@@ -1659,6 +1790,7 @@ class SeiHybridClient(ModWsseiClient):
         db_url: str | None = None,
         modo_parecer: str | None = None,
         max_downloads_sei: int | None = None,
+        max_rest_writes_sei: int | None = None,
         http_client: httpx.Client | None = None,
         soap_http_client: httpx.Client | None = None,
         permitir_fallback_rest_leitura: bool = False,
@@ -1668,7 +1800,8 @@ class SeiHybridClient(ModWsseiClient):
         :param is_local: Quando ``True``, usa fallbacks locais compatíveis com ``mock_sei_server.py``.
         :param db_url: URL opcional do PostgreSQL para persistência de ``protocolo_documento_sei``.
         :param modo_parecer: Modo de geração de parecer (padrão ``SEI_MODO_PARECER`` ou ``"rest_modelo"``).
-        :param max_downloads_sei: Concorrência máxima de downloads REST (padrão ``SEI_MAX_DOWNLOADS`` ou ``2``).
+        :param max_downloads_sei: Concorrência máxima de downloads REST (padrão ``SEI_MAX_DOWNLOADS`` ou ``4``).
+        :param max_rest_writes_sei: Concorrência máxima de escritas REST (padrão ``SEI_MAX_REST_WRITES`` ou ``2``).
         :param http_client: Pool HTTP opcional para a camada REST.
         :param soap_http_client: Pool HTTP opcional para a camada SOAP.
         :returns: Instância pronta de ``SeiHybridClient``.
@@ -1682,6 +1815,11 @@ class SeiHybridClient(ModWsseiClient):
             if max_downloads_sei is not None
             else int(obter_env("SEI_MAX_DOWNLOADS", str(MAX_DOWNLOADS_SEI_PADRAO)) or str(MAX_DOWNLOADS_SEI_PADRAO))
         )
+        max_wr_efetivo = (
+            max_rest_writes_sei
+            if max_rest_writes_sei is not None
+            else int(obter_env("SEI_MAX_REST_WRITES", str(MAX_REST_WRITES_SEI)) or str(MAX_REST_WRITES_SEI))
+        )
         return cls(
             config=rest_cfg,
             is_local=is_local,
@@ -1689,6 +1827,7 @@ class SeiHybridClient(ModWsseiClient):
             soap_config=soap_cfg,
             soap_http_client=soap_http_client,
             max_downloads_sei=max_dl_efetivo,
+            max_rest_writes_sei=max_wr_efetivo,
             modo_parecer=modo_efetivo,
             db_url=db_url,
             permitir_fallback_rest_leitura=permitir_fallback_rest_leitura,

@@ -361,6 +361,8 @@ class ProcedimentoSoapSEI:
     atribuido_sigla: str | None = None
     atribuido_nome: str | None = None
     link_acesso: str = ""
+    tipo_procedimento_id: str = ""
+    tipo_procedimento_nome: str = ""
 
 
 @dataclass(frozen=True)
@@ -1237,6 +1239,7 @@ class SeiSoapClient:
                     atrib_nome = _texto(str(ua.get("Nome") or "")) or None
                 break
 
+        tipo_proc = dados.get("TipoProcedimento") if isinstance(dados.get("TipoProcedimento"), dict) else {}
         return ProcedimentoSoapSEI(
             id_procedimento=str(dados["IdProcedimento"]).strip(),
             protocolo=_texto(str(dados.get("ProcedimentoFormatado") or "")) or proto,
@@ -1248,6 +1251,8 @@ class SeiSoapClient:
             atribuido_sigla=atrib_sigla,
             atribuido_nome=atrib_nome,
             link_acesso=_texto(str(dados.get("LinkAcesso") or "")),
+            tipo_procedimento_id=_texto(str(tipo_proc.get("IdTipoProcedimento") or "")),
+            tipo_procedimento_nome=_texto(str(tipo_proc.get("Nome") or "")),
         )
 
     def consultar_documento(

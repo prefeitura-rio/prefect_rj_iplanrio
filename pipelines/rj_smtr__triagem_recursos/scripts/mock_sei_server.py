@@ -65,12 +65,10 @@ VALID_UNIDADE_ID = "110000001"
 VALID_UNIDADE_SIGLA = "TR/10ª JARI"
 
 MOCK_USUARIOS: list[dict[str, str]] = [
-    {"IdUsuario": "1001", "Sigla": "joao", "Nome": "Joao Machado (10_JARI)"},
-    {"IdUsuario": "1002", "Sigla": "leandro", "Nome": "Leandro Silva (10_JARI)"},
-    {"IdUsuario": "1003", "Sigla": "priscila", "Nome": "Priscila Costa (10_JARI)"},
-    {"IdUsuario": "1004", "Sigla": "tatiane", "Nome": "Tatiane Carrilho (10_JARI)"},
-    {"IdUsuario": "1005", "Sigla": "jair", "Nome": "Jair Oliveira (10_JARI)"},
-    {"IdUsuario": "1006", "Sigla": "carlos", "Nome": "Carlos Relator (10_JARI)"},
+    {"IdUsuario": "100142718", "Sigla": "26235578", "Nome": "JOAO GABRIEL MACHADO"},
+    {"IdUsuario": "100078492", "Sigla": "02994119", "Nome": "LEANDRO DOS SANTOS RODRIGUES"},
+    {"IdUsuario": "100094386", "Sigla": "26235232", "Nome": "FERNANDA SCOVINO MACHADO"},
+    {"IdUsuario": "100002262", "Sigla": "26220216", "Nome": "TATIANE CARRILHO RIBEIRO"},
 ]
 
 MOCK_SERIES: list[dict[str, str]] = [
@@ -81,8 +79,8 @@ MOCK_SERIES: list[dict[str, str]] = [
 
 
 def _construir_marcadores_padrao() -> list[dict[str, str]]:
-    """Gera o catálogo realista de marcadores da unidade para os 6 jaristas."""
-    prefixos = ("JOAO", "LEANDRO", "PRISCILA", "TATIANE", "JAIR", "CARLOS")
+    """Gera o catálogo realista de marcadores da unidade para os 4 jaristas ativos."""
+    prefixos = ("JOAO", "LEANDRO", "FERNANDA", "TATIANE")
     sufixos = (
         "JULGAR",
         "JULGADOS",
@@ -96,7 +94,8 @@ def _construir_marcadores_padrao() -> list[dict[str, str]]:
     for pref in prefixos:
         for suf in sufixos:
             seq += 1
-            marcadores.append({"IdMarcador": str(seq), "Nome": f"{pref} - {suf}", "SinAtivo": "S"})
+            nome = f"{pref} -  {suf}" if pref == "FERNANDA" and suf == "ABRIR PROCESSO RADAR" else f"{pref} - {suf}"
+            marcadores.append({"IdMarcador": str(seq), "Nome": nome, "SinAtivo": "S"})
     marcadores.append({"IdMarcador": "999", "Nome": "LEGADO - INATIVO", "SinAtivo": "N"})
     return marcadores
 
@@ -113,9 +112,9 @@ _PROCESSOS_BASE: list[dict[str, Any]] = [
             "tipoProcesso": "Recurso de Multa",
             "unidade": {"idUnidade": VALID_UNIDADE_ID, "sigla": VALID_UNIDADE_SIGLA},
             "usuarioAtribuido": {
-                "idUsuario": "1001",
-                "sigla": "joao",
-                "nome": "Joao Machado (10_JARI)",
+                "idUsuario": "100142718",
+                "sigla": "26235578",
+                "nome": "JOAO GABRIEL MACHADO",
             },
             "marcador": [],
             "status": {"processoAberto": "S"},
@@ -131,9 +130,9 @@ _PROCESSOS_BASE: list[dict[str, Any]] = [
             "tipoProcesso": "Recurso de Multa",
             "unidade": {"idUnidade": VALID_UNIDADE_ID, "sigla": VALID_UNIDADE_SIGLA},
             "usuarioAtribuido": {
-                "idUsuario": "1001",
-                "sigla": "joao",
-                "nome": "Joao Machado (10_JARI)",
+                "idUsuario": "100142718",
+                "sigla": "26235578",
+                "nome": "JOAO GABRIEL MACHADO",
             },
             "marcador": [],
             "status": {"processoAberto": "S"},
@@ -149,9 +148,9 @@ _PROCESSOS_BASE: list[dict[str, Any]] = [
             "tipoProcesso": "Recurso de Multa",
             "unidade": {"idUnidade": VALID_UNIDADE_ID, "sigla": VALID_UNIDADE_SIGLA},
             "usuarioAtribuido": {
-                "idUsuario": "1002",
-                "sigla": "leandro",
-                "nome": "Leandro Silva (10_JARI)",
+                "idUsuario": "100078492",
+                "sigla": "02994119",
+                "nome": "LEANDRO DOS SANTOS RODRIGUES",
             },
             "marcador": [],
             "status": {"processoAberto": "S"},
@@ -167,9 +166,9 @@ _PROCESSOS_BASE: list[dict[str, Any]] = [
             "tipoProcesso": "Recurso de Multa",
             "unidade": {"idUnidade": VALID_UNIDADE_ID, "sigla": VALID_UNIDADE_SIGLA},
             "usuarioAtribuido": {
-                "idUsuario": "1002",
-                "sigla": "leandro",
-                "nome": "Leandro Silva (10_JARI)",
+                "idUsuario": "100078492",
+                "sigla": "02994119",
+                "nome": "LEANDRO DOS SANTOS RODRIGUES",
             },
             "marcador": [],
             "status": {"processoAberto": "S"},
@@ -567,7 +566,7 @@ async def autenticar(request: Request) -> dict[str, Any]:
             "expiracao": "2099-12-31T23:59:59Z",
             "usuario": usuario,
             "loginData": {
-                "IdUsuario": "1001",
+                "IdUsuario": "100142718",
                 "sigla": str(usuario),
                 "nome": f"{usuario} (Simulador SEI)",
                 "IdUnidadeAtual": VALID_UNIDADE_ID,
@@ -592,7 +591,7 @@ def listar_processos(  # noqa: PLR0913, PLR0917
     with _STATE_LOCK:
         processos = list(MOCK_PROCESSOS)
         if apenas_meus == "S" or usuario is not None:
-            target_uid = str(usuario) if usuario else "1001"
+            target_uid = str(usuario) if usuario else "100142718"
             processos = [
                 p
                 for p in processos
@@ -799,6 +798,14 @@ def _executar_operacao_soap(operacao: str, args: dict[str, Any]) -> Response:  #
                 "IdProcedimento": proc["id"],
                 "ProcedimentoFormatado": proc["atributos"]["numero"],
                 "Especificacao": proc["atributos"].get("tipoProcesso", ""),
+                "TipoProcedimento": {
+                    "IdTipoProcedimento": str(proc.get("idTipoProcedimento") or "100000371"),
+                    "Nome": str(
+                        proc.get("tipoProcedimentoNome")
+                        or proc["atributos"].get("tipoProcesso")
+                        or "SERVIÇOS PRESTADOS AO CIDADÃO: ACOMPANHAMENTO DO ATENDIMENTO AO CIDADÃO"
+                    ),
+                },
                 "DataAutuacao": proc.get("dataGeracao", "10/03/2026"),
                 "LinkAcesso": f"https://sei.mock.local/sei/controlador.php?acao=procedimento_trabalhar&id={proc['id']}",
                 "NivelAcessoLocal": "0",
