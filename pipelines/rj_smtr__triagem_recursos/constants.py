@@ -79,8 +79,17 @@ VIEW_PREDICAO_ATUAL = "public.predicao_atual"
 TABELA_CAIXA_ESPELHO = "caixa.caixa_espelho"
 TABELA_CAIXA_SINCRONIZACOES = "caixa.sincronizacoes"
 TABELA_CAIXA_RESUMO = "caixa.caixa_resumo"
+TABELA_EXECUCOES_PIPELINE = "caixa.execucoes_pipeline"
+TABELA_EXECUCOES_PIPELINE_ERROS = "caixa.execucoes_pipeline_erros"
 VIEW_CAIXA_STATUS = "caixa.caixa_status"
 VIEW_METRICAS_LOOKER = "caixa.vw_metricas_triagem_looker"
+
+ESTADOS_EXECUCAO_PIPELINE_VALIDOS: tuple[str, ...] = (
+    "EM_ANDAMENTO",
+    "CONCLUIDA",
+    "ERRO",
+    "INTERROMPIDA",
+)
 
 ORIGENS_ESPELHO_VALIDAS: tuple[str, ...] = (
     "SYNC",
@@ -141,6 +150,9 @@ LIMIAR_DISPERSAO_COT_MAX: float = float(obter_env("LIMIAR_DISPERSAO_COT_MAX", "0
 MAX_PAGINAS_PDF: int = int(obter_env("MAX_PAGINAS_PDF_SMART_WINDOW", "20") or "20")
 MAX_WORKERS_PIPELINE: int = int(obter_env("MAX_WORKERS_PIPELINE", "10") or "10")
 MAX_DOWNLOADS_SEI_SIMULTANEOS: int = int(obter_env("MAX_DOWNLOADS_SEI_SIMULTANEOS", "4") or "4")
+MAX_REST_WRITES_SEI: int = int(obter_env("SEI_MAX_REST_WRITES", "2") or "2")
+MAX_WORKERS_ACOES_SEI: int = int(obter_env("MAX_WORKERS_ACOES_SEI", "3") or "3")
+MAX_WORKERS_PRECHECAGEM_SOAP: int = int(obter_env("MAX_WORKERS_PRECHECAGEM_SOAP", "6") or "6")
 MAX_RPS_SOAP_PADRAO: float = float(obter_env("SEI_SOAP_MAX_RPS", "2.0") or "2.0")
 NIVEL_ACESSO_PARECER_PADRAO: str = (
     obter_env("HOMOLOGAR_NIVEL_ACESSO") or obter_env("NIVEL_ACESSO_PARECER") or "1"

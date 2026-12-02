@@ -28,10 +28,13 @@ Fluxo de Dependências:
 import json
 import re
 import string
+import threading
+import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 import psycopg2
@@ -39,12 +42,15 @@ from psycopg2.extras import RealDictCursor, execute_values
 
 from pipelines.rj_smtr__triagem_recursos.constants import (
     CLASSES_HITL_VERDE_PADRAO,
+    ESTADOS_EXECUCAO_PIPELINE_VALIDOS,
     LOCAL_PDFS_DIR,
     ORIGENS_ESPELHO_VALIDAS,
     PIPELINE_DIR,
     TABELA_CAIXA_ESPELHO,
     TABELA_CALIBRACAO,
     TABELA_EVENTOS,
+    TABELA_EXECUCOES_PIPELINE,
+    TABELA_EXECUCOES_PIPELINE_ERROS,
     TABELA_FILA,
     TABELA_PAPEIS,
     TABELA_PREDICOES,
@@ -1083,6 +1089,109 @@ def buscar_processos_para_triagem_ou_fallback(  # noqa: PLR0912, PLR0913, PLR091
 # ESPELHO DA CAIXA, CARGA POR JARISTA E EVENTOS DE AÇÕES NO SEI (SCHEMA CAIXA/MCP)
 # ==============================================================================
 
+_PGCODES_COMPAT_014: frozenset[str] = frozenset({"42703", "42P01", "42501"})
+_SCHEMA_014_LOCK = threading.Lock()
+_SCHEMA_014_COMPAT_CACHE: dict[tuple[str, str], bool] = {}
+
+_SUFIXOS_MARCADOR_CONCLUSIVOS: frozenset[str] = frozenset(
+    {
+        "julgados",
+        "git",
+        "git - prescricao",
+        "git - prescricao - devolvido",
+        "abrir processo radar",
+        "abrir processo citran",
+        "devolver ao protocolo",
+        "devolvidos da git",
+        "devolvido",
+    }
+)
+
+
+def limpar_cache_compat_014() -> None:
+    """Limpa cache em memória de detecção de recursos da Migração 014 (útil em testes)."""
+    with _SCHEMA_014_LOCK:
+        _SCHEMA_014_COMPAT_CACHE.clear()
+
+
+def _chave_compat_banco(db_url: str) -> str:
+    """Extrai chave estável ``host:port/db`` sem credenciais para cachear compatibilidade 013/014."""
+    try:
+        parsed = urlparse(db_url)
+        host = (parsed.hostname or "local").lower()
+        port = parsed.port or 5432
+        db_name = (parsed.path or "/").lstrip("/") or "default"
+        return f"{host}:{port}/{db_name}"
+    except Exception:
+        return "default"
+
+
+def _eh_erro_compat_014(exc: Exception) -> bool:
+    """Detecta erro de coluna/tabela ausente ou falta de GRANT em banco ainda na Migração 013."""
+    pgcode = getattr(exc, "pgcode", None)
+    if pgcode in _PGCODES_COMPAT_014:
+        return True
+    msg = str(exc).lower()
+    return any(
+        termo in msg
+        for termo in (
+            "id_documento_parecer",
+            "protocolo_parecer",
+            "parecer_criado_em",
+            "id_bloco_assinatura",
+            "parecer_assinado_em",
+            "execucoes_pipeline",
+            "execucoes_pipeline_erros",
+        )
+    ) and any(
+        sinal in msg
+        for sinal in ("does not exist", "não existe", "nao existe", "permission denied", "permissão negada")
+    )
+
+
+def _suporta_recurso_014(db_url: str, recurso: str) -> bool:
+    chave = (_chave_compat_banco(db_url), recurso)
+    with _SCHEMA_014_LOCK:
+        return _SCHEMA_014_COMPAT_CACHE.get(chave, True)
+
+
+def _registrar_fallback_014(db_url: str, recurso: str, exc: Exception) -> None:
+    """Marca recurso 014 como indisponível neste banco e emite um único WARNING."""
+    chave = (_chave_compat_banco(db_url), recurso)
+    emitir = False
+    with _SCHEMA_014_LOCK:
+        if _SCHEMA_014_COMPAT_CACHE.get(chave, True):
+            _SCHEMA_014_COMPAT_CACHE[chave] = False
+            emitir = True
+    if emitir:
+        detalhe = str(exc).splitlines()[0][:180]
+        logger.warning(
+            "Recurso da Migração 014 indisponível no banco conectado (%s | banco=%s): %s. "
+            "Ativando degradação graciosa compatível com a Migração 013.",
+            recurso,
+            chave[0],
+            detalhe,
+        )
+
+
+def _normalizar_marcador_espelho(texto: str | None) -> str:
+    sem_acento = "".join(c for c in unicodedata.normalize("NFD", texto or "") if unicodedata.category(c) != "Mn")
+    return " ".join(sem_acento.casefold().split())
+
+
+def _classificar_marcador_espelho(marcador_nome: str | None) -> str | None:
+    """Classifica o sufixo do marcador no espelho como ``'HITL'``, ``'VERDE_AUTO'`` ou ``None``."""
+    norm = _normalizar_marcador_espelho(marcador_nome)
+    if not norm or " - " not in norm:
+        return None
+    _, sufixo = norm.split(" - ", 1)
+    sufixo = sufixo.strip()
+    if sufixo == "julgar":
+        return "HITL"
+    if sufixo in _SUFIXOS_MARCADOR_CONCLUSIVOS:
+        return "VERDE_AUTO"
+    return None
+
 
 @dataclass(frozen=True)
 class ObservacaoEspelho:
@@ -1100,6 +1209,11 @@ class ObservacaoEspelho:
     marcador_id: str | None = None
     marcador_nome: str | None = None
     parecer_assinado: bool | None = None
+    id_documento_parecer: str | None = None
+    protocolo_parecer: str | None = None
+    parecer_criado_em: datetime | None = None
+    id_bloco_assinatura: str | None = None
+    parecer_assinado_em: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.origem not in ORIGENS_ESPELHO_VALIDAS:
@@ -1109,6 +1223,18 @@ class ObservacaoEspelho:
         if self.responsavel_login is not None:
             normalizado = self.responsavel_login.strip().lower() or None
             object.__setattr__(self, "responsavel_login", normalizado)
+        for campo in ("id_documento_parecer", "protocolo_parecer", "id_bloco_assinatura"):
+            valor = getattr(self, campo)
+            if valor is not None:
+                limpo = str(valor).strip() or None
+                object.__setattr__(self, campo, limpo)
+        if self.id_documento_parecer is None and (
+            self.id_bloco_assinatura is not None or self.parecer_criado_em is not None
+        ):
+            raise ValueError(
+                "id_bloco_assinatura e parecer_criado_em exigem id_documento_parecer preenchido "
+                "(constraint caixa_espelho_parecer_coerente)."
+            )
 
 
 @dataclass(frozen=True)
@@ -1120,6 +1246,7 @@ class CargaJarista:
     total_aberto: int = 0
     hitl_pendente: int = 0
     pendente_revisao_total: int = 0
+    verde_auto_aberto: int = 0
 
 
 def listar_jaristas_ativos(db_url: str) -> list[str]:
@@ -1142,12 +1269,15 @@ def listar_jaristas_ativos(db_url: str) -> list[str]:
         conn.close()
 
 
-def consultar_carga_jaristas(
+def consultar_carga_jaristas(  # noqa: PLR0912, PLR0915
     db_url: str,
     logins: list[str] | None = None,
     classes_hitl_verde: frozenset[str] = CLASSES_HITL_VERDE_PADRAO,
 ) -> dict[str, CargaJarista]:
-    """Consulta a carga aberta por jarista no espelho da caixa, separando faixas e HITL pendente.
+    """Consulta a carga aberta por jarista no espelho da caixa, separando ``HITL`` e ``VERDE_AUTO``.
+
+    Compatível com a Migração 014 (``id_documento_parecer``) e degrada graciosamente para a
+    Migração 013 quando a coluna nova ainda não existir no banco conectado.
 
     :param db_url: URL de conexão do PostgreSQL.
     :param logins: Lista opcional de logins SEI para filtrar e garantir retorno mesmo com carga zero.
@@ -1164,28 +1294,48 @@ def consultar_carga_jaristas(
                 "total_aberto": 0,
                 "hitl_pendente": 0,
                 "pendente_revisao_total": 0,
+                "verde_auto_aberto": 0,
             }
         if not filtro_logins:
             return {}
 
-    query = load_query(
-        str(PIPELINE_DIR / "flow.py"),
-        "consultar_carga_jaristas",
-        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
-        view_predicao_atual=VIEW_PREDICAO_ATUAL,
-        tabela_revisoes=TABELA_REVISOES,
-        tabela_eventos=TABELA_EVENTOS,
-    )
+    recurso = "caixa_espelho_014"
+    usar_014 = _suporta_recurso_014(db_url, recurso)
+    nome_query = "consultar_carga_jaristas" if usar_014 else "consultar_carga_jaristas_v013"
+    query_kwargs = {
+        "tabela_caixa_espelho": TABELA_CAIXA_ESPELHO,
+        "view_predicao_atual": VIEW_PREDICAO_ATUAL,
+        "tabela_revisoes": TABELA_REVISOES,
+        "tabela_eventos": TABELA_EVENTOS,
+    }
+    query = load_query(str(PIPELINE_DIR / "flow.py"), nome_query, **query_kwargs)
     conn = psycopg2.connect(db_url)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute(query, (filtro_logins, filtro_logins))
+            try:
+                cursor.execute(query, (filtro_logins, filtro_logins))
+            except psycopg2.Error as exc:
+                if usar_014 and _eh_erro_compat_014(exc):
+                    conn.rollback()
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    query_v013 = load_query(
+                        str(PIPELINE_DIR / "flow.py"),
+                        "consultar_carga_jaristas_v013",
+                        **query_kwargs,
+                    )
+                    cursor.execute(query_v013, (filtro_logins, filtro_logins))
+                else:
+                    raise
+
             for row in cursor.fetchall():
                 login = str(row["responsavel_login"]).strip().lower()
                 faixa = str(row["faixa_operacional"] or "SEM_FAIXA")
                 classe = str(row["classe_predita"]).strip().lower() if row["classe_predita"] else ""
+                marcador_nome = row.get("marcador_nome")
+                tem_parecer_espelho = bool(row.get("tem_parecer_espelho"))
                 pendente = bool(row["pendente_revisao"])
                 qtd = int(row["quantidade"])
+                tipo_marcador = _classificar_marcador_espelho(marcador_nome)
 
                 slot = acumulado.setdefault(
                     login,
@@ -1194,14 +1344,27 @@ def consultar_carga_jaristas(
                         "total_aberto": 0,
                         "hitl_pendente": 0,
                         "pendente_revisao_total": 0,
+                        "verde_auto_aberto": 0,
                     },
                 )
                 slot["por_faixa"][faixa] = slot["por_faixa"].get(faixa, 0) + qtd
                 slot["total_aberto"] += qtd
-                if pendente:
-                    slot["pendente_revisao_total"] += qtd
-                    if faixa != "VERDE" or classe in classes_hitl_verde:
+
+                eh_verde_auto_predicao = faixa == "VERDE" and classe not in classes_hitl_verde
+                if tipo_marcador == "VERDE_AUTO" or tem_parecer_espelho:
+                    slot["verde_auto_aberto"] += qtd
+                elif tipo_marcador == "HITL":
+                    if pendente:
+                        slot["pendente_revisao_total"] += qtd
                         slot["hitl_pendente"] += qtd
+                elif pendente:
+                    slot["pendente_revisao_total"] += qtd
+                    if eh_verde_auto_predicao:
+                        slot["verde_auto_aberto"] += qtd
+                    else:
+                        slot["hitl_pendente"] += qtd
+                elif eh_verde_auto_predicao:
+                    slot["verde_auto_aberto"] += qtd
     finally:
         conn.close()
 
@@ -1212,18 +1375,61 @@ def consultar_carga_jaristas(
             total_aberto=dados["total_aberto"],
             hitl_pendente=dados["hitl_pendente"],
             pendente_revisao_total=dados["pendente_revisao_total"],
+            verde_auto_aberto=dados["verde_auto_aberto"],
         )
         for login, dados in sorted(acumulado.items())
     }
 
 
-def upsert_caixa_espelho(
+def _params_upsert_espelho(obs: ObservacaoEspelho, *, incluir_014: bool) -> tuple[Any, ...]:
+    if incluir_014:
+        return (
+            obs.processo_id,
+            obs.id_procedimento_sei,
+            obs.na_caixa,
+            obs.saiu_da_caixa_em,
+            obs.responsavel_id,
+            obs.responsavel_login,
+            obs.responsavel_nome,
+            obs.marcador_id,
+            obs.marcador_nome,
+            obs.parecer_assinado,
+            obs.id_documento_parecer,
+            obs.protocolo_parecer,
+            obs.parecer_criado_em,
+            obs.id_bloco_assinatura,
+            obs.parecer_assinado_em,
+            obs.observado_em,
+            obs.origem,
+        )
+    return (
+        obs.processo_id,
+        obs.id_procedimento_sei,
+        obs.na_caixa,
+        obs.saiu_da_caixa_em,
+        obs.responsavel_id,
+        obs.responsavel_login,
+        obs.responsavel_nome,
+        obs.marcador_id,
+        obs.marcador_nome,
+        obs.parecer_assinado,
+        obs.observado_em,
+        obs.origem,
+    )
+
+
+def upsert_caixa_espelho(  # noqa: PLR0912, PLR0915
     db_url: str,
     observacoes: list[ObservacaoEspelho],
     *,
     conn: Any | None = None,
 ) -> int:
     """Atualiza ``caixa.caixa_espelho`` de forma idempotente, ignorando leituras mais antigas.
+
+    Grava as colunas da Migração 014 (``id_documento_parecer``, ``protocolo_parecer``,
+    ``parecer_criado_em``, ``id_bloco_assinatura``, ``parecer_assinado_em``) com ``COALESCE``
+    preservando valores prévios, e degrada graciosamente para o esquema 013 caso essas colunas
+    ainda não existam no banco conectado.
 
     :param db_url: URL de conexão do PostgreSQL.
     :param observacoes: Lista de observações do estado do processo no SEI.
@@ -1239,36 +1445,50 @@ def upsert_caixa_espelho(
         if atual is None or obs.observado_em >= atual.observado_em:
             por_processo[obs.processo_id] = obs
 
+    recurso = "caixa_espelho_014"
+    usar_014 = _suporta_recurso_014(db_url, recurso)
+    nome_query = "upsert_caixa_espelho" if usar_014 else "upsert_caixa_espelho_v013"
     query = load_query(
         str(PIPELINE_DIR / "flow.py"),
-        "upsert_caixa_espelho",
+        nome_query,
         tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
     )
+
+    def _executar_lote(cursor: Any, sql_ativo: str, *, incluir_014: bool) -> int:
+        count = 0
+        for obs in por_processo.values():
+            cursor.execute(sql_ativo, _params_upsert_espelho(obs, incluir_014=incluir_014))
+            if cursor.fetchone() is not None:
+                count += 1
+        return count
+
     gravadas = 0
     conexao_propria = conn is None
     active_conn = psycopg2.connect(db_url) if conexao_propria else conn
     try:
         with active_conn.cursor() as cursor:
-            for obs in por_processo.values():
-                cursor.execute(
-                    query,
-                    (
-                        obs.processo_id,
-                        obs.id_procedimento_sei,
-                        obs.na_caixa,
-                        obs.saiu_da_caixa_em,
-                        obs.responsavel_id,
-                        obs.responsavel_login,
-                        obs.responsavel_nome,
-                        obs.marcador_id,
-                        obs.marcador_nome,
-                        obs.parecer_assinado,
-                        obs.observado_em,
-                        obs.origem,
-                    ),
-                )
-                if cursor.fetchone() is not None:
-                    gravadas += 1
+            try:
+                if usar_014 and not conexao_propria:
+                    cursor.execute("SAVEPOINT sp_upsert_espelho_014;")
+                gravadas = _executar_lote(cursor, query, incluir_014=usar_014)
+                if usar_014 and not conexao_propria:
+                    cursor.execute("RELEASE SAVEPOINT sp_upsert_espelho_014;")
+            except psycopg2.Error as exc:
+                if usar_014 and _eh_erro_compat_014(exc):
+                    if conexao_propria:
+                        active_conn.rollback()
+                    else:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_upsert_espelho_014;")
+                        cursor.execute("RELEASE SAVEPOINT sp_upsert_espelho_014;")
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    query_v013 = load_query(
+                        str(PIPELINE_DIR / "flow.py"),
+                        "upsert_caixa_espelho_v013",
+                        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+                    )
+                    gravadas = _executar_lote(cursor, query_v013, incluir_014=False)
+                else:
+                    raise
         active_conn.commit()
     except Exception:
         active_conn.rollback()
@@ -1499,12 +1719,14 @@ def listar_processos_prontos_para_distribuir(
     *,
     limite: int = 300,
     processo_ids: list[str] | None = None,
+    excluir_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Lista processos já triados em ``PRONTO_PARA_DISTRIBUIR`` sem disparar nova inferência LLM.
 
     :param db_url: URL de conexão do PostgreSQL.
     :param limite: Limite máximo de processos retornados (ordenados pelos mais antigos).
     :param processo_ids: Lista opcional de UUIDs para restringir aos processos recém-triados.
+    :param excluir_ids: Lista opcional de UUIDs já inspecionados nesta rodada (para reposição de pool).
     :returns: Lista de dicionários com metadados SEI e predição atual de cada processo.
     """
     filtro_ids: list[str] | None = None
@@ -1512,6 +1734,10 @@ def listar_processos_prontos_para_distribuir(
         filtro_ids = list(dict.fromkeys(str(pid).strip() for pid in processo_ids if pid and str(pid).strip()))
         if not filtro_ids:
             return []
+
+    filtro_excl: list[str] | None = None
+    if excluir_ids:
+        filtro_excl = list(dict.fromkeys(str(pid).strip() for pid in excluir_ids if pid and str(pid).strip())) or None
 
     query = load_query(
         str(PIPELINE_DIR / "flow.py"),
@@ -1523,7 +1749,7 @@ def listar_processos_prontos_para_distribuir(
     conn = psycopg2.connect(db_url)
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute(query, (filtro_ids, filtro_ids, max(1, int(limite))))
+            cursor.execute(query, (filtro_ids, filtro_ids, filtro_excl, filtro_excl, max(1, int(limite))))
             return [dict(row) for row in cursor.fetchall()]
     finally:
         conn.close()
@@ -1537,6 +1763,8 @@ def listar_falhas_parciais_pipeline(
     conn: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Lista processos em ``FALHA_PARCIAL`` da pipeline preservando o jarista originalmente atribuído.
+
+    Ignora automaticamente jaristas marcados como inativos (``ativo = FALSE``) em ``public.papeis``.
 
     :param db_url: URL de conexão do PostgreSQL.
     :param limite: Quantidade máxima de processos parciais retornados para retomada.
@@ -1557,6 +1785,7 @@ def listar_falhas_parciais_pipeline(
         tabela_processos=TABELA_PROCESSOS,
         view_predicao_atual=VIEW_PREDICAO_ATUAL,
         tabela_eventos=TABELA_EVENTOS,
+        tabela_papeis=TABELA_PAPEIS,
     )
     conexao_propria = conn is None
     active_conn = psycopg2.connect(db_url) if conexao_propria else conn
@@ -1564,6 +1793,281 @@ def listar_falhas_parciais_pipeline(
         with active_conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(query, (filtro_ids, filtro_ids, max(1, int(limite))))
             return [dict(row) for row in cursor.fetchall()]
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def _sanitizar_tempos_por_etapa(tempos_por_etapa: dict[str, Any] | None) -> dict[str, float]:
+    """Filtra e arredonda o dicionário ``tempos_por_etapa`` para o JSONB de ``caixa.execucoes_pipeline``."""
+    limpo: dict[str, float] = {}
+    for chave, valor in (tempos_por_etapa or {}).items():
+        nome = str(chave).strip().lower()
+        if not nome or valor is None:
+            continue
+        try:
+            num = float(valor)
+        except (TypeError, ValueError):
+            continue
+        if np.isnan(num) or num < 0:
+            continue
+        limpo[nome] = round(num, 3)
+    return limpo
+
+
+def iniciar_execucao_pipeline(
+    db_url: str,
+    *,
+    flow_run_id: str | None = None,
+    limite: int | None = None,
+) -> str | None:
+    """Abre um registro ``EM_ANDAMENTO`` em ``caixa.execucoes_pipeline`` (Migração 014).
+
+    Degrada graciosamente retornando ``None`` (com um único ``WARNING``) quando a tabela
+    ou privilégios da Migração 014 ainda não estiverem presentes no banco conectado.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param flow_run_id: ID da execução no Prefect (truncado a 64 caracteres), ou ``None``.
+    :param limite: Teto de processos configurados para a rodada (``>= 0`` ou ``None``).
+    :returns: ``execucao_id`` (UUID em string) ou ``None`` em modo de degradação graciosa.
+    """
+    recurso = "execucoes_pipeline_014"
+    if not _suporta_recurso_014(db_url, recurso):
+        return None
+
+    flow_id_limpo = str(flow_run_id).strip()[:64] if flow_run_id else None
+    limite_limpo = max(0, int(limite)) if limite is not None else None
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "iniciar_execucao_pipeline",
+        tabela_execucoes_pipeline=TABELA_EXECUCOES_PIPELINE,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor() as cursor:
+            try:
+                cursor.execute(query, (flow_id_limpo, limite_limpo))
+                row = cursor.fetchone()
+                conn.commit()
+                return str(row[0]) if row else None
+            except psycopg2.Error as exc:
+                conn.rollback()
+                if _eh_erro_compat_014(exc):
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    return None
+                raise
+    finally:
+        conn.close()
+
+
+def finalizar_execucao_pipeline(  # noqa: PLR0913
+    db_url: str,
+    execucao_id: str | None,
+    *,
+    estado: str,
+    processados: int = 0,
+    erros: int = 0,
+    tempos_por_etapa: dict[str, Any] | None = None,
+    erro: str | None = None,
+) -> bool:
+    """Encerra um registro em ``caixa.execucoes_pipeline`` com métricas e tempos por etapa.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param execucao_id: UUID retornado por ``iniciar_execucao_pipeline`` (``None`` faz no-op).
+    :param estado: Estado final (``CONCLUIDA``, ``ERRO`` ou ``INTERROMPIDA``).
+    :param processados: Total de processos efetivamente processados na rodada.
+    :param erros: Total de erros contabilizados na rodada.
+    :param tempos_por_etapa: Soma dos segundos por etapa
+        (ex.: ``download``, ``ia``, ``atribuicao``, ``parecer``, ``marcador``).
+    :param erro: Código/resumo curto de erro sem dados de processo ou PII.
+    :returns: ``True`` se a linha foi atualizada; ``False`` em no-op/degradação graciosa.
+    """
+    estado_norm = (estado or "").strip().upper()
+    if estado_norm not in ESTADOS_EXECUCAO_PIPELINE_VALIDOS or estado_norm == "EM_ANDAMENTO":
+        raise ValueError(f"Estado final inválido para execucoes_pipeline: {estado!r}")
+    if not execucao_id:
+        return False
+
+    recurso = "execucoes_pipeline_014"
+    if not _suporta_recurso_014(db_url, recurso):
+        return False
+
+    tempos_limpos = _sanitizar_tempos_por_etapa(tempos_por_etapa)
+    erro_limpo = str(erro).strip()[:240] if erro else None
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "finalizar_execucao_pipeline",
+        tabela_execucoes_pipeline=TABELA_EXECUCOES_PIPELINE,
+    )
+    conn = psycopg2.connect(db_url)
+    try:
+        with conn.cursor() as cursor:
+            try:
+                cursor.execute(
+                    query,
+                    (
+                        estado_norm,
+                        max(0, int(processados)),
+                        max(0, int(erros)),
+                        json.dumps(tempos_limpos, ensure_ascii=False),
+                        erro_limpo,
+                        str(execucao_id).strip(),
+                    ),
+                )
+                atualizado = cursor.fetchone() is not None
+                conn.commit()
+                return atualizado
+            except psycopg2.Error as exc:
+                conn.rollback()
+                if _eh_erro_compat_014(exc):
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    return False
+                raise
+    finally:
+        conn.close()
+
+
+_STATUS_ERRO_EXECUCAO_VALIDOS: frozenset[str] = frozenset(
+    {"ERRO_EXECUCAO", "FALHA_PARCIAL", "ERRO_CONFIGURACAO"}
+)
+_RE_CODIGO_HTTP_ERRO = re.compile(r"(?:\bhttp\s+|\bstatus\s*=\s*|\()([45]\d{2})\b", re.IGNORECASE)
+_HTTP_STATUS_MIN = 100
+_HTTP_STATUS_MAX = 599
+
+
+def extrair_codigo_http_erro(mensagem: str | None) -> int | None:
+    """Extrai o primeiro código HTTP 4xx/5xx presente numa mensagem técnica de erro."""
+    if not mensagem:
+        return None
+    match = _RE_CODIGO_HTTP_ERRO.search(mensagem)
+    if not match:
+        return None
+    codigo = int(match.group(1))
+    return codigo if _HTTP_STATUS_MIN <= codigo <= _HTTP_STATUS_MAX else None
+
+
+@dataclass(frozen=True)
+class ErroExecucaoPipeline:
+    """Registro individual de falha técnica por processo/etapa (Migração 015)."""
+
+    processo_id: str | None
+    status: str
+    etapa_falha: str
+    motivo: str
+    jarista_login: str | None = None
+    codigo_http: int | None = None
+    tentativas: int = 1
+    erro_resumo: str | None = None
+    ocorrido_em: datetime | None = None
+
+    def __post_init__(self) -> None:
+        st = (self.status or "").strip().upper()
+        if st not in _STATUS_ERRO_EXECUCAO_VALIDOS:
+            raise ValueError(f"Status inválido para ErroExecucaoPipeline: {self.status!r}")
+        object.__setattr__(self, "status", st)
+        object.__setattr__(self, "etapa_falha", (self.etapa_falha or "desconhecida").strip().lower()[:32])
+        object.__setattr__(self, "motivo", (self.motivo or "erro_desconhecido").strip().lower()[:64])
+        if self.jarista_login is not None:
+            object.__setattr__(self, "jarista_login", self.jarista_login.strip().lower()[:64] or None)
+        object.__setattr__(self, "tentativas", max(1, int(self.tentativas)))
+        if self.erro_resumo is not None:
+            limpo = " ".join(str(self.erro_resumo).split())[:400] or None
+            object.__setattr__(self, "erro_resumo", limpo)
+        cod = self.codigo_http
+        if cod is None and self.erro_resumo:
+            cod = extrair_codigo_http_erro(self.erro_resumo)
+        if cod is not None and not (_HTTP_STATUS_MIN <= int(cod) <= _HTTP_STATUS_MAX):
+            cod = None
+        object.__setattr__(self, "codigo_http", int(cod) if cod is not None else None)
+
+
+def resumir_erros_execucao_texto(erros: list[ErroExecucaoPipeline], *, limite_chars: int = 240) -> str | None:
+    """Gera resumo compacto ``etapa:motivo=qtd`` sem PII para ``caixa.execucoes_pipeline.erro``."""
+    if not erros:
+        return None
+    contagem: dict[tuple[str, str], int] = {}
+    for err in erros:
+        chave = (err.etapa_falha, err.motivo)
+        contagem[chave] = contagem.get(chave, 0) + 1
+    partes = [
+        f"{etapa}:{motivo}={qtd}"
+        for (etapa, motivo), qtd in sorted(contagem.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    return "; ".join(partes)[:limite_chars]
+
+
+def registrar_erros_execucao_pipeline(
+    db_url: str,
+    execucao_id: str | None,
+    erros: list[ErroExecucaoPipeline],
+    *,
+    conn: Any | None = None,
+) -> int:
+    """Persiste erros individuais em ``caixa.execucoes_pipeline_erros`` (Migração 015).
+
+    Degrada graciosamente retornando ``0`` (com um único ``WARNING``) quando a tabela ou privilégios
+    da Migração 015 ainda não estiverem aplicados no banco conectado.
+
+    :param db_url: URL de conexão do PostgreSQL.
+    :param execucao_id: UUID da execução em ``caixa.execucoes_pipeline`` (ou ``None``).
+    :param erros: Lista de ``ErroExecucaoPipeline`` a registrar em lote.
+    :param conn: Conexão ``psycopg2`` opcional para reúso.
+    :returns: Quantidade de linhas gravadas (ou ``0`` em degradação graciosa).
+    """
+    if not erros:
+        return 0
+    recurso = "execucoes_pipeline_erros_015"
+    if not _suporta_recurso_014(db_url, recurso):
+        return 0
+
+    exec_id_limpo = str(execucao_id).strip() if execucao_id else None
+    agora = datetime.now(timezone.utc)
+    valores = [
+        (
+            exec_id_limpo,
+            str(err.processo_id).strip() if err.processo_id else None,
+            err.jarista_login,
+            err.status,
+            err.etapa_falha,
+            err.motivo,
+            err.codigo_http,
+            err.tentativas,
+            err.erro_resumo,
+            err.ocorrido_em or agora,
+        )
+        for err in erros
+    ]
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "registrar_erros_execucao_pipeline",
+        tabela_execucoes_pipeline_erros=TABELA_EXECUCOES_PIPELINE_ERROS,
+    )
+
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            try:
+                if not conexao_propria:
+                    cursor.execute("SAVEPOINT sp_erros_pipeline_015;")
+                execute_values(cursor, query, valores, page_size=200)
+                if not conexao_propria:
+                    cursor.execute("RELEASE SAVEPOINT sp_erros_pipeline_015;")
+            except psycopg2.Error as exc:
+                if _eh_erro_compat_014(exc):
+                    if conexao_propria:
+                        active_conn.rollback()
+                    else:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_erros_pipeline_015;")
+                        cursor.execute("RELEASE SAVEPOINT sp_erros_pipeline_015;")
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    return 0
+                raise
+        active_conn.commit()
+        return len(valores)
+    except Exception:
+        active_conn.rollback()
+        raise
     finally:
         if conexao_propria:
             active_conn.close()
