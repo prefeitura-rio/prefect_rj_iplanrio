@@ -479,14 +479,15 @@ def test_ciclo_completo_hibrido_contra_mock_sei_server() -> None:  # noqa: PLR09
         assert isinstance(client, ModWsseiClient)
         assert client.soap_habilitado is True
 
-        # 1. Catálogos via SOAP v5.0
+        # 1. Catálogos via SOAP v5.0 (quadro real atual de 4 jaristas ativos)
         usuarios = client.listar_usuarios_unidade()
-        assert len(usuarios) == 6
-        assert {u.sigla for u in usuarios} == {"joao", "leandro", "priscila", "tatiane", "jair", "carlos"}
+        assert len(usuarios) == 4
+        assert {u.sigla for u in usuarios} == {"26235578", "02994119", "26235232", "26220216"}
 
         marcadores = client.listar_marcadores_unidade()
         marc_joao_julgados = next(m for m in marcadores if m.nome == "JOAO - JULGADOS")
         marc_tatiane_julgar = next(m for m in marcadores if m.nome == "TATIANE - JULGAR")
+        assert any(m.nome == "FERNANDA - JULGAR" and m.ativo for m in marcadores)
         marc_inativo = next(m for m in marcadores if m.nome == "LEGADO - INATIVO")
         assert marc_inativo.ativo is False
 
@@ -516,7 +517,7 @@ def test_ciclo_completo_hibrido_contra_mock_sei_server() -> None:  # noqa: PLR09
         assert doc_soap.protocolo_procedimento == "2026-00005/JARI"
 
         # 4. Atribuição e definição de marcadores em lote via SOAP
-        tatiane = next(u for u in usuarios if u.sigla == "tatiane")
+        tatiane = next(u for u in usuarios if u.sigla == "26220216")
         assert client.atribuir_processo("2026-00005/JARI", tatiane.id_usuario) is True
 
         assert (
@@ -539,7 +540,7 @@ def test_ciclo_completo_hibrido_contra_mock_sei_server() -> None:  # noqa: PLR09
 
         # Confirma reflexão imediata em SOAP e REST
         proc_soap_apos = client.consultar_procedimento_soap("2026-00005/JARI")
-        assert proc_soap_apos.atribuido_sigla == "tatiane"
+        assert proc_soap_apos.atribuido_sigla == "26220216"
         assert proc_soap_apos.atribuido_id == tatiane.id_usuario
 
         andamentos = client.listar_andamentos_marcadores("2026-00005/JARI")
@@ -1288,3 +1289,110 @@ def test_soap_atribuir_recusado_por_tipo_processo_mantem_soap_ativo_para_outros(
 
     assert soap_calls == ["2026-0001/LEGADO", "2026-0002/MULTA"]
     assert len(rest_calls) == 1
+
+
+def test_soap_fault_cache_por_tipo_processo_bypassa_roundtrip_repetido() -> None:
+    """Após 1ª recusa SOAP para um tipo de processo, próximas chamadas desse tipo vão direto ao REST."""
+    soap_atrib_calls: list[str] = []
+    rest_atrib_calls: list[str] = []
+
+    def _fault(msg: str) -> bytes:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<SOAP-ENV:Body><SOAP-ENV:Fault>"
+            "<faultcode>INFRA_VALIDACAO</faultcode>"
+            f"<faultstring>{msg}</faultstring>"
+            "<detail><item><key>infra_tipo_excecao</key><value>INFRA_VALIDACAO</value></item></detail>"
+            "</SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+        ).encode("utf-8")
+
+    def _consulta_ok(proto: str, id_proc: str, id_tipo: str, nome_tipo: str) -> bytes:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<SOAP-ENV:Body><consultarProcedimentoResponse><parametros>"
+            f"<IdProcedimento>{id_proc}</IdProcedimento>"
+            f"<ProcedimentoFormatado>{proto}</ProcedimentoFormatado>"
+            f"<TipoProcedimento><IdTipoProcedimento>{id_tipo}</IdTipoProcedimento><Nome>{nome_tipo}</Nome></TipoProcedimento>"
+            "<NivelAcessoLocal>0</NivelAcessoLocal><NivelAcessoGlobal>0</NivelAcessoGlobal>"
+            "<UnidadesProcedimentoAberto><item><Unidade><IdUnidade>110000001</IdUnidade></Unidade></item>"
+            "</UnidadesProcedimentoAberto>"
+            "</parametros></consultarProcedimentoResponse></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+        ).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: PLR0911
+        path = request.url.path
+        if request.method == "GET" and (path.endswith("SeiWS.php") or path.endswith("controlador_ws.php")):
+            return httpx.Response(status_code=200, content=mock_sei_server._gerar_wsdl_sei_mock())
+        if path.endswith("SeiWS.php") and request.method == "POST":
+            body = request.content.decode("utf-8", errors="replace")
+            if "consultarProcedimento" in body:
+                if "2026-0001/CIDADAO" in body:
+                    return httpx.Response(
+                        status_code=200,
+                        content=_consulta_ok("2026-0001/CIDADAO", "1", "100000371", "SERVIÇOS PRESTADOS AO CIDADÃO"),
+                    )
+                if "2026-0002/CIDADAO" in body:
+                    return httpx.Response(
+                        status_code=200,
+                        content=_consulta_ok("2026-0002/CIDADAO", "2", "100000371", "SERVIÇOS PRESTADOS AO CIDADÃO"),
+                    )
+                return httpx.Response(
+                    status_code=200,
+                    content=_consulta_ok("2026-0003/MULTA", "3", "100000999", "RECURSO DE MULTA"),
+                )
+            if "atribuirProcesso" in body:
+                for p in ("2026-0001/CIDADAO", "2026-0002/CIDADAO", "2026-0003/MULTA"):
+                    if p in body:
+                        soap_atrib_calls.append(p)
+                if "CIDADAO" in body:
+                    return httpx.Response(
+                        status_code=500,
+                        content=_fault(
+                            "Operação [atribuirProcesso] não autorizada para o serviço [Integração] "
+                            "com tipo de processo [SERVIÇOS PRESTADOS AO CIDADÃO]."
+                        ),
+                    )
+                return httpx.Response(
+                    status_code=200,
+                    content=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">'
+                        "<SOAP-ENV:Body><atribuirProcessoResponse><parametros>true</parametros>"
+                        "</atribuirProcessoResponse></SOAP-ENV:Body></SOAP-ENV:Envelope>"
+                    ),
+                )
+        if path.endswith("/processo/atribuir"):
+            rest_atrib_calls.append(request.content.decode("utf-8"))
+            return httpx.Response(status_code=200, json={"sucesso": True, "data": {}})
+        return httpx.Response(status_code=404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    soap = SeiSoapClient(_soap_config(), http_client=http_client)
+    client = SeiHybridClient(
+        config=_rest_config(),
+        soap_client=soap,
+        http_client=http_client,
+        usar_cliente_externo=False,
+    )
+    client.token = "tok"
+
+    p1 = client.consultar_procedimento_soap("2026-0001/CIDADAO")
+    p2 = client.consultar_procedimento_soap("2026-0002/CIDADAO")
+    p3 = client.consultar_procedimento_soap("2026-0003/MULTA")
+    assert p1.tipo_procedimento_id == "100000371"
+    assert p2.tipo_procedimento_nome == "SERVIÇOS PRESTADOS AO CIDADÃO"
+    assert p3.tipo_procedimento_nome == "RECURSO DE MULTA"
+
+    # 1º CIDADAO paga 1 round-trip SOAP -> fault -> cacheia tipo -> cai para REST
+    assert client.atribuir_processo("2026-0001/CIDADAO", "1001") is True
+    # 2º CIDADAO vai DIRETO ao REST sem chamar SOAP!
+    assert client.atribuir_processo("2026-0002/CIDADAO", "1001") is True
+    # 3º MULTA (outro tipo) continua usando SOAP nativamente!
+    assert client.atribuir_processo("2026-0003/MULTA", "1001") is True
+    http_client.close()
+
+    assert soap_atrib_calls == ["2026-0001/CIDADAO", "2026-0003/MULTA"]
+    assert len(rest_atrib_calls) == 2
+    assert client.metricas_cache["soap_fault_bypass"]["hits"] == 1

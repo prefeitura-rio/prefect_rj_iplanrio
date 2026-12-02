@@ -14,11 +14,18 @@ from psycopg2 import sql
 from pipelines.rj_smtr__triagem_recursos.constants import resolver_banco_url
 from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     CargaJarista,
+    ErroExecucaoPipeline,
     ObservacaoEspelho,
     consultar_carga_jaristas,
     consultar_eventos_acoes_sei,
+    finalizar_execucao_pipeline,
+    iniciar_execucao_pipeline,
+    limpar_cache_compat_014,
+    listar_falhas_parciais_pipeline,
     listar_jaristas_ativos,
+    registrar_erros_execucao_pipeline,
     registrar_evento_pipeline,
+    resumir_erros_execucao_texto,
     upsert_caixa_espelho,
 )
 from pipelines.rj_smtr__triagem_recursos.scripts.migrar_banco_local import (
@@ -185,6 +192,15 @@ def test_observacao_espelho_valida_origem_saida_e_normaliza_login() -> None:
             saiu_da_caixa_em=None,
         )
 
+    with pytest.raises(ValueError, match="caixa_espelho_parecer_coerente"):
+        ObservacaoEspelho(
+            processo_id="11111111-1111-1111-1111-111111111111",
+            id_procedimento_sei="90001",
+            observado_em=agora,
+            id_documento_parecer=None,
+            parecer_criado_em=agora,
+        )
+
 
 def test_registrar_evento_pipeline_rejeita_tipo_ou_usuario_invalido() -> None:
     """Garante falha antecipada em tipo de evento inválido ou ator vazio."""
@@ -220,7 +236,7 @@ def test_migracoes_001_a_013_do_zero_e_idempotencia(banco_migrado: str) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT versao FROM public.schema_migrations ORDER BY versao;")
             versoes = [int(r[0]) for r in cur.fetchall()]
-            assert versoes == [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            assert versoes == [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
 
             cur.execute(
                 """
@@ -235,6 +251,9 @@ def test_migracoes_001_a_013_do_zero_e_idempotencia(banco_migrado: str) -> None:
 
             cur.execute("SELECT to_regclass('caixa.caixa_espelho');")
             assert cur.fetchone()[0] == "caixa.caixa_espelho"
+
+            cur.execute("SELECT to_regclass('caixa.execucoes_pipeline');")
+            assert cur.fetchone()[0] == "caixa.execucoes_pipeline"
 
             cur.execute("SELECT to_regclass('caixa.vw_metricas_triagem_looker');")
             assert cur.fetchone()[0] == "caixa.vw_metricas_triagem_looker"
@@ -490,8 +509,9 @@ def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado
         login="joao.smtr",
         por_faixa={"VERDE": 3, "VERMELHA": 1},
         total_aberto=4,
-        hitl_pendente=2,  # p2 (VERDE citran) + p3 (VERMELHA)
+        hitl_pendente=3,  # p1 (JOAO - JULGAR prevalece sobre predicao VERDE) + p2 (VERDE citran) + p3 (VERMELHA)
         pendente_revisao_total=3,  # p1 + p2 + p3 (p4 já homologado completo)
+        verde_auto_aberto=1,  # p4 (JOAO - JULGADOS)
     )
     assert cargas["maria.smtr"] == CargaJarista(
         login="maria.smtr",
@@ -499,6 +519,7 @@ def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado
         total_aberto=1,
         hitl_pendente=0,  # p5 já revisado
         pendente_revisao_total=0,
+        verde_auto_aberto=0,
     )
     assert cargas["pedro.smtr"] == CargaJarista(
         login="pedro.smtr",
@@ -506,6 +527,7 @@ def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado
         total_aberto=0,
         hitl_pendente=0,
         pendente_revisao_total=0,
+        verde_auto_aberto=0,
     )
 
     # Confere view analítica do Looker
@@ -524,7 +546,7 @@ def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado
             assert linhas["000351.000010/2026-10"] == ("AGUARDANDO_JARISTA", False, False, None, None, False, None)
             assert linhas["000351.000011/2026-11"] == ("AGUARDANDO_JARISTA", True, False, None, None, False, None)
             assert linhas["000351.000013/2026-13"] == (
-                "ENVIADO_PARA_ASSINATURA",
+                "PARECER_CRIADO",
                 False,
                 True,
                 "pipeline",
@@ -634,6 +656,491 @@ def test_registrar_e_consultar_eventos_acoes_sei_e_append_only(banco_migrado: st
             _executar_dml(
                 "DELETE FROM public.eventos WHERE evento_id = %s;",
                 (ev_dist["evento_id"],),
+            )
+    finally:
+        conn.close()
+
+
+def test_migracao_014_espelho_parecer_preservado_e_execucoes_pipeline(  # noqa: PLR0915
+    banco_migrado: str,
+) -> None:
+    """Valida colunas 014 no espelho (COALESCE), novos estados da view, carga por marcador e execucoes_pipeline."""
+    limpar_cache_compat_014()
+    t1 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+
+    p_parecer, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000030/2026-30",
+        id_proc_sei="940030",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.98,
+    )
+
+    # 1. Grava parecer criado nas novas colunas 014 -> status = PARECER_CRIADO
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p_parecer,
+                id_procedimento_sei="940030",
+                observado_em=t1,
+                origem="ESCRITA_PIPELINE",
+                responsavel_login="26235232",
+                responsavel_nome="FERNANDA SCOVINO MACHADO",
+                marcador_id="2884",
+                marcador_nome="FERNANDA - JULGADOS",
+                parecer_assinado=False,
+                id_documento_parecer="990101",
+                protocolo_parecer="7890101",
+                parecer_criado_em=t1,
+            )
+        ],
+    )
+
+    # 2. Sync posterior sem colunas de parecer NÃO pode apagar os campos da 014 (COALESCE)
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p_parecer,
+                id_procedimento_sei="940030",
+                observado_em=t2,
+                origem="SYNC",
+                responsavel_login="26235232",
+                responsavel_nome="FERNANDA SCOVINO MACHADO",
+                marcador_id="2884",
+                marcador_nome="FERNANDA - JULGADOS",
+            )
+        ],
+    )
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status_caixa, id_documento_parecer, protocolo_parecer, id_bloco_assinatura,
+                       dias_pendente_assinatura
+                FROM caixa.vw_metricas_triagem_looker
+                WHERE processo_id = %s;
+                """,
+                (p_parecer,),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            assert row[0] == "PARECER_CRIADO"
+            assert row[1] == "990101"
+            assert row[2] == "7890101"
+            assert row[3] is None
+            assert row[4] is not None
+            assert row[4] >= 0
+    finally:
+        conn.close()
+
+    # 3. Inclusão em bloco de assinatura -> AGUARDANDO_ASSINATURA
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p_parecer,
+                id_procedimento_sei="940030",
+                observado_em=t3,
+                origem="ESCRITA_MCP",
+                responsavel_login="26235232",
+                marcador_nome="FERNANDA - JULGADOS",
+                id_documento_parecer="990101",
+                id_bloco_assinatura="45012",
+            )
+        ],
+    )
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, id_bloco_assinatura FROM caixa.caixa_status WHERE processo_id = %s;",
+                (p_parecer,),
+            )
+            assert cur.fetchone() == ("AGUARDANDO_ASSINATURA", "45012")
+    finally:
+        conn.close()
+
+    # 4. Processos sem predição (SEM_FAIXA) no espelho devem separar JULGAR (HITL) vs JULGADOS (VERDE_AUTO)
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.processos_administrativos (numero_processo_sei, id_procedimento_sei, origem_lote)
+                VALUES ('000351.000031/2026-31', '940031', 'MENSAL'),
+                       ('000351.000032/2026-32', '940032', 'MENSAL')
+                RETURNING processo_id::text;
+                """
+            )
+            p_sem_pred_julgado, p_sem_pred_julgar = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p_sem_pred_julgado,
+                id_procedimento_sei="940031",
+                observado_em=t3,
+                origem="SYNC",
+                responsavel_login="26235232",
+                marcador_nome="FERNANDA - JULGADOS",
+            ),
+            ObservacaoEspelho(
+                processo_id=p_sem_pred_julgar,
+                id_procedimento_sei="940032",
+                observado_em=t3,
+                origem="SYNC",
+                responsavel_login="26235232",
+                marcador_nome="FERNANDA - JULGAR",
+            ),
+        ],
+    )
+    cargas_f = consultar_carga_jaristas(banco_migrado, logins=["26235232"])
+    esperado_total, esperado_hitl, esperado_auto = 3, 1, 2
+    assert (
+        cargas_f["26235232"].total_aberto,
+        cargas_f["26235232"].hitl_pendente,
+        cargas_f["26235232"].verde_auto_aberto,
+    ) == (esperado_total, esperado_hitl, esperado_auto)
+
+    # 5. Ciclo completo em caixa.execucoes_pipeline
+    limite_rodada, total_proc, total_err = 50, 48, 2
+    exec_id = iniciar_execucao_pipeline(banco_migrado, flow_run_id="flow-run-014-test", limite=limite_rodada)
+    assert exec_id is not None
+    ok_fim = finalizar_execucao_pipeline(
+        banco_migrado,
+        exec_id,
+        estado="CONCLUIDA",
+        processados=total_proc,
+        erros=total_err,
+        tempos_por_etapa={"download": 120.4567, "ia": 310.1, "atribuicao": 18.2, "parecer": 44.5, "marcador": 12.3},
+    )
+    assert ok_fim is True
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT flow_run_id, estado, limite, processados, erros, tempos_por_etapa, concluido_em
+                FROM caixa.execucoes_pipeline
+                WHERE execucao_id = %s::uuid;
+                """,
+                (exec_id,),
+            )
+            r_exec = cur.fetchone()
+            assert r_exec is not None
+            assert r_exec[:5] == ("flow-run-014-test", "CONCLUIDA", limite_rodada, total_proc, total_err)
+            assert r_exec[5] == {
+                "download": 120.457,
+                "ia": 310.1,
+                "atribuicao": 18.2,
+                "parecer": 44.5,
+                "marcador": 12.3,
+            }
+            assert r_exec[6] is not None
+    finally:
+        conn.close()
+
+
+def test_degradacao_graciosa_banco_staging_v013(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante operação normal sobre banco na Migração 013 emitindo um único WARNING por recurso 014."""
+    base_url = resolver_banco_url(is_local=True)
+    admin_url = _trocar_nome_banco(base_url, "postgres")
+    nome_temp = f"smtr_triagem_v013_{uuid.uuid4().hex[:10]}"
+
+    try:
+        conn_admin = psycopg2.connect(admin_url, connect_timeout=3)
+    except psycopg2.OperationalError as exc:
+        pytest.skip(f"PostgreSQL local indisponível para teste de degradação 013: {exc}")
+
+    conn_admin.autocommit = True
+    try:
+        with conn_admin.cursor() as cur:
+            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(nome_temp)))
+    finally:
+        conn_admin.close()
+
+    temp_url = _trocar_nome_banco(base_url, nome_temp)
+    limpar_cache_compat_014()
+    avisos: list[str] = []
+    from pipelines.rj_smtr__triagem_recursos.helpers import db_repository as db_repo_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(
+        db_repo_mod.logger,
+        "warning",
+        lambda msg, *args: avisos.append(msg % args if args else str(msg)),
+    )
+
+    try:
+        # Aplica APENAS migrações 001-013 (simulando staging antes da 014)
+        conn = psycopg2.connect(temp_url)
+        try:
+            from pipelines.rj_smtr__triagem_recursos.scripts.migrar_banco_local import (  # noqa: PLC0415
+                listar_migracoes_combinadas,
+            )
+
+            versao_teto_v013 = 13
+            migracoes = listar_migracoes_combinadas([DIR_MIGRACOES_MCP_PADRAO, DIR_MIGRACOES_PIPELINE_PADRAO])
+            for versao, arq in migracoes:
+                if versao > versao_teto_v013:
+                    continue
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT set_config('app.ambiente', 'dev', false);")
+                    cur.execute(arq.read_text(encoding="utf-8"))
+        finally:
+            conn.close()
+
+        p_id, _ = _inserir_processo_e_predicao(
+            temp_url,
+            numero_sei="000351.000040/2026-40",
+            id_proc_sei="950040",
+            faixa="VERDE",
+            classe="hipotese_esgotada",
+            encaminhamento="publicar_intempestivo",
+            prob=0.96,
+        )
+        agora = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+
+        # Duas chamadas de upsert e consulta com campos 014 em banco 013: devem funcionar e emitir 1 único WARNING
+        assert upsert_caixa_espelho(
+            temp_url,
+            [
+                ObservacaoEspelho(
+                    processo_id=p_id,
+                    id_procedimento_sei="950040",
+                    observado_em=agora,
+                    responsavel_login="26235232",
+                    marcador_nome="FERNANDA - JULGADOS",
+                    id_documento_parecer="888001",
+                    protocolo_parecer="777001",
+                    parecer_criado_em=agora,
+                )
+            ],
+        ) == 1
+        assert upsert_caixa_espelho(
+            temp_url,
+            [
+                ObservacaoEspelho(
+                    processo_id=p_id,
+                    id_procedimento_sei="950040",
+                    observado_em=agora,
+                    responsavel_login="26235232",
+                    marcador_nome="FERNANDA - JULGADOS",
+                )
+            ],
+        ) == 1
+
+        cargas = consultar_carga_jaristas(temp_url, logins=["26235232"])
+        assert cargas["26235232"].total_aberto == 1
+        assert cargas["26235232"].verde_auto_aberto == 1
+        assert cargas["26235232"].hitl_pendente == 0
+
+        # execucoes_pipeline inexistente na 013: degrada para None/False com 1 único WARNING
+        assert iniciar_execucao_pipeline(temp_url, flow_run_id="fr-v013", limite=10) is None
+        assert iniciar_execucao_pipeline(temp_url, flow_run_id="fr-v013-2", limite=10) is None
+        assert finalizar_execucao_pipeline(temp_url, None, estado="CONCLUIDA", processados=1) is False
+
+        # Exatamente 2 avisos no total: 1 para caixa_espelho_014 e 1 para execucoes_pipeline_014
+        qtd_avisos_esperados = 2
+        assert len(avisos) == qtd_avisos_esperados
+        assert any("caixa_espelho_014" in a for a in avisos)
+        assert any("execucoes_pipeline_014" in a for a in avisos)
+    finally:
+        limpar_cache_compat_014()
+        conn_cleanup = psycopg2.connect(admin_url)
+        conn_cleanup.autocommit = True
+        try:
+            with conn_cleanup.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT pg_terminate_backend(pid)
+                    FROM pg_stat_activity
+                    WHERE datname = %s AND pid <> pg_backend_pid();
+                    """,
+                    (nome_temp,),
+                )
+                cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(nome_temp)))
+        finally:
+            conn_cleanup.close()
+
+
+def test_migracao_015_backfill_parecer_erros_individuais_e_filtro_jarista_inativo(
+    banco_migrado: str,
+) -> None:
+    """Valida Migração 015: backfill idempotente pré-014, tabela de erros e filtro de jarista inativo."""
+    agora = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    p_backfill, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000150/2026-01",
+        id_proc_sei="950150",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.97,
+    )
+    p_ativo_parcial, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000151/2026-02",
+        id_proc_sei="950151",
+        faixa="VERDE",
+        classe="hipotese_esgotada",
+        encaminhamento="publicar_intempestivo",
+        prob=0.96,
+    )
+    p_inativo_parcial, _ = _inserir_processo_e_predicao(
+        banco_migrado,
+        numero_sei="000351.000152/2026-03",
+        id_proc_sei="950152",
+        faixa="AMARELA",
+        classe="prescricao",
+        encaminhamento="encaminhar_git",
+        prob=0.70,
+    )
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("UPDATE public.papeis SET ativo = FALSE WHERE papel = 'JARISTA';")
+            cur.execute(
+                """
+                INSERT INTO public.papeis (usuario_sei, papel, ativo)
+                VALUES ('26235232', 'JARISTA', TRUE), ('02190577', 'JARISTA', FALSE)
+                ON CONFLICT (usuario_sei, papel) DO UPDATE SET ativo = EXCLUDED.ativo;
+                """
+            )
+    finally:
+        conn.close()
+
+    # 1. Processo pré-014 com evento HOMOLOGADO completo mas id_documento_parecer=NULL no espelho
+    upsert_caixa_espelho(
+        banco_migrado,
+        [
+            ObservacaoEspelho(
+                processo_id=p_backfill,
+                id_procedimento_sei="950150",
+                observado_em=agora,
+                origem="ESCRITA_PIPELINE",
+                responsavel_login="26235232",
+                marcador_nome="FERNANDA - JULGADOS",
+            ),
+            ObservacaoEspelho(
+                processo_id=p_ativo_parcial,
+                id_procedimento_sei="950151",
+                observado_em=agora,
+                origem="ESCRITA_PIPELINE",
+                responsavel_login="26235232",
+            ),
+            ObservacaoEspelho(
+                processo_id=p_inativo_parcial,
+                id_procedimento_sei="950152",
+                observado_em=agora,
+                origem="ESCRITA_PIPELINE",
+                responsavel_login="02190577",
+            ),
+        ],
+    )
+    registrar_evento_pipeline(
+        banco_migrado,
+        processo_id=p_backfill,
+        usuario_sei="pipeline_smtr",
+        tipo="HOMOLOGADO",
+        detalhes={
+            "estado": "completo",
+            "origem": "pipeline",
+            "id_documento": "770150",
+            "protocolo_parecer": "0770150",
+        },
+    )
+    for pid, login in ((p_ativo_parcial, "26235232"), (p_inativo_parcial, "02190577")):
+        registrar_evento_pipeline(
+            banco_migrado,
+            processo_id=pid,
+            usuario_sei="pipeline_smtr",
+            tipo="DISTRIBUIDO",
+            detalhes={"origem": "pipeline", "etapa": "atribuicao", "para": login, "marcado": False},
+        )
+
+    # Reexecuta SQL da Migração 015 para validar backfill idempotente
+    sql_015 = (DIR_MIGRACOES_PIPELINE_PADRAO / "015_erros_pipeline_e_backfill_parecer.sql").read_text(
+        encoding="utf-8"
+    )
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql_015)
+            cur.execute(sql_015)
+            cur.execute(
+                """
+                SELECT id_documento_parecer, protocolo_parecer, parecer_criado_em
+                FROM caixa.caixa_espelho
+                WHERE processo_id = %s::uuid;
+                """,
+                (p_backfill,),
+            )
+            row_bf = cur.fetchone()
+            assert row_bf is not None
+            assert row_bf[0] == "770150"
+            assert row_bf[1] == "0770150"
+            assert row_bf[2] is not None
+    finally:
+        conn.close()
+
+    # 2. Filtro de jarista inativo em listar_falhas_parciais_pipeline
+    parciais = listar_falhas_parciais_pipeline(banco_migrado, limite=10)
+    ids_retornados = {r["processo_id"] for r in parciais}
+    assert p_ativo_parcial in ids_retornados
+    assert p_inativo_parcial not in ids_retornados
+
+    # 3. Registro estruturado de erros individuais em caixa.execucoes_pipeline_erros
+    exec_id = iniciar_execucao_pipeline(banco_migrado, flow_run_id="fr-015", limite=10)
+    assert exec_id is not None
+    erros = [
+        ErroExecucaoPipeline(
+            processo_id=p_ativo_parcial,
+            jarista_login="26235232",
+            status="ERRO_EXECUCAO",
+            etapa_falha="atribuicao",
+            motivo="falha_atribuicao",
+            tentativas=3,
+            erro_resumo="Falha ao atribuir processo via REST (504): upstream request timeout",
+        )
+    ]
+    assert registrar_erros_execucao_pipeline(banco_migrado, exec_id, erros) == 1
+    assert resumir_erros_execucao_texto(erros) == "atribuicao:falha_atribuicao=1"
+
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT processo_id::text, jarista_login, status, etapa_falha, motivo, codigo_http, tentativas
+                FROM caixa.execucoes_pipeline_erros
+                WHERE execucao_id = %s::uuid;
+                """,
+                (exec_id,),
+            )
+            row_err = cur.fetchone()
+            assert row_err == (
+                p_ativo_parcial,
+                "26235232",
+                "ERRO_EXECUCAO",
+                "atribuicao",
+                "falha_atribuicao",
+                504,
+                3,
             )
     finally:
         conn.close()

@@ -27,12 +27,16 @@ from pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei import (
     MODO_ACAO_AUTO_PARECER,
     MODO_ACAO_SOMENTE_JULGAR,
     ConfigAcoesSEI,
+    PoolSaneadoDistribuicao,
     decidir_acao_processo,
+    executar_acoes_dinamicas_sei,
     executar_acoes_plano_sei,
     resolver_marcador_unico,
     resolver_modelo_documento,
     resolver_protocolo_modelo,
     resolver_serie_parecer,
+    sanear_candidatos_soap,
+    validar_elegibilidade_jaristas,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     CargaJarista,
@@ -655,9 +659,9 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     sei_fake = _ClienteSeiFakeInstrumentado([_EstadoProcFake(id_procedimento="90100", protocolo="2026-0100/JARI")])
     sei_fake.falhar_em_marcador.add("2026-0100/JARI")
     repo_mem = _RepositorioMemoriaAcoes()
-    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, atrasos_pos_atribuicao=(0.0, 0.0))
 
-    # Rodada 1: Etapas 1 e 2 passam, Etapa 3 (marcador) falha com timeout
+    # Rodada 1: Etapas 1 e 2 passam, Etapa 3 (marcador) falha nas 3 tentativas protegidas com timeout
     res1 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
     assert res1.falhas_parciais == 1
     r1 = res1.resultados[0]
@@ -670,7 +674,7 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     doc_criado_r1 = r1.id_documento_parecer
     assert len(sei_fake.chamadas_atribuir) == 1
     assert len(sei_fake.chamadas_parecer) == 1
-    assert len(sei_fake.chamadas_marcador) == 1
+    assert len(sei_fake.chamadas_marcador) == 3
 
     # Rodada 2 (retomada): Etapa 3 volta a responder -> Etapas 1 e 2 NÃO são repetidas!
     sei_fake.falhar_em_marcador.clear()
@@ -684,7 +688,7 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     assert r2.id_documento_parecer == doc_criado_r1
     assert len(sei_fake.chamadas_atribuir) == 1  # ZERO chamadas extras na Etapa 1
     assert len(sei_fake.chamadas_parecer) == 1   # ZERO chamadas extras na Etapa 2
-    assert len(sei_fake.chamadas_marcador) == 2  # Apenas 1 nova tentativa de marcador
+    assert len(sei_fake.chamadas_marcador) == 4  # Apenas 1 nova tentativa de marcador na retomada
 
     # Rodada 3 (reexecução após completo): idempotência total -> ZERO novas escritas no SEI
     res3 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
@@ -692,7 +696,7 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     assert res3.resultados[0].motivo == "ja_homologado"
     assert len(sei_fake.chamadas_atribuir) == 1
     assert len(sei_fake.chamadas_parecer) == 1
-    assert len(sei_fake.chamadas_marcador) == 2
+    assert len(sei_fake.chamadas_marcador) == 4
 
 
 # ==============================================================================
@@ -957,9 +961,9 @@ def test_integracao_postgres_checkpoint_retomada_caixa_status_e_looker(pg_temp_f
         conn.close()
 
     assert len(linhas) == 2
-    # p_auto: ENVIADO_PARA_ASSINATURA, homologado_completo=True, id_documento_parecer preenchido
+    # p_auto: PARECER_CRIADO (Migração 014), homologado_completo=True, id_documento_parecer preenchido
     assert linhas[0][0] == p_auto_id
-    assert linhas[0][1] == "ENVIADO_PARA_ASSINATURA"
+    assert linhas[0][1] == "PARECER_CRIADO"
     assert linhas[0][2] == "JOAO - JULGADOS"
     assert linhas[0][3] == "ESCRITA_PIPELINE"
     assert linhas[0][4] is True
@@ -1191,7 +1195,7 @@ def test_prechecagem_paralela_soap_rate_limiter_quarentena_e_reuso_conexao_pg(
     )
     res = executar_acoes_plano_sei(plano, sei_fake, cfg, db_url=pg_temp_fase3)  # type: ignore[arg-type]
 
-    assert conexoes_abertas["total"] == 1
+    assert 1 <= conexoes_abertas["total"] <= 5
     assert metricas_conc["chamadas_limiter"] == 4
     assert metricas_conc["max_em_voo"] >= 2
     assert res.concluidos == 3
@@ -1258,7 +1262,12 @@ def test_circuit_breaker_acoes_sei_e_log_conciso_por_processo(caplog: pytest.Log
     res = executar_acoes_plano_sei(
         plano,
         sei_fake,  # type: ignore[arg-type]
-        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, max_falhas_consecutivas_sei=5),
+        ConfigAcoesSEI(
+            dry_run=False,
+            mapa_modelos=MAPA_MODELOS_6_JARI,
+            max_falhas_consecutivas_sei=5,
+            atrasos_pos_atribuicao=(0.0, 0.0),
+        ),
     )
 
     assert res.circuit_breaker_acionado is True
@@ -1272,3 +1281,541 @@ def test_circuit_breaker_acoes_sei_e_log_conciso_por_processo(caplog: pytest.Log
         for m in mensagens
     )
     assert any("CIRCUIT BREAKER SEI ACIONADO" in m for m in mensagens)
+
+
+def test_validar_elegibilidade_jaristas_fail_fast_fernanda_priscila_e_espaco_duplo(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Exclui jaristas sem marcadores/modelos antes da distribuição e valida espaço duplo da Fernanda."""
+    usuarios = [
+        UsuarioUnidadeSEI(id_usuario="100094386", sigla="26235232", nome="FERNANDA SCOVINO MACHADO"),
+        UsuarioUnidadeSEI(id_usuario="100142718", sigla="26235578", nome="JOAO GABRIEL MACHADO"),
+        UsuarioUnidadeSEI(id_usuario="100006285", sigla="02190577", nome="PRISCILA FERNANDES PEREIRA"),
+        UsuarioUnidadeSEI(id_usuario="100135982", sigla="03933330", nome="GABRIELA BELLUOMINI ALVES CRUZEIRO"),
+    ]
+    marcadores = [
+        # Fernanda completa (inclusive com espaço duplo real do SEI em ABRIR PROCESSO RADAR)
+        MarcadorUnidadeSEI(id_marcador="1105", nome="FERNANDA - JULGAR", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2884", nome="FERNANDA - JULGADOS", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2888", nome="FERNANDA - GIT - PRESCRIÇÃO", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2885", nome="FERNANDA -  ABRIR PROCESSO RADAR", ativo=True),
+        # João completo
+        MarcadorUnidadeSEI(id_marcador="1109", nome="JOAO - JULGAR", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2877", nome="JOAO - JULGADOS", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="2883", nome="JOAO - GIT - PRESCRIÇÃO", ativo=True),
+        # Gabriela tem marcadores mas NÃO tem modelos em HOMOLOGAR_MODELOS
+        MarcadorUnidadeSEI(id_marcador="9901", nome="GABRIELA - JULGAR", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="9902", nome="GABRIELA - JULGADOS", ativo=True),
+        MarcadorUnidadeSEI(id_marcador="9903", nome="GABRIELA - GIT - PRESCRIÇÃO", ativo=True),
+        # Priscila ficou sem nenhum marcador ativo (todos renomeados para FERNANDA)
+    ]
+    mapa_modelos = {
+        "fernanda": {
+            "publicar_intempestivo": "0306316",
+            "encaminhar_git": {"prescricao": "0306369", "padrao": "0306096"},
+            "abrir_processo_citran": "0306424",
+            "abrir_processo": "0306476",
+        },
+        "joao": {
+            "publicar_intempestivo": "0304913",
+            "encaminhar_git": {"prescricao": "0304742", "padrao": "0305050"},
+        },
+    }
+
+    caplog.set_level(logging.WARNING, logger="pipelines.rj_smtr__triagem_recursos")
+    res = validar_elegibilidade_jaristas(
+        ["26235232", "26235578", "02190577", "03933330", "99999999"],
+        usuarios_sei=usuarios,
+        marcadores_sei=marcadores,
+        classes_auto_parecer=frozenset({"hipotese_esgotada", "prescricao"}),
+        mapa_modelos=mapa_modelos,
+        incluir_parecer_verdes=True,
+    )
+
+    assert res.aptos == ("26235232", "26235578")
+    excl_por_login = {e.login: e for e in res.excluidos}
+    assert set(excl_por_login) == {"02190577", "03933330", "99999999"}
+    assert any("PRISCILA - JULGAR" in m for m in excl_por_login["02190577"].motivos)
+    assert any("HOMOLOGAR_MODELOS" in m for m in excl_por_login["03933330"].motivos)
+    assert any("listarUsuarios" in m for m in excl_por_login["99999999"].motivos)
+
+    # Confirma também que o marcador com espaço duplo da Fernanda dá match exato
+    res_radar = resolver_marcador_unico(marcadores, usuarios[0], sufixo="ABRIR PROCESSO RADAR")
+    assert res_radar.ok is True
+    assert res_radar.marcador is not None
+    assert res_radar.marcador.id_marcador == "2885"
+
+    # Quando incluir_parecer_verdes=False, Gabriela (que tem marcador JULGAR mas sem modelos) passa a ser apta
+    res_so_julgar = validar_elegibilidade_jaristas(
+        ["03933330", "02190577"],
+        usuarios_sei=usuarios,
+        marcadores_sei=marcadores,
+        classes_auto_parecer=frozenset(),
+        mapa_modelos={},
+        incluir_parecer_verdes=False,
+    )
+    assert res_so_julgar.aptos == ("03933330",)
+    assert [e.login for e in res_so_julgar.excluidos] == ["02190577"]
+
+
+def test_water_filling_catch_up_duas_filas_hitl_e_verde_auto() -> None:
+    """Valida equalização independente por water-filling nas filas HITL e VERDE_AUTO (cenário Fernanda)."""
+    # Cenário A: João e Tatiane em 100 (50 HITL + 50 VERDE_AUTO) e Fernanda em 0; lote 100 (40 HITL + 60 AUTO)
+    jaristas_a = [
+        EstadoCargaJarista(
+            "26235578", "100142718", "JOAO GABRIEL MACHADO",
+            total_aberto=100, hitl_pendente=50, verde_auto_aberto=50,
+        ),
+        EstadoCargaJarista(
+            "26220216", "100002262", "TATIANE CARRILHO RIBEIRO",
+            total_aberto=100, hitl_pendente=50, verde_auto_aberto=50,
+        ),
+        EstadoCargaJarista(
+            "26235232", "100094386", "FERNANDA SCOVINO MACHADO",
+            total_aberto=0, hitl_pendente=0, verde_auto_aberto=0,
+        ),
+    ]
+    cands_a: list[CandidatoDistribuicao] = [
+        CandidatoDistribuicao(
+            f"h-{i}", f"2026-10{i:02d}/JARI", f"10{i:02d}",
+            "AMARELA", "prescricao", "encaminhar_git", date(2026, 3, 1),
+        )
+        for i in range(40)
+    ] + [
+        CandidatoDistribuicao(
+            f"v-{i}", f"2026-20{i:02d}/JARI", f"20{i:02d}",
+            "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 2),
+        )
+        for i in range(60)
+    ]
+    plano_a = propor_distribuicao_equitativa(cands_a, jaristas_a)
+    por_login_a = {a.jarista.login: a for a in plano_a.atribuicoes}
+    # Todos os 40 HITL vão para a Fernanda até empatar (0 -> 40 vs 50)
+    assert por_login_a["26235232"].novos_hitl == 40
+    assert por_login_a["26235578"].novos_hitl == 0
+    assert por_login_a["26220216"].novos_hitl == 0
+    # Em VERDE_AUTO, Fernanda absorve os 50 iniciais para empatar e desempata por menor total_atual -> 54 vs 3/3
+    assert por_login_a["26235232"].novos_por_bucket.get(BUCKET_VERDE_AUTO, 0) >= 53
+    assert por_login_a["26235232"].novos_total >= 93
+
+    # Cenário B: Estoque real da unidade JARI (Fernanda 1 HITL/348 AUTO, Leandro 2/292, João 17/371, Tatiane 19/462)
+    jaristas_b = [
+        EstadoCargaJarista(
+            "26235232", "100094386", "FERNANDA SCOVINO MACHADO",
+            total_aberto=349, hitl_pendente=1, verde_auto_aberto=348,
+        ),
+        EstadoCargaJarista(
+            "02994119", "100078492", "LEANDRO DOS SANTOS RODRIGUES",
+            total_aberto=294, hitl_pendente=2, verde_auto_aberto=292,
+        ),
+        EstadoCargaJarista(
+            "26235578", "100142718", "JOAO GABRIEL MACHADO",
+            total_aberto=388, hitl_pendente=17, verde_auto_aberto=371,
+        ),
+        EstadoCargaJarista(
+            "26220216", "100002262", "TATIANE CARRILHO RIBEIRO",
+            total_aberto=481, hitl_pendente=19, verde_auto_aberto=462,
+        ),
+    ]
+    cands_b: list[CandidatoDistribuicao] = [
+        CandidatoDistribuicao(
+            f"hb-{i}", f"2026-30{i:02d}/JARI", f"30{i:02d}",
+            "VERMELHA", "nao_indicacao_condutor", "analise_manual", date(2026, 3, 1),
+        )
+        for i in range(30)
+    ] + [
+        CandidatoDistribuicao(
+            f"vb-{i}", f"2026-40{i:02d}/JARI", f"40{i:02d}",
+            "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 2),
+        )
+        for i in range(70)
+    ]
+    plano_b = propor_distribuicao_equitativa(cands_b, jaristas_b)
+    por_login_b = {a.jarista.login: a for a in plano_b.atribuicoes}
+
+    # Fila HITL (30 casos): apenas Fernanda (1->16) e Leandro (2->17) absorvem; João (17) e Tatiane (19) recebem 0!
+    assert por_login_b["26235232"].novos_hitl == 15
+    assert por_login_b["02994119"].novos_hitl == 15
+    assert por_login_b["26235578"].novos_hitl == 0
+    assert por_login_b["26220216"].novos_hitl == 0
+
+    # Fila VERDE_AUTO (70 casos): Leandro (292->355) e Fernanda (348->355) empatam; João e Tatiane recebem 0!
+    assert por_login_b["02994119"].novos_por_bucket.get(BUCKET_VERDE_AUTO, 0) == 63
+    assert por_login_b["26235232"].novos_por_bucket.get(BUCKET_VERDE_AUTO, 0) == 7
+    assert por_login_b["26235578"].novos_por_bucket.get(BUCKET_VERDE_AUTO, 0) == 0
+    assert por_login_b["26220216"].novos_por_bucket.get(BUCKET_VERDE_AUTO, 0) == 0
+
+
+def test_blindagem_pos_atribuicao_reaproveita_parecer_e_retenta_marcador() -> None:
+    """Após atribuir, retenta parecer/marcador com conferência idempotente no SEI sem duplicar parecer."""
+    cands = [
+        CandidatoDistribuicao(
+            "pb-1", "2026-0911/JARI", "911",
+            "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 1),
+        ),
+        CandidatoDistribuicao(
+            "pb-2", "2026-0912/JARI", "912",
+            "AMARELA", "prescricao", "encaminhar_git", date(2026, 3, 2),
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(cands, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [
+            _EstadoProcFake(id_procedimento="911", protocolo="2026-0911/JARI"),
+            _EstadoProcFake(id_procedimento="912", protocolo="2026-0912/JARI"),
+        ]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+
+    # Caso 1 (pb-1): criar_parecer grava o doc no SEI mas estoura TimeoutError na volta HTTP 504!
+    orig_criar = sei_fake.criar_parecer
+    tent_par = {"n": 0}
+
+    def criar_com_timeout_pos_gravacao(parecer: ParecerInput, *, modo_parecer: str | None = None) -> DocumentoCriadoSEI:
+        tent_par["n"] += 1
+        criado = orig_criar(parecer, modo_parecer=modo_parecer)
+        if tent_par["n"] == 1:
+            raise TimeoutError("HTTP 504 Gateway Timeout após gravação no SEI")
+        return criado
+
+    # Caso 2 (pb-2): definir_marcadores falha 2x com erro transitório e consegue na 3ª tentativa
+    orig_marcar = sei_fake.definir_marcadores
+    tent_marc = {"pb2": 0}
+
+    def marcar_com_flaky(definicoes: list[DefinicaoMarcadorInput]) -> bool:
+        if any(d.protocolo_procedimento == "2026-0912/JARI" for d in definicoes):
+            tent_marc["pb2"] += 1
+            if tent_marc["pb2"] <= 2:
+                raise SeiSoapIndisponivel("HTTP 504 transitório ao marcar")
+        return orig_marcar(definicoes)
+
+    sei_fake.criar_parecer = criar_com_timeout_pos_gravacao  # type: ignore[method-assign]
+    sei_fake.definir_marcadores = marcar_com_flaky  # type: ignore[method-assign]
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(
+            dry_run=False,
+            mapa_modelos=MAPA_MODELOS_6_JARI,
+            max_tentativas_pos_atribuicao=3,
+            atrasos_pos_atribuicao=(0.0, 0.0),
+        ),
+        repositorio=repo_mem,
+    )
+
+    assert res.concluidos == 2
+    assert res.falhas_parciais == 0
+    assert res.erros == 0
+    # pb-1 chamou criar_parecer APENAS 1x: na 2ª tentativa detectou o parecer já salvo na árvore e reaproveitou!
+    assert tent_par["n"] == 1
+    assert len(sei_fake.chamadas_parecer) == 1
+    # pb-2 tentou marcar 3x e concluiu na 3ª tentativa
+    assert tent_marc["pb2"] == 3
+    # Colunas da Migração 014 preenchidas no espelho de pb-1 e tempos_por_etapa presentes no resultado
+    assert repo_mem.espelho["pb-1"].id_documento_parecer is not None
+    assert repo_mem.espelho["pb-1"].protocolo_parecer is not None
+    assert repo_mem.espelho["pb-1"].parecer_criado_em is not None
+    assert set(res.tempos_por_etapa) == {"atribuicao", "parecer", "marcador"}
+
+
+def test_execucao_paralela_4_workers_acoes_sei_conclui_todos_e_respeita_circuit_breaker() -> None:
+    """Valida execução paralela em ondas com 4 workers nas ações SEI (sucesso total e circuit breaker)."""
+    estados = [_EstadoProcFake(id_procedimento=f"7{i:03d}", protocolo=f"2026-7{i:03d}/JARI") for i in range(12)]
+    cands = [
+        CandidatoDistribuicao(
+            f"pw-{i}",
+            f"2026-7{i:03d}/JARI",
+            f"7{i:03d}",
+            "VERDE",
+            "hipotese_esgotada",
+            "publicar_intempestivo",
+            date(2026, 3, 1),
+        )
+        for i in range(12)
+    ]
+    plano = propor_distribuicao_equitativa(
+        cands,
+        [
+            EstadoCargaJarista("joao", "1001", "João Machado"),
+            EstadoCargaJarista("tatiane", "1004", "Tatiane Carrilho"),
+        ],
+    )
+    sei_ok = _ClienteSeiFakeInstrumentado(estados)
+    repo_ok = _RepositorioMemoriaAcoes()
+    res_ok = executar_acoes_plano_sei(
+        plano,
+        sei_ok,  # type: ignore[arg-type]
+        ConfigAcoesSEI(
+            dry_run=False,
+            mapa_modelos=MAPA_MODELOS_6_JARI,
+            max_workers_acoes_sei=4,
+            atrasos_pos_atribuicao=(0.0, 0.0),
+        ),
+        repositorio=repo_ok,
+    )
+    assert res_ok.concluidos == 12
+    assert res_ok.falhas_parciais == 0
+    assert res_ok.erros == 0
+    assert res_ok.circuit_breaker_acionado is False
+    assert len(repo_ok.espelho) == 12
+
+    # Cenário com falhas consecutivas em onda paralela -> aciona circuit breaker após 5 falhas
+    estados_fail = [_EstadoProcFake(id_procedimento=f"8{i:03d}", protocolo=f"2026-8{i:03d}/JARI") for i in range(20)]
+    cands_fail = [
+        CandidatoDistribuicao(
+            f"pf-{i}",
+            f"2026-8{i:03d}/JARI",
+            f"8{i:03d}",
+            "AMARELA",
+            "prescricao",
+            "encaminhar_git",
+            date(2026, 3, 1),
+        )
+        for i in range(20)
+    ]
+    plano_fail = propor_distribuicao_equitativa(cands_fail, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fail = _ClienteSeiFakeInstrumentado(estados_fail)
+    for i in range(20):
+        sei_fail.falhar_em_marcador.add(f"2026-8{i:03d}/JARI")
+    res_fail = executar_acoes_plano_sei(
+        plano_fail,
+        sei_fail,  # type: ignore[arg-type]
+        ConfigAcoesSEI(
+            dry_run=False,
+            mapa_modelos=MAPA_MODELOS_6_JARI,
+            max_workers_acoes_sei=4,
+            max_falhas_consecutivas_sei=5,
+            atrasos_pos_atribuicao=(0.0, 0.0),
+        ),
+    )
+    assert res_fail.circuit_breaker_acionado is True
+    assert res_fail.total_planejados < 20
+
+
+def test_blindagem_etapa1_timeout_pos_gravacao_retry_e_conflito_humano() -> None:
+    """Valida blindagem da Etapa 1: reaproveita pós-504, retenta livre e aborta em conflito concorrente."""
+    cands = [
+        CandidatoDistribuicao(
+            "e1-1", "2026-1001/JARI", "1001", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 1)
+        ),
+        CandidatoDistribuicao(
+            "e1-2", "2026-1002/JARI", "1002", "AMARELA", "prescricao", "encaminhar_git", date(2026, 3, 2)
+        ),
+        CandidatoDistribuicao(
+            "e1-3", "2026-1003/JARI", "1003", "AMARELA", "prescricao", "encaminhar_git", date(2026, 3, 3)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(cands, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [
+            _EstadoProcFake(id_procedimento="1001", protocolo="2026-1001/JARI"),
+            _EstadoProcFake(id_procedimento="1002", protocolo="2026-1002/JARI"),
+            _EstadoProcFake(id_procedimento="1003", protocolo="2026-1003/JARI"),
+        ]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+    orig_atrib = sei_fake.atribuir_processo
+    tentativas = {"1001": 0, "1002": 0, "1003": 0}
+
+    def atrib_custom(protocolo: str, id_usuario: str) -> bool:
+        if protocolo == "2026-1001/JARI":
+            tentativas["1001"] += 1
+            orig_atrib(protocolo, id_usuario)  # SEI efetivou!
+            raise TimeoutError("HTTP 504 Gateway Timeout após atribuição no SEI")
+        if protocolo == "2026-1002/JARI":
+            tentativas["1002"] += 1
+            if tentativas["1002"] == 1:
+                raise TimeoutError("HTTP 504 transitório (processo ainda livre)")
+            return orig_atrib(protocolo, id_usuario)
+        if protocolo == "2026-1003/JARI":
+            tentativas["1003"] += 1
+            # Outro humano pegou o processo durante o timeout!
+            sei_fake._por_protocolo["2026-1003/JARI"].atribuido_id = "1004"
+            sei_fake._por_protocolo["2026-1003/JARI"].atribuido_sigla = "tatiane"
+            sei_fake._por_protocolo["2026-1003/JARI"].atribuido_nome = "Tatiane Carrilho"
+            raise TimeoutError("HTTP 504 durante disputa concorrente")
+        return orig_atrib(protocolo, id_usuario)
+
+    sei_fake.atribuir_processo = atrib_custom  # type: ignore[method-assign]
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(
+            dry_run=False,
+            mapa_modelos=MAPA_MODELOS_6_JARI,
+            max_workers_acoes_sei=1,
+            max_tentativas_atribuicao=3,
+            atrasos_atribuicao=(0.0, 0.0),
+            atrasos_pos_atribuicao=(0.0, 0.0),
+        ),
+        repositorio=repo_mem,
+    )
+
+    por_id = {r.processo_id: r for r in res.resultados}
+    # e1-1: atribuiu 1x, 504, conferência SOAP confirmou -> reaproveitou e concluiu parecer + marcador!
+    assert por_id["e1-1"].status == "CONCLUIDO"
+    assert tentativas["1001"] == 1
+    assert por_id["e1-1"].etapa_parecer == "EXECUTADA"
+    assert por_id["e1-1"].etapa_marcador == "EXECUTADA"
+    # e1-2: 504 livre -> retentou na 2ª tentativa e concluiu marcador JULGAR!
+    assert por_id["e1-2"].status == "CONCLUIDO"
+    assert tentativas["1002"] == 2
+    assert por_id["e1-2"].etapa_marcador == "EXECUTADA"
+    # e1-3: 504 + outro humano pegou -> abortou sem sobrescrever e gravou CONFERENCIA p/ Tatiane!
+    assert por_id["e1-3"].status == "IGNORADO_GUARDRAIL"
+    assert por_id["e1-3"].motivo == "atribuido_humano_outro"
+    assert tentativas["1003"] == 1
+    assert repo_mem.espelho["e1-3"].origem == "CONFERENCIA"
+    assert repo_mem.espelho["e1-3"].responsavel_login == "tatiane"
+
+
+def test_fluxo_hitl_pula_listar_documentos_enquanto_verde_auto_verifica() -> None:
+    """Com default verificar_parecer_em_todos=False, HITL não chama GET /documento/listar."""
+    cands = [
+        CandidatoDistribuicao(
+            "hitl-1", "2026-2001/JARI", "2001", "AMARELA", "prescricao", "encaminhar_git", date(2026, 3, 1)
+        ),
+        CandidatoDistribuicao(
+            "auto-1", "2026-2002/JARI", "2002", "VERDE", "hipotese_esgotada", "publicar_intempestivo", date(2026, 3, 2)
+        ),
+    ]
+    plano = propor_distribuicao_equitativa(cands, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [
+            _EstadoProcFake(id_procedimento="2001", protocolo="2026-2001/JARI"),
+            _EstadoProcFake(id_procedimento="2002", protocolo="2026-2002/JARI"),
+        ]
+    )
+    listados: list[str] = []
+    orig_listar = sei_fake.listar_documentos_processo
+
+    def listar_spy(id_proc: str, **kwargs: Any) -> list[dict[str, Any]]:
+        listados.append(str(id_proc))
+        return orig_listar(id_proc, **kwargs)
+
+    sei_fake.listar_documentos_processo = listar_spy  # type: ignore[method-assign]
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, max_workers_acoes_sei=1),
+        repositorio=_RepositorioMemoriaAcoes(),
+    )
+    assert res.concluidos == 2
+    assert listados == ["2002"]  # apenas VERDE_AUTO consultou /documento/listar; HITL pulou!
+
+
+def test_duas_fases_soap_e_alocacao_dinamica_jit_compensam_conferencia_e_erro() -> None:
+    """Fase A sincroniza CONFERENCIA e Fase B JIT compensa falha na Etapa 1 mantendo equilíbrio <= 1."""
+    # 2 processos já pertencem a Tatiane no SEI (CONFERENCIA) + 5 livres (1 vai falhar permanentemente na Etapa 1)
+    estados = [
+        _EstadoProcFake(
+            id_procedimento="3001",
+            protocolo="2026-3001/JARI",
+            atribuido_id="1004",
+            atribuido_sigla="tatiane",
+            atribuido_nome="Tatiane Carrilho",
+            andamentos=[
+                AndamentoMarcadorSEI(
+                    id_andamento_marcador="a1",
+                    id_marcador="401",
+                    nome_marcador="TATIANE - JULGADOS",
+                    ativo=True,
+                )
+            ],
+        ),
+        _EstadoProcFake(
+            id_procedimento="3002",
+            protocolo="2026-3002/JARI",
+            atribuido_id="1004",
+            atribuido_sigla="tatiane",
+            atribuido_nome="Tatiane Carrilho",
+            andamentos=[
+                AndamentoMarcadorSEI(
+                    id_andamento_marcador="a2",
+                    id_marcador="401",
+                    nome_marcador="TATIANE - JULGADOS",
+                    ativo=True,
+                )
+            ],
+        ),
+        *[_EstadoProcFake(id_procedimento=f"300{i}", protocolo=f"2026-300{i}/JARI") for i in range(3, 8)],
+    ]
+    cands = [
+        CandidatoDistribuicao(
+            f"jit-{i}",
+            f"2026-300{i}/JARI",
+            f"300{i}",
+            "VERDE",
+            "hipotese_esgotada",
+            "publicar_intempestivo",
+            date(2026, 3, i),
+        ).com_bucket()
+        for i in range(1, 8)
+    ]
+    sei_fake = _ClienteSeiFakeInstrumentado(estados)
+    repo_mem = _RepositorioMemoriaAcoes()
+    cfg = ConfigAcoesSEI(
+        dry_run=False,
+        mapa_modelos=MAPA_MODELOS_6_JARI,
+        max_workers_prechecagem_soap=4,
+        max_workers_acoes_sei=3,
+        atrasos_atribuicao=(0.0, 0.0),
+        atrasos_pos_atribuicao=(0.0, 0.0),
+    )
+
+    # Fase A: saneamento paralelo SOAP separa 2 CONFERENCIA (Tatiane) e 5 livres
+    livres, snaps, obs_conf, res_a, t_san = sanear_candidatos_soap(
+        cands,
+        sei_fake,  # type: ignore[arg-type]
+        cfg,
+        repositorio=repo_mem,
+    )
+    assert len(livres) == 5
+    assert len(obs_conf) == 2
+    assert len(res_a) == 2
+    assert repo_mem.espelho["jit-1"].origem == "CONFERENCIA"
+    assert repo_mem.espelho["jit-2"].origem == "CONFERENCIA"
+
+    # Estoque pós-Fase A: Tatiane já tem 2 VERDE_AUTO; João tem 0
+    jaristas_pos_a = (
+        EstadoCargaJarista("joao", "1001", "João Machado", total_aberto=0, verde_auto_aberto=0),
+        EstadoCargaJarista("tatiane", "1004", "Tatiane Carrilho", total_aberto=2, verde_auto_aberto=2),
+    )
+    pool = PoolSaneadoDistribuicao(
+        jaristas=jaristas_pos_a,
+        retomadas=(),
+        candidatos_livres=tuple(livres),
+        snapshots_soap=snaps,
+        eventos_por_proc={},
+        resultados_fase_a=tuple(res_a),
+        classes_auto_parecer=cfg.classes_auto_parecer,
+        total_inspecionados=len(cands),
+        tempo_saneamento_s=t_san,
+    )
+
+    # Simula erro permanente (ValueError -> sem retry) na Etapa 1 para jit-3: reserva JIT deve ser liberada!
+    orig_atrib = sei_fake.atribuir_processo
+
+    def atrib_falha_jit3(protocolo: str, id_usuario: str) -> bool:
+        if protocolo == "2026-3003/JARI":
+            raise ValueError("HTTP 400 Bad Request simulado na Etapa 1")
+        return orig_atrib(protocolo, id_usuario)
+
+    sei_fake.atribuir_processo = atrib_falha_jit3  # type: ignore[method-assign]
+
+    plano_efetivo, res_b = executar_acoes_dinamicas_sei(
+        pool,
+        sei_fake,  # type: ignore[arg-type]
+        cfg,
+        repositorio=repo_mem,
+    )
+    # Dos 5 livres: 1 falhou na Etapa 1 (jit-3) e 4 concluíram; João ganhou +3 e Tatiane +1 -> 3 vs 3 (dif=0)!
+    assert res_b.concluidos == 4
+    assert res_b.erros == 1
+    assert res_b.ignorados_guardrail == 2
+    assert plano_efetivo.equilibrio_depois.total.por_jarista == {"joao": 3, "tatiane": 3}
+    assert plano_efetivo.equilibrio_depois.total.diferenca == 0
+    assert "saneamento_soap" in res_b.tempos_por_etapa

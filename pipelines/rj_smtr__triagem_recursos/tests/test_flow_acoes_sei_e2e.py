@@ -38,33 +38,32 @@ from pipelines.rj_smtr__triagem_recursos.tasks import (
 )
 
 MAPA_MODELOS_MOCK: dict[str, Any] = {
+    "fernanda": {
+        "publicar_intempestivo": "0306316",
+        "encaminhar_git": {"prescricao": "0306369", "padrao": "0306096"},
+        "abrir_processo_citran": "0306424",
+        "abrir_processo": "0306476",
+    },
     "joao": {
         "publicar_intempestivo": "0304913",
         "encaminhar_git": {"prescricao": "0304742", "padrao": "0305050"},
+        "abrir_processo_citran": "0304353",
+        "abrir_processo": "0304197",
     },
     "leandro": {
-        "publicar_intempestivo": "0305101",
-        "encaminhar_git": {"prescricao": "0305102", "padrao": "0305103"},
-    },
-    "priscila": {
-        "publicar_intempestivo": "0305201",
-        "encaminhar_git": {"prescricao": "0305202", "padrao": "0305203"},
+        "publicar_intempestivo": "0135601",
+        "encaminhar_git": {"prescricao": "3037983", "padrao": "2122936"},
+        "abrir_processo": "0178600",
     },
     "tatiane": {
-        "publicar_intempestivo": "0307100",
-        "encaminhar_git": {"prescricao": "0307161", "padrao": "0307162"},
-    },
-    "jair": {
-        "publicar_intempestivo": "0304976",
-        "encaminhar_git": {"prescricao": "0304977", "padrao": "0304978"},
-    },
-    "carlos": {
-        "publicar_intempestivo": "0308001",
-        "encaminhar_git": {"prescricao": "0308002", "padrao": "0308003"},
+        "publicar_intempestivo": "0307182",
+        "encaminhar_git": {"prescricao": "0307161", "padrao": "0307277"},
+        "abrir_processo_citran": "0306985",
+        "abrir_processo": "0306534",
     },
 }
 
-SEIS_JARISTAS = ("joao", "leandro", "priscila", "tatiane", "jair", "carlos")
+QUATRO_JARISTAS = ("26235232", "26235578", "02994119", "26220216")
 
 
 def _trocar_nome_banco(db_url: str, novo_banco: str) -> str:
@@ -105,12 +104,12 @@ def pg_temp_e2e(prefect_harness: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
             a_partir_de=1,
             ambiente="dev",
         )
-        # Registra exatamente os 6 jaristas ativos da JARI (desativando matrícula seed 26220216 para o teste)
+        # Registra exatamente os 4 jaristas ativos da JARI (Fernanda, João, Leandro, Tatiane)
         conn_seed = psycopg2.connect(test_url)
         try:
             with conn_seed, conn_seed.cursor() as cur:
                 cur.execute("UPDATE public.papeis SET ativo = FALSE WHERE papel = 'JARISTA';")
-                for login in SEIS_JARISTAS:
+                for login in QUATRO_JARISTAS:
                     cur.execute(
                         """
                         INSERT INTO public.papeis (usuario_sei, papel, ativo)
@@ -376,8 +375,8 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
         assert dist["pareceres_inseridos"] == 3
         assert dist["marcadores_aplicados"] == 6
         assert dist["processos_pulados_guardrail"] == 0
-        # Cada um dos 6 jaristas recebeu exatamente 1 processo
-        assert all(v["novos_total"] == 1 for v in dist["volume_por_jarista"].values())
+        # Os 6 processos foram distribuídos equilibradamente entre os 4 jaristas ativos (diff <= 1)
+        assert sorted(v["novos_total"] for v in dist["volume_por_jarista"].values()) == [1, 1, 2, 2]
 
         # Confirma estado no mock SEI e no PostgreSQL (Looker view + eventos)
         pareceres_por_proc_r1 = {
@@ -405,14 +404,14 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
         finally:
             conn.close()
 
-        assert linhas_looker["10001"][0] == "ENVIADO_PARA_ASSINATURA"
+        assert linhas_looker["10001"][0] == "PARECER_CRIADO"
         assert linhas_looker["10001"][1].endswith(" - JULGADOS")
         assert linhas_looker["10001"][2] == "ESCRITA_PIPELINE"
         assert linhas_looker["10001"][3] is True
         assert linhas_looker["10001"][4] is not None
         assert linhas_looker["10001"][5] == "2110001"
 
-        assert linhas_looker["10002"][0] == "ENVIADO_PARA_ASSINATURA"
+        assert linhas_looker["10002"][0] == "PARECER_CRIADO"
         assert linhas_looker["10002"][1].endswith(" - GIT - PRESCRIÇÃO")
         assert linhas_looker["10002"][3] is True
 
@@ -795,6 +794,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
         monkeypatch.setattr(cliente, "atribuir_processo", atribuir_spy)
         monkeypatch.setattr(cliente, "criar_parecer", parecer_spy)
         monkeypatch.setattr(cliente, "definir_marcadores", marcador_spy)
+        monkeypatch.setattr("pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei.time.sleep", lambda _s: None)
 
         # Rodada 1: 10001 falha na Etapa 3 (após atribuir e inserir Parecer); 10002 conclui
         sumario_r1 = rj_smtr__triagem_recursos(
@@ -812,16 +812,18 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
 
         assert sumario_r1["distribuicao_sei"]["concluidos"] == 1
         assert sumario_r1["distribuicao_sei"]["falhas_parciais"] == 1
+        assert sumario_r1.get("execucao_pipeline_id") is not None
+        assert {"download", "ia", "atribuicao", "parecer", "marcador"} <= set(sumario_r1.get("tempos_por_etapa") or {})
         # Valida cache intra-run de documentos para os 2 VERDE_AUTO recém-triados na mesma execução
         assert sumario_r1["telemetria_sei_cache"]["documentos_processo"]["hits"] >= 2
 
-        # Descobre o relator original atribuído a 10001 e valida estado intermediário no banco
+        # Descobre o relator original atribuído a 10001 e valida estado intermediário (014: PARECER_CRIADO no espelho)
         conn = psycopg2.connect(pg_temp_e2e)
         try:
             with conn, conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT ce.responsavel_login, ce.marcador_id, cs.status
+                    SELECT ce.responsavel_login, ce.marcador_id, cs.status, ce.id_documento_parecer
                     FROM public.processos_administrativos pa
                     JOIN caixa.caixa_espelho ce ON ce.processo_id = pa.processo_id
                     JOIN caixa.caixa_status cs ON cs.processo_id = pa.processo_id
@@ -832,7 +834,8 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 assert row_r1 is not None
                 relator_original = str(row_r1[0])
                 assert row_r1[1] is None
-                assert row_r1[2] == "AGUARDANDO_JARISTA"
+                assert row_r1[2] == "PARECER_CRIADO"
+                assert row_r1[3] is not None
 
                 # Infla artificialmente a carga do relator_original para provar que a retomada
                 # NÃO redistribui para outro jarista menos carregado
@@ -898,7 +901,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 row_r2 = cur.fetchone()
                 assert row_r2 is not None
                 assert str(row_r2[0]) == relator_original
-                assert row_r2[1] == "ENVIADO_PARA_ASSINATURA"
+                assert row_r2[1] == "PARECER_CRIADO"
                 assert str(row_r2[2]).endswith(" - JULGADOS")
                 assert row_r2[3] is True
         finally:
@@ -915,3 +918,227 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
             mapa_modelos=MAPA_MODELOS_MOCK,
         )
         assert sumario_r3["distribuicao_sei"]["total_alocados"] == 0
+
+
+def test_flow_e2e_catch_up_fernanda_fail_fast_priscila_blindagem_e_telemetria_014(  # noqa: PLR0915
+    pg_temp_e2e: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida E2E: exclusão fail-fast de Priscila, catch-up 100% para Fernanda, blindagem 504 e 014 no banco."""
+    _preparar_mock_6_processos_sem_atribuicao()
+
+    # Insere Priscila (02190577) como ativa em public.papeis para provar exclusão fail-fast pré-distribuição
+    # e semeia estoque prévio assimétrico em caixa.caixa_espelho (Fernanda=0 vs demais=4..6 em HITL e VERDE_AUTO)
+    conn = psycopg2.connect(pg_temp_e2e)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.papeis (usuario_sei, papel, ativo)
+                VALUES ('02190577', 'JARISTA', TRUE)
+                ON CONFLICT (usuario_sei, papel) DO UPDATE SET ativo = TRUE;
+                """
+            )
+            estoques_previos = [
+                ("26235578", "100142718", "JOAO GABRIEL MACHADO", "JOAO", 6, 6),
+                ("26220216", "100002262", "TATIANE CARRILHO RIBEIRO", "TATIANE", 6, 6),
+                ("02994119", "100078492", "LEANDRO DOS SANTOS RODRIGUES", "LEANDRO", 4, 4),
+            ]
+            seq_hist = 70000
+            for login, uid, nome, pref, qtd_hitl, qtd_auto in estoques_previos:
+                for _ in range(qtd_hitl):
+                    seq_hist += 1
+                    pid_h = str(uuid.uuid4())
+                    cur.execute(
+                        """
+                        INSERT INTO public.processos_administrativos (
+                            processo_id, numero_processo_sei, id_procedimento_sei, origem_lote
+                        ) VALUES (%s, %s, %s, 'MENSAL');
+                        """,
+                        (pid_h, f"2026-{seq_hist}/HIST", str(seq_hist)),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO caixa.caixa_espelho (
+                            processo_id, id_procedimento_sei, na_caixa, responsavel_id,
+                            responsavel_login, responsavel_nome, marcador_nome, observado_em, origem
+                        ) VALUES (%s, %s, TRUE, %s, %s, %s, %s, CURRENT_TIMESTAMP, 'SYNC');
+                        """,
+                        (pid_h, str(seq_hist), uid, login, nome, f"{pref} - JULGAR"),
+                    )
+                for _ in range(qtd_auto):
+                    seq_hist += 1
+                    pid_a = str(uuid.uuid4())
+                    cur.execute(
+                        """
+                        INSERT INTO public.processos_administrativos (
+                            processo_id, numero_processo_sei, id_procedimento_sei, origem_lote
+                        ) VALUES (%s, %s, %s, 'MENSAL');
+                        """,
+                        (pid_a, f"2026-{seq_hist}/HIST", str(seq_hist)),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO caixa.caixa_espelho (
+                            processo_id, id_procedimento_sei, na_caixa, responsavel_id,
+                            responsavel_login, responsavel_nome, marcador_nome, observado_em, origem
+                        ) VALUES (%s, %s, TRUE, %s, %s, %s, %s, CURRENT_TIMESTAMP, 'SYNC');
+                        """,
+                        (pid_a, str(seq_hist), uid, login, nome, f"{pref} - JULGADOS"),
+                    )
+
+            # Insere lote misto elegível (3 VERDE_AUTO + 3 HITL) pronto para distribuir
+            lote_misto = [
+                ("10001", "2026-00001/JARI", "VERDE", "hipotese_esgotada", "publicar_intempestivo"),
+                ("10002", "2026-00002/JARI", "VERDE", "prescricao", "encaminhar_git"),
+                ("10003", "2026-00003/JARI", "VERDE", "hipotese_esgotada", "publicar_intempestivo"),
+                ("10004", "2026-00004/JARI", "VERDE", "citran", "abrir_processo_citran"),
+                ("10005", "2026-00005/JARI", "AMARELA", "prescricao", "encaminhar_git"),
+                ("10006", "2026-00006/JARI", "VERMELHA", "nao_indicacao_condutor", "analise_manual"),
+            ]
+            for idx, (id_sei, num_sei, faixa, classe, enc) in enumerate(lote_misto, start=1):
+                pid = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO public.processos_administrativos (
+                        processo_id, numero_processo_sei, id_procedimento_sei,
+                        id_documento_sei, protocolo_documento_sei, numero_auto_infracao,
+                        data_autuacao, origem_lote
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'MENSAL');
+                    """,
+                    (pid, num_sei, id_sei, f"doc_{id_sei}", f"21{id_sei}", f"AI{idx:04d}", date(2026, 3, idx)),
+                )
+                cur.execute(
+                    "INSERT INTO public.fila_trabalho (processo_id, status) VALUES (%s, 'CONCLUIDO_IA');",
+                    (pid,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.predicoes_pipeline (
+                        processo_id, modelo_llm, versao_prompt, id_documento_sei,
+                        n1_classe_predita, n1_encaminhamento, n1_cot_justificativa,
+                        n1_lauda_evidencia, n1_frase_citada, n1_tipo_citacao,
+                        feat_fuzz_ratio, feat_token_containment, feat_exact_match,
+                        feat_adversarial_density, feat_sim_centroid_pred, feat_mahalanobis_dist,
+                        feat_is_manuscrito, feat_tesseract_mean_conf,
+                        probabilidade_calibrada_n1, conjunto_conformal, tamanho_conjunto_conformal,
+                        estagio2_executado, probabilidade_final, rota_execucao, faixa_operacional,
+                        tempo_execucao_s, custo_estimado_usd
+                    ) VALUES (
+                        %s, 'vertex/gemini-3.7-flash', 'v4_baseline', %s,
+                        %s, %s, 'Justificativa E2E', 1, 'Frase', 'FATO_DECLARADO',
+                        0.9, 0.9, 1.0, 0.05, 0.9, 1.1, 0.0, 0.95,
+                        0.95, ARRAY[%s], 1, FALSE, 0.95, 'N1_DIRETO', %s, 2.5, 0.001
+                    );
+                    """,
+                    (pid, f"doc_{id_sei}", classe, enc, classe, faixa),
+                )
+    finally:
+        conn.close()
+
+    with TestClient(mock_sei_server.app) as test_http:
+        cliente = _criar_cliente_hibrido_mock(test_http, pg_temp_e2e)
+        monkeypatch.setattr(
+            "pipelines.rj_smtr__triagem_recursos.flow._criar_cliente_sei_padrao",
+            lambda **_kwargs: cliente,
+        )
+        monkeypatch.setattr("pipelines.rj_smtr__triagem_recursos.helpers.acoes_sei.time.sleep", lambda _s: None)
+
+        # Injeta 1 timeout pós-gravação no parecer de 10001 e 1 timeout transitório no marcador de 10004
+        criar_orig = cliente.criar_parecer
+        marcar_orig = cliente.definir_marcadores
+        contagem = {"parecer_10001": 0, "marcador_10004": 0}
+
+        def criar_com_flaky(parecer: Any, *args: Any, **kwargs: Any) -> Any:
+            criado = criar_orig(parecer, *args, **kwargs)
+            if str(getattr(parecer, "id_procedimento", "")) == "10001":
+                contagem["parecer_10001"] += 1
+                if contagem["parecer_10001"] == 1:
+                    raise TimeoutError("HTTP 504 simulado pós-criação de parecer")
+            return criado
+
+        def marcar_com_flaky(definicoes: Any, *args: Any, **kwargs: Any) -> bool:
+            if any(getattr(d, "protocolo_procedimento", "") == "2026-00004/JARI" for d in definicoes):
+                contagem["marcador_10004"] += 1
+                if contagem["marcador_10004"] == 1:
+                    raise TimeoutError("HTTP 504 simulado na 1ª tentativa de marcador")
+            return marcar_orig(definicoes, *args, **kwargs)
+
+        monkeypatch.setattr(cliente, "criar_parecer", criar_com_flaky)
+        monkeypatch.setattr(cliente, "definir_marcadores", marcar_com_flaky)
+
+        sumario = rj_smtr__triagem_recursos(
+            is_local=True,
+            apenas_distribuicao=True,
+            limite_lote=6,
+            aplicar_acoes_sei=True,
+            dry_run_acoes_sei=False,
+            incluir_parecer_verdes=True,
+            mapa_modelos=MAPA_MODELOS_MOCK,
+            max_rps_soap=100.0,
+        )
+
+        dist = sumario["distribuicao_sei"]
+        assert dist["concluidos"] == 6
+        assert dist["falhas_parciais"] == 0
+        assert dist["erros"] == 0
+        # 1. Fail-fast: Priscila (02190577) foi excluída antes da distribuição
+        assert "02190577" not in dist["volume_por_jarista"]
+        # 2. Catch-up: Fernanda (26235232) absorveu 100% do lote (3 HITL + 3 VERDE_AUTO) por estar em 0 vs 4..6!
+        assert dist["volume_por_jarista"]["26235232"]["novos_total"] == 6
+        assert dist["volume_por_jarista"]["26235232"]["novos_hitl"] == 3
+        for outro in ("26235578", "26220216", "02994119"):
+            assert dist["volume_por_jarista"][outro]["novos_total"] == 0
+        # 3. Blindagem: parecer 10001 criado 1x (reaproveitado após 504) e marcador 10004 concluído na 2ª tentativa
+        assert contagem["parecer_10001"] == 1
+        assert contagem["marcador_10004"] == 2
+        docs_10001 = [d for d in cliente.listar_documentos_processo("10001") if d["tipo"] == "Parecer"]
+        assert len(docs_10001) == 1
+
+    # 4. Migração 014 persistida integralmente em caixa.caixa_espelho e caixa.execucoes_pipeline
+    conn = psycopg2.connect(pg_temp_e2e)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT pa.id_procedimento_sei, ce.responsavel_login, ce.marcador_nome,
+                       ce.id_documento_parecer, ce.protocolo_parecer, ce.parecer_criado_em, v.status_caixa
+                FROM public.processos_administrativos pa
+                JOIN caixa.caixa_espelho ce ON ce.processo_id = pa.processo_id
+                JOIN caixa.vw_metricas_triagem_looker v ON v.processo_id = pa.processo_id
+                WHERE pa.id_procedimento_sei IN ('10001', '10002', '10003', '10004', '10005', '10006')
+                ORDER BY pa.id_procedimento_sei;
+                """
+            )
+            linhas = {r[0]: r[1:] for r in cur.fetchall()}
+            for pid_auto in ("10001", "10002", "10003"):
+                assert linhas[pid_auto][0] == "26235232"
+                assert linhas[pid_auto][1].startswith("FERNANDA - ")
+                assert linhas[pid_auto][2] is not None
+                assert linhas[pid_auto][3] is not None
+                assert linhas[pid_auto][4] is not None
+                assert linhas[pid_auto][5] == "PARECER_CRIADO"
+            for pid_hitl in ("10004", "10005", "10006"):
+                assert linhas[pid_hitl][0] == "26235232"
+                assert linhas[pid_hitl][1] == "FERNANDA - JULGAR"
+                assert linhas[pid_hitl][2] is None
+                assert linhas[pid_hitl][5] == "AGUARDANDO_JARISTA"
+
+            cur.execute(
+                """
+                SELECT estado, limite, processados, erros, tempos_por_etapa, concluido_em
+                FROM caixa.execucoes_pipeline
+                WHERE execucao_id = %s::uuid;
+                """,
+                (sumario["execucao_pipeline_id"],),
+            )
+            exec_row = cur.fetchone()
+            assert exec_row is not None
+            assert exec_row[0] == "CONCLUIDA"
+            assert exec_row[1] == 6
+            assert exec_row[2] == 6
+            assert exec_row[3] == 0
+            assert {"atribuicao", "parecer", "marcador"} <= set(exec_row[4])
+            assert exec_row[5] is not None
+    finally:
+        conn.close()
