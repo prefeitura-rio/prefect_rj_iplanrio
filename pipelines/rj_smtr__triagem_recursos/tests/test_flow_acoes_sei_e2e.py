@@ -405,14 +405,14 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
         finally:
             conn.close()
 
-        assert linhas_looker["10001"][0] == "ENVIADO_PARA_ASSINATURA"
+        assert linhas_looker["10001"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
         assert linhas_looker["10001"][1].endswith(" - JULGADOS")
         assert linhas_looker["10001"][2] == "ESCRITA_PIPELINE"
         assert linhas_looker["10001"][3] is True
         assert linhas_looker["10001"][4] is not None
         assert linhas_looker["10001"][5] == "2110001"
 
-        assert linhas_looker["10002"][0] == "ENVIADO_PARA_ASSINATURA"
+        assert linhas_looker["10002"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
         assert linhas_looker["10002"][1].endswith(" - GIT - PRESCRIÇÃO")
         assert linhas_looker["10002"][3] is True
 
@@ -832,7 +832,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 assert row_r1 is not None
                 relator_original = str(row_r1[0])
                 assert row_r1[1] is None
-                assert row_r1[2] == "AGUARDANDO_JARISTA"
+                assert row_r1[2] == "AGUARDANDO_ASSINATURA"  # parecer já no bloco, mesmo com o marcador pendente
 
                 # Infla artificialmente a carga do relator_original para provar que a retomada
                 # NÃO redistribui para outro jarista menos carregado
@@ -898,7 +898,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 row_r2 = cur.fetchone()
                 assert row_r2 is not None
                 assert str(row_r2[0]) == relator_original
-                assert row_r2[1] == "ENVIADO_PARA_ASSINATURA"
+                assert row_r2[1] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
                 assert str(row_r2[2]).endswith(" - JULGADOS")
                 assert row_r2[3] is True
         finally:

@@ -81,6 +81,7 @@ TABELA_CAIXA_SINCRONIZACOES = "caixa.sincronizacoes"
 TABELA_CAIXA_RESUMO = "caixa.caixa_resumo"
 VIEW_CAIXA_STATUS = "caixa.caixa_status"
 VIEW_METRICAS_LOOKER = "caixa.vw_metricas_triagem_looker"
+TABELA_EXECUCOES_PIPELINE = "caixa.execucoes_pipeline"
 
 ORIGENS_ESPELHO_VALIDAS: tuple[str, ...] = (
     "SYNC",
@@ -142,6 +143,13 @@ MAX_PAGINAS_PDF: int = int(obter_env("MAX_PAGINAS_PDF_SMART_WINDOW", "20") or "2
 MAX_WORKERS_PIPELINE: int = int(obter_env("MAX_WORKERS_PIPELINE", "10") or "10")
 MAX_DOWNLOADS_SEI_SIMULTANEOS: int = int(obter_env("MAX_DOWNLOADS_SEI_SIMULTANEOS", "4") or "4")
 MAX_RPS_SOAP_PADRAO: float = float(obter_env("SEI_SOAP_MAX_RPS", "2.0") or "2.0")
+# Etapa do bloco de assinatura (entre o parecer e o marcador). "false" volta ao fluxo antigo: parecer sem bloco.
+CRIAR_BLOCO_ASSINATURA: bool = (obter_env("CRIAR_BLOCO_ASSINATURA", "true") or "true").strip().lower() in (
+    "1",
+    "true",
+    "s",
+    "sim",
+)
 NIVEL_ACESSO_PARECER_PADRAO: str = (
     obter_env("HOMOLOGAR_NIVEL_ACESSO") or obter_env("NIVEL_ACESSO_PARECER") or "1"
 ).strip()

@@ -15,6 +15,8 @@ Implementa com paridade ao ``mcp-triagem-smtr``:
 from __future__ import annotations
 
 import json
+import threading
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -22,11 +24,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 import psycopg2
 
 from pipelines.rj_smtr__triagem_recursos.constants import (
     CLASSES_AUTO_PARECER_PADRAO,
+    CRIAR_BLOCO_ASSINATURA,
     HIPOTESE_LEGAL_PARECER_PADRAO,
     NIVEL_ACESSO_PARECER_PADRAO,
     obter_env,
@@ -34,7 +38,9 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
 from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     ObservacaoEspelho,
     consultar_eventos_acoes_sei,
+    registrar_bloco_espelho,
     registrar_evento_pipeline,
+    registrar_parecer_espelho,
     upsert_caixa_espelho,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.distribuicao import (
@@ -234,6 +240,8 @@ class ConfigAcoesSEI:
     processos_recem_triados: frozenset[str] = frozenset()
     max_workers_prechecagem_soap: int = 4
     max_falhas_consecutivas_sei: int = 5
+    # Etapa do bloco de assinatura (um bloco por jarista por rodada); False = parecer sem bloco
+    criar_bloco_assinatura: bool = CRIAR_BLOCO_ASSINATURA
 
 
 @dataclass(frozen=True)
@@ -264,6 +272,10 @@ class ResultadoAcaoProcesso:
     etapa_atribuicao: str = "NAO_EXECUTADA"
     etapa_parecer: str = "NAO_APLICAVEL"
     etapa_marcador: str = "NAO_EXECUTADA"
+    id_bloco_assinatura: str | None = None
+    etapa_bloco: str = "NAO_APLICAVEL"
+    # Segundos gastos nas escritas no SEI deste processo: {"atribuicao": s, "parecer": s, "bloco": s, "marcador": s}
+    tempos_s: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -301,6 +313,26 @@ class RepositorioAcoesSEI(Protocol):
 
     def upsert_espelho(self, observacoes: list[ObservacaoEspelho]) -> int:
         """Atualiza ``caixa.caixa_espelho`` de forma monotônica."""
+
+    def registrar_parecer_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_procedimento_sei: str,
+        id_documento_parecer: str,
+        protocolo_parecer: str | None,
+        criado_em: datetime,
+    ) -> bool:
+        """Grava o parecer criado nas colunas da migração 014 de ``caixa.caixa_espelho``."""
+
+    def registrar_bloco_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_documento_parecer: str,
+        id_bloco_assinatura: str,
+    ) -> bool:
+        """Grava o bloco de assinatura do parecer em ``caixa.caixa_espelho`` (migração 014)."""
 
 
 class RepositorioPostgresAcoesSEI:
@@ -353,6 +385,42 @@ class RepositorioPostgresAcoesSEI:
     def upsert_espelho(self, observacoes: list[ObservacaoEspelho]) -> int:
         """Atualiza espelho da caixa no PostgreSQL reutilizando a conexão do lote."""
         return upsert_caixa_espelho(self._db_url, observacoes, conn=self._obter_conn())
+
+    def registrar_parecer_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_procedimento_sei: str,
+        id_documento_parecer: str,
+        protocolo_parecer: str | None,
+        criado_em: datetime,
+    ) -> bool:
+        """Grava o parecer no espelho reutilizando a conexão do lote."""
+        return registrar_parecer_espelho(
+            self._db_url,
+            processo_id=processo_id,
+            id_procedimento_sei=id_procedimento_sei,
+            id_documento_parecer=id_documento_parecer,
+            protocolo_parecer=protocolo_parecer,
+            criado_em=criado_em,
+            conn=self._obter_conn(),
+        )
+
+    def registrar_bloco_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_documento_parecer: str,
+        id_bloco_assinatura: str,
+    ) -> bool:
+        """Grava o bloco no espelho reutilizando a conexão do lote."""
+        return registrar_bloco_espelho(
+            self._db_url,
+            processo_id=processo_id,
+            id_documento_parecer=id_documento_parecer,
+            id_bloco_assinatura=id_bloco_assinatura,
+            conn=self._obter_conn(),
+        )
 
 
 # ==============================================================================
@@ -705,6 +773,43 @@ def _extrair_parecer_checkpoint(estado_eventos: dict[str, Any]) -> tuple[str, st
     return None
 
 
+def _parecer_criado_em(estado_eventos: dict[str, Any], id_documento: str) -> datetime | None:
+    """Data do PRIMEIRO evento ``HOMOLOGADO`` que registrou este documento de parecer (os eventos vêm do mais novo)."""
+    datas = [
+        ev["criado_em"]
+        for ev in estado_eventos.get("eventos") or []
+        if ev.get("tipo") == "HOMOLOGADO"
+        and isinstance(ev.get("criado_em"), datetime)
+        and id_documento
+        in {
+            str((ev.get("detalhes") or {}).get("id_documento_parecer") or "").strip(),
+            str((ev.get("detalhes") or {}).get("id_documento") or "").strip(),
+        }
+    ]
+    return min(datas) if datas else None
+
+
+def _bloco_checkpoint(estado_eventos: dict[str, Any], id_documento: str) -> str | None:
+    """ID do bloco em que uma rodada anterior já incluiu este parecer (evento ``HOMOLOGADO`` com ``id_bloco``)."""
+    for ev in estado_eventos.get("eventos") or []:
+        if ev.get("tipo") != "HOMOLOGADO":
+            continue
+        det = ev.get("detalhes") or {}
+        doc = str(det.get("id_documento_parecer") or det.get("id_documento") or "").strip()
+        id_bloco = str(det.get("id_bloco") or "").strip()
+        if id_bloco and doc == str(id_documento).strip():
+            return id_bloco
+    return None
+
+
+def descricao_bloco_pipeline(sigla_jarista: str, agora: datetime) -> str:
+    """Descrição do bloco de assinatura que a pipeline cria: um por jarista por rodada.
+
+    A SMTR não definiu o agrupamento; esta é a única função a mudar para outra regra (por dia, por destino...).
+    """
+    return f"Triagem automática {agora:%d/%m/%Y %H:%M} - {sigla_jarista}"
+
+
 def _marcador_ativo_atual(andamentos: list[AndamentoMarcadorSEI]) -> AndamentoMarcadorSEI | None:
     """Retorna o marcador ativo mais recente no processo (ou ``None`` se sem marcador)."""
     if not andamentos:
@@ -797,6 +902,24 @@ class _ContextoExecucao:
     series: list[SerieDocumentoSEI]
     eventos_por_proc: dict[str, dict[str, Any]]
     prechecagem_soap: dict[str, _PreChecagemSoap] = field(default_factory=dict)
+    # Bloco de assinatura desta rodada por jarista (sigla minúscula -> id do bloco), criado no primeiro parecer
+    blocos_por_jarista: dict[str, str] = field(default_factory=dict)
+    trava_blocos: threading.Lock = field(default_factory=threading.Lock)
+    inicio_rodada: datetime = field(default_factory=lambda: datetime.now(ZoneInfo("America/Sao_Paulo")))
+
+
+def _obter_bloco_jarista(ctx: _ContextoExecucao, usuario: UsuarioUnidadeSEI) -> str:
+    """Devolve o bloco da rodada do jarista, criando-o no SEI na primeira chamada."""
+    chave = usuario.sigla.strip().lower()
+    with ctx.trava_blocos:
+        id_bloco = ctx.blocos_por_jarista.get(chave)
+        if id_bloco is None:
+            id_bloco = ctx.cliente_sei.criar_bloco_assinatura(
+                descricao_bloco_pipeline(usuario.sigla, ctx.inicio_rodada)
+            )
+            ctx.blocos_por_jarista[chave] = id_bloco
+            logger.info("Bloco de assinatura %s criado para o jarista %s.", id_bloco, usuario.sigla)
+        return id_bloco
 
 
 def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
@@ -812,6 +935,9 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
         ctx.config.classes_auto_parecer,
     )
     etapa_parecer_inicial = "NAO_EXECUTADA" if decisao.gera_parecer else "NAO_APLICAVEL"
+    usa_bloco = decisao.gera_parecer and ctx.config.criar_bloco_assinatura
+    etapa_bloco_inicial = "NAO_EXECUTADA" if usa_bloco else "NAO_APLICAVEL"
+    tempos: dict[str, float] = {}
 
     def _resultado(  # noqa: PLR0913
         status: str,
@@ -828,6 +954,8 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
         etapa_atrib: str = "NAO_EXECUTADA",
         etapa_par: str = etapa_parecer_inicial,
         etapa_marc: str = "NAO_EXECUTADA",
+        id_bloco: str | None = None,
+        etapa_blc: str = etapa_bloco_inicial,
     ) -> ResultadoAcaoProcesso:
         return ResultadoAcaoProcesso(
             processo_id=processo.processo_id,
@@ -853,6 +981,9 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
             etapa_atribuicao=etapa_atrib,
             etapa_parecer=etapa_par,
             etapa_marcador=etapa_marc,
+            id_bloco_assinatura=id_bloco,
+            etapa_bloco=etapa_blc,
+            tempos_s=dict(tempos),
         )
 
     # --- 1. Resolução de usuário, marcador, série e modelo (sem mutações) ---
@@ -1244,6 +1375,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
             ),
             etapa_par=("REAPROVEITADA" if pular_etapa2 else "PLANEJADA") if decisao.gera_parecer else "NAO_APLICAVEL",
             etapa_marc="PLANEJADA",
+            etapa_blc="PLANEJADA" if usa_bloco else "NAO_APLICAVEL",
         )
 
     # --- 4. Máquina de estados com checkpoint por etapa ---
@@ -1257,11 +1389,13 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
     if etapa1_checkpoint and atrib_atual == usuario.sigla.lower():
         etapa_atrib = "REAPROVEITADA"
     else:
+        t0 = time.perf_counter()
         try:
             ok_atrib = ctx.cliente_sei.atribuir_processo(processo.numero_processo_sei, usuario.id_usuario)
             if not ok_atrib:
                 raise RuntimeError("SEI retornou false em atribuirProcesso.")
         except Exception as exc:
+            tempos["atribuicao"] = time.perf_counter() - t0
             logger.warning("Falha na Etapa 1 (atribuição) para processo_id=%s: %s", processo.processo_id, exc)
             return _resultado(
                 "ERRO_EXECUCAO",
@@ -1274,6 +1408,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                 etapa_atrib="FALHOU",
                 etapa_par=etapa_par,
             )
+        tempos["atribuicao"] = time.perf_counter() - t0
         etapa_atrib = "EXECUTADA"
         if ctx.repositorio is not None:
             ctx.repositorio.registrar_evento(
@@ -1322,6 +1457,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                         etapa_par="FALHOU",
                     )
                 conteudo_html = ctx.config.gerador_html_parecer(processo, usuario, decisao)
+            t0 = time.perf_counter()
             try:
                 criado = ctx.cliente_sei.criar_parecer(
                     ParecerInput(
@@ -1337,6 +1473,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                     modo_parecer=ctx.config.modo_parecer,
                 )
             except Exception as exc:
+                tempos["parecer"] = time.perf_counter() - t0
                 logger.warning("Falha na Etapa 2 (parecer) para processo_id=%s: %s", processo.processo_id, exc)
                 return _resultado(
                     "FALHA_PARCIAL",
@@ -1351,6 +1488,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                     etapa_par="FALHOU",
                 )
 
+            tempos["parecer"] = time.perf_counter() - t0
             id_doc_parecer = criado.id_documento
             proto_parecer = criado.protocolo_formatado
             etapa_par = "EXECUTADA"
@@ -1381,11 +1519,87 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                     },
                 )
 
+        # Migração 014: o parecer ganha lugar fixo no espelho (também quando reaproveitado: preenche o que faltar)
+        if ctx.repositorio is not None and id_doc_parecer:
+            ctx.repositorio.registrar_parecer_espelho(
+                processo_id=processo.processo_id,
+                id_procedimento_sei=id_proc_sei,
+                id_documento_parecer=str(id_doc_parecer),
+                protocolo_parecer=proto_parecer,
+                criado_em=(
+                    _parecer_criado_em(ctx.eventos_por_proc.get(processo.processo_id) or {}, str(id_doc_parecer))
+                    if etapa_par == "REAPROVEITADA"
+                    else None
+                )
+                or datetime.now(timezone.utc),
+            )
+
+    # ETAPA 2b: Bloco de assinatura (REST). O marcador de destino só entra com o parecer já no bloco.
+    etapa_blc = "NAO_EXECUTADA" if usa_bloco else "NAO_APLICAVEL"
+    id_bloco: str | None = None
+    if usa_bloco and id_doc_parecer:
+        id_bloco = _bloco_checkpoint(estado_ev, str(id_doc_parecer))
+        if id_bloco:
+            etapa_blc = "REAPROVEITADA"
+        else:
+            t0 = time.perf_counter()
+            try:
+                id_bloco = _obter_bloco_jarista(ctx, usuario)
+                ctx.cliente_sei.incluir_documento_bloco_assinatura(id_bloco, str(id_doc_parecer))
+            except Exception as exc:
+                tempos["bloco"] = time.perf_counter() - t0
+                logger.warning("Falha na etapa do bloco para processo_id=%s: %s", processo.processo_id, exc)
+                return _resultado(
+                    "FALHA_PARCIAL",
+                    motivo="falha_bloco_assinatura",
+                    erro=str(exc),
+                    etapa_falha="bloco",
+                    usuario=usuario,
+                    marcador=marcador_alvo,
+                    protocolo_modelo=protocolo_modelo,
+                    serie_doc=serie_parecer,
+                    id_doc_parecer=id_doc_parecer,
+                    proto_parecer=proto_parecer,
+                    etapa_atrib=etapa_atrib,
+                    etapa_par=etapa_par,
+                    id_bloco=id_bloco,
+                    etapa_blc="FALHOU",
+                )
+            tempos["bloco"] = time.perf_counter() - t0
+            etapa_blc = "EXECUTADA"
+            # Checkpoint imediato: um retry depois de falha no marcador não inclui o parecer de novo
+            if ctx.repositorio is not None:
+                ctx.repositorio.registrar_evento(
+                    processo_id=processo.processo_id,
+                    usuario_sei=ctx.config.ator_pipeline,
+                    tipo="HOMOLOGADO",
+                    detalhes={
+                        "estado": "parcial",
+                        "etapa": "bloco_incluido",
+                        "origem": "pipeline",
+                        "para": usuario.sigla,
+                        "para_id": usuario.id_usuario,
+                        "id_documento": id_doc_parecer,
+                        "id_documento_parecer": id_doc_parecer,
+                        "protocolo_parecer": proto_parecer,
+                        "id_bloco": id_bloco,
+                        "marcador_esperado_id": marcador_alvo.id_marcador,
+                        "marcador_esperado": marcador_alvo.nome,
+                    },
+                )
+        if ctx.repositorio is not None and id_bloco:
+            ctx.repositorio.registrar_bloco_espelho(
+                processo_id=processo.processo_id,
+                id_documento_parecer=str(id_doc_parecer),
+                id_bloco_assinatura=str(id_bloco),
+            )
+
     # ETAPA 3: Aplicação do Marcador (SOAP definirMarcador)
     if marcador_atual is not None and marcador_atual.id_marcador == marcador_alvo.id_marcador:
         etapa_marc = "REAPROVEITADA"
     else:
         texto_marc = ctx.config.texto_marcador_auto if decisao.gera_parecer else ctx.config.texto_marcador_julgar
+        t0 = time.perf_counter()
         try:
             definicao = DefinicaoMarcadorInput(
                 protocolo_procedimento=processo.numero_processo_sei,
@@ -1402,6 +1616,7 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
             if not ok_marc:
                 raise RuntimeError("SEI retornou false em definirMarcador.")
         except Exception as exc:
+            tempos["marcador"] = time.perf_counter() - t0
             logger.warning("Falha na Etapa 3 (marcador) para processo_id=%s: %s", processo.processo_id, exc)
             return _resultado(
                 "FALHA_PARCIAL",
@@ -1417,7 +1632,10 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                 etapa_atrib=etapa_atrib,
                 etapa_par=etapa_par,
                 etapa_marc="FALHOU",
+                id_bloco=id_bloco,
+                etapa_blc=etapa_blc,
             )
+        tempos["marcador"] = time.perf_counter() - t0
         etapa_marc = "EXECUTADA"
 
     # Persistência final da Etapa 3 (evento + espelho)
@@ -1443,9 +1661,11 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
                     "id_serie": serie_parecer.id_serie if serie_parecer else None,
                     "nome_serie": serie_parecer.nome if serie_parecer else None,
                     "modo_acao": decisao.modo_acao,
+                    "id_bloco": id_bloco,
                     "etapas": {
                         "atribuicao": etapa_atrib,
                         "parecer": etapa_par,
+                        "bloco": etapa_blc,
                         "marcador": etapa_marc,
                     },
                 },
@@ -1496,6 +1716,8 @@ def _processar_item_plano(  # noqa: PLR0911, PLR0912, PLR0915
         etapa_atrib=etapa_atrib,
         etapa_par=etapa_par,
         etapa_marc=etapa_marc,
+        id_bloco=id_bloco,
+        etapa_blc=etapa_blc,
     )
 
 
@@ -1513,14 +1735,16 @@ def _log_resultado_acao_sei(res: ResultadoAcaoProcesso, *, dry_run: bool) -> Non
         else:
             parecer_txt = "-"
         marc_txt = res.marcador_alvo_nome or "-"
+        bloco_txt = res.id_bloco_assinatura or ("planejado" if res.etapa_bloco == "PLANEJADA" else "-")
         logger.info(
-            "SEI [%s] %s (id=%s) | jarista=%s | modo=%s | parecer=%s | marcador=%s",
+            "SEI [%s] %s (id=%s) | jarista=%s | modo=%s | parecer=%s | bloco=%s | marcador=%s",
             tag,
             res.numero_processo_sei,
             id_ref,
             res.jarista_login,
             res.modo_acao,
             parecer_txt,
+            bloco_txt,
             marc_txt,
         )
         return

@@ -9,6 +9,8 @@ Simula fielmente os dois transportes utilizados pela pipeline SMTR:
    - ``GET /documento/baixar/anexo/{protocolo}``: serve stream PDF real (ou PDF mínimo em RAM).
    - ``GET /documento/tipo/template``: retorna interessados e níveis de acesso permitidos.
    - ``POST /documento/{procedimento}/interno/criar``: cria Parecer clonando ``protocoloDocumentoModelo``.
+   - ``POST /bloco/assinatura/criar``, ``POST /bloco/assinatura/{id}/documentos/incluir`` e
+     ``GET /bloco/assinatura/{id}/documentos/listar``: bloco de assinatura do parecer.
 2. **API SOAP Nativa SEI v5.0 (``rpc/encoded``):**
    - ``GET /controlador_ws.php?servico=sei&wsdl``: serve WSDL ``rpc/encoded`` realista.
    - ``POST /ws/SeiWS.php``: processa envelopes SOAP para ``listarUsuarios`` (6 jaristas da JARI),
@@ -196,7 +198,8 @@ _STATE_LOCK = threading.Lock()
 MOCK_PROCESSOS: list[dict[str, Any]] = []
 _DOCUMENTOS_POR_PROC: dict[str, list[dict[str, Any]]] = {}
 _ANDAMENTOS_MARCADOR: dict[str, list[dict[str, Any]]] = {}
-_SEQ = {"doc": 500000, "andamento": 700000}
+_SEQ = {"doc": 500000, "andamento": 700000, "bloco": 900}
+_BLOCOS_ASSINATURA: dict[str, dict[str, Any]] = {}
 
 _PDF_MINIMO_FALLBACK = (
     b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -216,6 +219,8 @@ def resetar_estado_mock() -> None:
         _ANDAMENTOS_MARCADOR.clear()
         _SEQ["doc"] = 500000
         _SEQ["andamento"] = 700000
+        _SEQ["bloco"] = 900
+        _BLOCOS_ASSINATURA.clear()
         for proc in MOCK_PROCESSOS:
             pid = str(proc["id"])
             doc_id = f"doc_{pid}"
@@ -741,6 +746,55 @@ async def criar_documento_interno_rest(
             "protocoloDocumentoModelo": protocolo_modelo,
         },
     }
+
+
+async def _corpo_form(request: Request) -> dict[str, str]:
+    raw_body = await request.body()
+    parsed = parse_qs(raw_body.decode("utf-8", errors="ignore"), keep_blank_values=True)
+    return {k: v[0] for k, v in parsed.items()}
+
+
+@app.post("/bloco/assinatura/criar")
+async def criar_bloco_assinatura_rest(request: Request, token: str = Header(...)) -> dict[str, Any]:
+    """Simula ``POST /bloco/assinatura/criar`` (mod-wssei devolve ``data.id``)."""
+    validar_token(token)
+    body = await _corpo_form(request)
+    descricao = str(body.get("descricao") or "").strip()
+    if not descricao:
+        return {"sucesso": False, "mensagem": "Campo descricao é obrigatório."}
+    with _STATE_LOCK:
+        _SEQ["bloco"] += 1
+        id_bloco = str(_SEQ["bloco"])
+        _BLOCOS_ASSINATURA[id_bloco] = {"descricao": descricao, "documentos": []}
+    return {"sucesso": True, "mensagem": "Bloco criado.", "data": {"id": id_bloco}}
+
+
+@app.post("/bloco/assinatura/{id_bloco}/documentos/incluir")
+async def incluir_documento_bloco_rest(id_bloco: str, request: Request, token: str = Header(...)) -> dict[str, Any]:
+    """Simula ``POST /bloco/assinatura/{id}/documentos/incluir`` (``documentos`` = ids separados por vírgula)."""
+    validar_token(token)
+    body = await _corpo_form(request)
+    ids = [d.strip() for d in str(body.get("documentos") or "").split(",") if d.strip()]
+    with _STATE_LOCK:
+        bloco = _BLOCOS_ASSINATURA.get(id_bloco)
+        if bloco is None:
+            return {"sucesso": False, "mensagem": f"Bloco {id_bloco} não encontrado."}
+        for id_doc in ids:
+            if id_doc not in bloco["documentos"]:
+                bloco["documentos"].append(id_doc)
+    return {"sucesso": True, "mensagem": "Documento(s) incluído(s) no bloco."}
+
+
+@app.get("/bloco/assinatura/{id_bloco}/documentos/listar")
+async def listar_documentos_bloco_rest(id_bloco: str, token: str = Header(...)) -> dict[str, Any]:
+    """Simula ``GET /bloco/assinatura/{id}/documentos/listar`` no formato do wssei real (``permissoes``/``dados``)."""
+    validar_token(token)
+    with _STATE_LOCK:
+        bloco = _BLOCOS_ASSINATURA.get(id_bloco)
+        if bloco is None:
+            return {"sucesso": False, "mensagem": f"Bloco {id_bloco} não encontrado."}
+        dados = [{"atributos": {"idDocumento": d}} for d in bloco["documentos"]]
+    return {"sucesso": True, "data": {"permissoes": {}, "dados": dados}}
 
 
 # ==============================================================================
