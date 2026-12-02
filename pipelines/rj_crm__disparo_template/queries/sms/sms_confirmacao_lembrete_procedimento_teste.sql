@@ -1,31 +1,56 @@
 -- TESTE - SMS - Confirmação / lembrete de procedimento (Supercentro)
--- Pega as 3 primeiras linhas (ordenadas por id_agendamento) da query de produção
+-- Pega 1 linha de cada janela (dias_para_atendimento = 7, 30 e 60; menor id_agendamento) da query de produção
 -- (sms_confirmacao_lembrete_procedimento.sql) e troca cpf, telefone e nome pelos contatos de teste.
 -- Os demais campos (procedimento, data, horário, unidade, ids) são dos agendamentos reais.
 WITH
   producao AS (
-    SELECT
-      `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(telefone) AS telefone,
-      procedimento AS tipo_atendimento,
-      data,
-      hora AS horario,
-      CONCAT(local, " - ", endereco) AS unidade,
-      id_agendamento,
-      id_solicitacao,
-      CONCAT("no ", local) AS no_equipamento,
-      dias_para_atendimento AS janela_confirmacao
-    FROM `rj-sms.projeto_whatsapp.disparo_whatsapp_supercentro_20261127`
-    WHERE
-      cpf IS NOT NULL
-      AND `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(telefone) IS NOT NULL
+  select
+  cpf,
+  `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(telefone) as telefone,
+  nome as nome_sobrenome,
+  procedimento as tipo_atendimento,
+  data,
+  hora as horario,
+  concat(local, " - ", endereco) as unidade,
+  id_agendamento,
+  id_solicitacao,
+  dias_para_atendimento,
+  concat(
+    case
+      -- Locais femininos ("na"): qualquer nome com Clínica/Policlínica (palavra inteira) + nomes que COMEÇAM com
+      -- Maternidade, UPA, Santa Casa, Fiocruz, etc. Os demais (Hospital, Centro, Instituto, Capsi, Deamb, PADI...) ficam "no".
+      -- Nomes de local sem palavra feminina conhecida caem em "no" por padrão — revisar ao surgir novo local.
+      when regexp_contains(
+        local,
+        r'(?i)\b(poli)?cl[ií]nica\b|^(maternidade|mater|upa|santa casa|coordenadoria|coord|fiocruz|acao crista|afip|amic|apae|asav|eurj|famad|agora tem|life imagem|pro matre|ufrj faculdade|clin e cir)\b'
+      ) then 'na '
+      else 'no '
+    end,
+    local
+  ) as no_equipamento,
+  case 
+    when dias_para_atendimento = 7 then '7 dias'
+    when dias_para_atendimento = 30 then '23 dias pra confirmar novamente sua presença.'
+    when dias_para_atendimento = 60 then '30 dias pra confirmar novamente sua presença.'
+    end as janela_confirmacao,
+    row_number() over (partition by cpf, id_agendamento order by dias_para_atendimento) as ranking
+from `rj-sms.projeto_whatsapp.disparo_whatsapp_supercentro_20261130`
+where
+  cpf is not null
+  and `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(telefone) is not null
+  and dias_para_atendimento in (7, 30, 60)
   ),
 
   primeiras_linhas AS (
     SELECT
-      * EXCEPT (telefone),
-      ROW_NUMBER() OVER (ORDER BY id_agendamento) AS linha
+      * EXCEPT (telefone, dias_para_atendimento),
+      CASE dias_para_atendimento
+        WHEN 7 THEN 1
+        WHEN 30 THEN 2
+        WHEN 60 THEN 3
+      END AS linha
     FROM producao
-    QUALIFY ROW_NUMBER() OVER (ORDER BY id_agendamento) <= 3
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY dias_para_atendimento ORDER BY id_agendamento) = 1
   ),
 
   contatos_teste AS (

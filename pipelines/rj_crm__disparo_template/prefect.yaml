@@ -599,7 +599,7 @@ deployments:
 
       # SMS - Confirmação / lembrete de procedimento - Supercentro (one-shot)
       # A tabela de origem é datada: atualizar o nome em queries/sms/sms_confirmacao_lembrete_procedimento.sql
-      - cron: "0 12 * * *"
+      - cron: "0 13 * * *"
         timezone: America/Sao_Paulo
         active: false
         slug: oneshot-sms-confirmacao-lembrete-procedimento
@@ -615,7 +615,7 @@ deployments:
           filter_duplicated_phones: false
           filter_failed_phones: true
           batch_size: 5000
-          batch_sleep_minutes: 15
+          batch_sleep_minutes: 5
           dispatch_interval_days: 7
           query_file: queries/sms/sms_confirmacao_lembrete_procedimento.sql
 
