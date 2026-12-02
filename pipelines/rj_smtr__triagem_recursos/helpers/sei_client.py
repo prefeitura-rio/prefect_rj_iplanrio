@@ -1573,6 +1573,89 @@ class ModWsseiClient:
             ]
         )
 
+    # ------------------------------------------------------------------
+    # Bloco de assinatura (REST mod-wssei, o mesmo caminho validado pelo MCP na homologação de 27/11)
+    # ------------------------------------------------------------------
+
+    def _rest_json_bloco(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        data: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        idempotente: bool,
+    ) -> dict[str, Any]:
+        """Chamada REST com ``sucesso`` conferido; usa o ``_request_json`` do cliente interno quando existe."""
+        if isinstance(self._sei, FallbackSeiSync):
+            return self._sei._request_json(method, endpoint, data=data, params=params, idempotente=idempotente)
+        if not self.token:
+            self.autenticar()
+        headers = {"token": str(self.token), "unidade": self.config.id_unidade}
+        url = f"{self.base_url}{endpoint}"
+        resp = self.http_client.request(method, url, headers=headers, data=data, params=params)
+        if resp.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+            self.autenticar()
+            headers["token"] = str(self.token)
+            resp = self.http_client.request(method, url, headers=headers, data=data, params=params)
+        if resp.status_code != HTTPStatus.OK:
+            raise RuntimeError(f"Falha em {endpoint} ({resp.status_code}).")
+        payload = resp.json()
+        if not isinstance(payload, dict) or not payload.get("sucesso"):
+            msg = payload.get("mensagem") if isinstance(payload, dict) else None
+            raise RuntimeError(f"Erro retornado pelo SEI em {endpoint}: {msg}")
+        return payload
+
+    def criar_bloco_assinatura(self, descricao: str) -> str:
+        """Cria um bloco de assinatura na unidade via ``POST /bloco/assinatura/criar`` (sem retry).
+
+        :param descricao: Texto que o jarista vê na lista de blocos do SEI.
+        :returns: ID do bloco criado.
+        :raises RuntimeError: Se o SEI recusar ou não devolver o id.
+        """
+        with self._rest_write_lock:
+            payload = self._rest_json_bloco(
+                "POST",
+                "/bloco/assinatura/criar",
+                data={"descricao": descricao.strip()},
+                idempotente=False,
+            )
+        dados = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        id_bloco = str(dados.get("id") or dados.get("idBloco") or "").strip()
+        if not id_bloco:
+            raise RuntimeError("O SEI não informou o id do bloco de assinatura criado: confira no SEI.")
+        return id_bloco
+
+    def incluir_documento_bloco_assinatura(self, id_bloco: str, id_documento: str) -> None:
+        """Inclui um documento no bloco via ``POST /bloco/assinatura/{id}/documentos/incluir`` (sem retry)."""
+        with self._rest_write_lock:
+            self._rest_json_bloco(
+                "POST",
+                f"/bloco/assinatura/{str(id_bloco).strip()}/documentos/incluir",
+                data={"documentos": str(id_documento).strip()},
+                idempotente=False,
+            )
+
+    def listar_documentos_bloco_assinatura(self, id_bloco: str) -> list[str]:
+        """IDs dos documentos de um bloco via ``GET /bloco/assinatura/{id}/documentos/listar``."""
+        payload = self._rest_json_bloco(
+            "GET",
+            f"/bloco/assinatura/{str(id_bloco).strip()}/documentos/listar",
+            params={"limit": 200},
+            idempotente=True,
+        )
+        itens: Any = payload.get("data")
+        if isinstance(itens, dict):  # o wssei real devolve {"permissoes": {...}, "dados": [...]}
+            itens = itens.get("dados") or []
+        ids: list[str] = []
+        for item in itens or []:
+            if isinstance(item, dict):
+                atributos = item.get("atributos") if isinstance(item.get("atributos"), dict) else {}
+                ident = item.get("idDocumento") or atributos.get("idDocumento") or item.get("id")
+                if ident not in (None, ""):
+                    ids.append(str(ident))
+        return ids
+
     def incluir_documento_html_soap(self, documento: DocumentoInternoSoapInput) -> DocumentoCriadoSEI:
         """Cria documento interno HTML em Base64 via SOAP ``incluirDocumento`` (sem retry automático)."""
         criado = self._exigir_soap().incluir_documento_html(documento)

@@ -1288,3 +1288,39 @@ def test_soap_atribuir_recusado_por_tipo_processo_mantem_soap_ativo_para_outros(
 
     assert soap_calls == ["2026-0001/LEGADO", "2026-0002/MULTA"]
     assert len(rest_calls) == 1
+
+
+def test_rest_bloco_assinatura_cria_inclui_e_lista_sem_retry_na_escrita() -> None:
+    """Bloco de assinatura via REST: id de ``data.id``, ``documentos`` no form e listagem no formato ``dados``."""
+    chamadas: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        corpo = request.content.decode()
+        chamadas.append((request.method, request.url.path, corpo))
+        if request.url.path.endswith("/bloco/assinatura/criar"):
+            return httpx.Response(200, json={"sucesso": True, "data": {"id": "77"}})
+        if request.url.path.endswith("/bloco/assinatura/77/documentos/incluir"):
+            if "documentos=901" not in corpo:
+                return httpx.Response(200, json={"sucesso": False, "mensagem": "documento ausente"})
+            return httpx.Response(200, json={"sucesso": True, "mensagem": "ok"})
+        if request.url.path.endswith("/bloco/assinatura/77/documentos/listar"):
+            dados = [{"atributos": {"idDocumento": "901"}}, {"idDocumento": "902"}]
+            return httpx.Response(200, json={"sucesso": True, "data": {"permissoes": {}, "dados": dados}})
+        if request.url.path.endswith("/bloco/assinatura/88/documentos/incluir"):
+            return httpx.Response(status_code=504, text="Gateway Timeout")
+        return httpx.Response(status_code=404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = SeiHybridClient(config=_rest_config(), http_client=http_client, usar_cliente_externo=False)
+    client.token = "tok-valido"
+
+    assert client.criar_bloco_assinatura("Triagem automática 02/12/2026 10:00 - joao") == "77"
+    client.incluir_documento_bloco_assinatura("77", "901")
+    assert client.listar_documentos_bloco_assinatura("77") == ["901", "902"]
+
+    with pytest.raises(RuntimeError):
+        client.incluir_documento_bloco_assinatura("88", "903")
+    http_client.close()
+
+    assert sum(1 for c in chamadas if c[1].endswith("/bloco/assinatura/88/documentos/incluir")) == 1  # sem retry
+    assert "descricao=" in chamadas[0][2]

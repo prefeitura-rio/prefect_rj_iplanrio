@@ -176,6 +176,10 @@ class _ClienteSeiFakeInstrumentado:
         self.chamadas_atribuir: list[tuple[str, str]] = []
         self.chamadas_parecer: list[ParecerInput] = []
         self.chamadas_marcador: list[DefinicaoMarcadorInput] = []
+        self.falhar_em_bloco: set[str] = set()
+        self.blocos: dict[str, list[str]] = {}
+        self.descricoes_bloco: dict[str, str] = {}
+        self._seq_bloco = 70
 
     def listar_usuarios_unidade(self) -> list[UsuarioUnidadeSEI]:
         return list(self._usuarios)
@@ -243,6 +247,18 @@ class _ClienteSeiFakeInstrumentado:
             via=modo_parecer or self.modo_parecer,
         )
 
+    def criar_bloco_assinatura(self, descricao: str) -> str:
+        self._seq_bloco += 1
+        id_bloco = str(self._seq_bloco)
+        self.blocos[id_bloco] = []
+        self.descricoes_bloco[id_bloco] = descricao
+        return id_bloco
+
+    def incluir_documento_bloco_assinatura(self, id_bloco: str, id_documento: str) -> None:
+        if id_documento in self.falhar_em_bloco:
+            raise RuntimeError("Falha simulada ao incluir no bloco")
+        self.blocos[id_bloco].append(id_documento)
+
     def definir_marcadores(self, definicoes: list[DefinicaoMarcadorInput]) -> bool:
         for item in definicoes:
             self.chamadas_marcador.append(item)
@@ -269,6 +285,8 @@ class _RepositorioMemoriaAcoes:
     def __init__(self) -> None:
         self.eventos: list[dict[str, Any]] = []
         self.espelho: dict[str, ObservacaoEspelho] = {}
+        self.pareceres: dict[str, dict[str, Any]] = {}
+        self.blocos_espelho: dict[str, str] = {}
 
     def consultar_eventos(self, processo_ids: list[str]) -> dict[str, dict[str, Any]]:
         saida: dict[str, dict[str, Any]] = {
@@ -331,6 +349,36 @@ class _RepositorioMemoriaAcoes:
             if atual is None or obs.observado_em >= atual.observado_em:
                 self.espelho[obs.processo_id] = obs
         return len(observacoes)
+
+    def registrar_parecer_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_procedimento_sei: str,
+        id_documento_parecer: str,
+        protocolo_parecer: str | None,
+        criado_em: datetime,
+    ) -> bool:
+        atual = self.pareceres.get(processo_id)
+        mesmo_doc = atual is not None and atual["id_documento_parecer"] == id_documento_parecer
+        self.pareceres[processo_id] = {
+            "id_procedimento_sei": id_procedimento_sei,
+            "id_documento_parecer": id_documento_parecer,
+            "protocolo_parecer": protocolo_parecer or (atual or {}).get("protocolo_parecer"),
+            "parecer_criado_em": atual["parecer_criado_em"] if mesmo_doc else criado_em,
+        }
+        return True
+
+    def registrar_bloco_espelho(
+        self,
+        *,
+        processo_id: str,
+        id_documento_parecer: str,
+        id_bloco_assinatura: str,
+    ) -> bool:
+        if (self.pareceres.get(processo_id) or {}).get("id_documento_parecer") == id_documento_parecer:
+            self.blocos_espelho[processo_id] = id_bloco_assinatura
+        return True
 
 
 # ==============================================================================
@@ -640,7 +688,7 @@ def test_gating_classes_auto_parecer_em_execucao_real() -> None:
 # ==============================================================================
 
 
-def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_parecer() -> None:
+def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_parecer() -> None:  # noqa: PLR0915
     """Simula falha na Etapa 3 após Etapas 1 e 2; na retomada, aplica apenas o marcador pendente."""
     cand = CandidatoDistribuicao(
         processo_id=str(uuid.uuid4()),
@@ -668,6 +716,15 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     assert r1.etapa_marcador == "FALHOU"
     assert r1.id_documento_parecer is not None
     doc_criado_r1 = r1.id_documento_parecer
+    # Migração 014: o parecer vai para o espelho mesmo com a Etapa 3 falhando; o tempo de cada etapa vem no resultado
+    parecer_r1 = repo_mem.pareceres[cand.processo_id]
+    assert parecer_r1["id_documento_parecer"] == doc_criado_r1
+    assert set(r1.tempos_s) == {"atribuicao", "parecer", "bloco", "marcador"}
+    assert r1.etapa_bloco == "EXECUTADA"
+    assert r1.id_bloco_assinatura is not None
+    assert sei_fake.blocos[r1.id_bloco_assinatura] == [doc_criado_r1]   # o parecer entrou no bloco antes do marcador
+    assert repo_mem.blocos_espelho[cand.processo_id] == r1.id_bloco_assinatura
+    assert all(t >= 0 for t in r1.tempos_s.values())
     assert len(sei_fake.chamadas_atribuir) == 1
     assert len(sei_fake.chamadas_parecer) == 1
     assert len(sei_fake.chamadas_marcador) == 1
@@ -682,6 +739,13 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     assert r2.etapa_parecer == "REAPROVEITADA"
     assert r2.etapa_marcador == "EXECUTADA"
     assert r2.id_documento_parecer == doc_criado_r1
+    # o retry não "rejuvenesce" o parecer
+    assert repo_mem.pareceres[cand.processo_id]["parecer_criado_em"] == parecer_r1["parecer_criado_em"]
+    assert set(r2.tempos_s) == {"marcador"}                                   # etapas reaproveitadas não contam tempo
+    assert r2.etapa_bloco == "REAPROVEITADA"
+    assert r2.id_bloco_assinatura == r1.id_bloco_assinatura
+    assert len(sei_fake.blocos) == 1                                            # nenhum bloco novo no retry
+    assert sei_fake.blocos[r1.id_bloco_assinatura] == [doc_criado_r1]           # e o parecer não entra duas vezes
     assert len(sei_fake.chamadas_atribuir) == 1  # ZERO chamadas extras na Etapa 1
     assert len(sei_fake.chamadas_parecer) == 1   # ZERO chamadas extras na Etapa 2
     assert len(sei_fake.chamadas_marcador) == 2  # Apenas 1 nova tentativa de marcador
@@ -957,9 +1021,9 @@ def test_integracao_postgres_checkpoint_retomada_caixa_status_e_looker(pg_temp_f
         conn.close()
 
     assert len(linhas) == 2
-    # p_auto: ENVIADO_PARA_ASSINATURA, homologado_completo=True, id_documento_parecer preenchido
+    # p_auto: AGUARDANDO_ASSINATURA (parecer no bloco), homologado_completo=True, id_documento_parecer
     assert linhas[0][0] == p_auto_id
-    assert linhas[0][1] == "ENVIADO_PARA_ASSINATURA"
+    assert linhas[0][1] == "AGUARDANDO_ASSINATURA"
     assert linhas[0][2] == "JOAO - JULGADOS"
     assert linhas[0][3] == "ESCRITA_PIPELINE"
     assert linhas[0][4] is True
@@ -1272,3 +1336,126 @@ def test_circuit_breaker_acoes_sei_e_log_conciso_por_processo(caplog: pytest.Log
         for m in mensagens
     )
     assert any("CIRCUIT BREAKER SEI ACIONADO" in m for m in mensagens)
+
+
+# ==============================================================================
+# BLOCO DE ASSINATURA: UM POR JARISTA POR RODADA, ENTRE O PARECER E O MARCADOR
+# ==============================================================================
+
+
+def _candidatos_verdes(qtd: int, inicio: int = 1) -> list[CandidatoDistribuicao]:
+    return [
+        CandidatoDistribuicao(
+            f"b-{i}",
+            f"2026-{i:04d}/JARI",
+            str(500 + i),
+            "VERDE",
+            "hipotese_esgotada",
+            "publicar_intempestivo",
+            date(2026, 2, 1 + i % 28),
+        )
+        for i in range(inicio, inicio + qtd)
+    ]
+
+
+def test_bloco_um_por_jarista_por_rodada_com_todos_os_pareceres() -> None:
+    candidatos = _candidatos_verdes(4)
+    plano = propor_distribuicao_equitativa(
+        candidatos,
+        [EstadoCargaJarista("joao", "1001", "João Machado"), EstadoCargaJarista("maria", "1002", "Maria")],
+    )
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(id_procedimento=c.id_procedimento_sei, protocolo=c.numero_processo_sei) for c in candidatos]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        repositorio=repo_mem,
+    )
+
+    assert res.concluidos == 4
+    blocos_por_jarista: dict[str, set[str]] = {}
+    for r in res.resultados:
+        assert r.etapa_bloco == "EXECUTADA"
+        assert r.id_documento_parecer in sei_fake.blocos[r.id_bloco_assinatura]
+        blocos_por_jarista.setdefault(r.jarista_login, set()).add(r.id_bloco_assinatura)
+    assert set(blocos_por_jarista) == {"joao", "maria"}
+    assert all(len(ids) == 1 for ids in blocos_por_jarista.values())       # um bloco por jarista
+    assert len(sei_fake.blocos) == 2
+    assert sorted(len(docs) for docs in sei_fake.blocos.values()) == [2, 2]
+    assert all(d.startswith("Triagem automática ") for d in sei_fake.descricoes_bloco.values())
+
+    completos = [
+        e for e in repo_mem.eventos if e["tipo"] == "HOMOLOGADO" and e["detalhes"].get("estado") == "completo"
+    ]
+    assert len(completos) == 4
+    assert all(e["detalhes"]["id_bloco"] for e in completos)                   # caixa_status: AGUARDANDO_ASSINATURA
+    assert all(e["detalhes"]["etapas"]["bloco"] == "EXECUTADA" for e in completos)
+
+
+def test_falha_no_bloco_nao_aplica_marcador_e_retry_so_inclui_no_bloco() -> None:
+    candidatos = _candidatos_verdes(1, inicio=20)
+    cand = candidatos[0]
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(id_procedimento=cand.id_procedimento_sei, protocolo=cand.numero_processo_sei)]
+    )
+    repo_mem = _RepositorioMemoriaAcoes()
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+    sei_fake.falhar_em_bloco.add("600001")  # o primeiro parecer criado pelo fake
+
+    r1 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem).resultados[0]  # type: ignore[arg-type]
+    assert r1.status == "FALHA_PARCIAL"
+    assert r1.etapa_falha == "bloco"
+    assert r1.etapa_parecer == "EXECUTADA"
+    assert r1.etapa_bloco == "FALHOU"
+    assert r1.etapa_marcador == "NAO_EXECUTADA"
+    assert sei_fake.chamadas_marcador == []                                      # sem bloco, sem marcador de destino
+    assert cand.processo_id not in repo_mem.blocos_espelho
+
+    sei_fake.falhar_em_bloco.clear()
+    r2 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem).resultados[0]  # type: ignore[arg-type]
+    assert r2.status == "CONCLUIDO"
+    assert r2.etapa_parecer == "REAPROVEITADA"
+    assert r2.etapa_bloco == "EXECUTADA"
+    assert len(sei_fake.chamadas_parecer) == 1                                   # o parecer não é duplicado
+    assert sei_fake.blocos[r2.id_bloco_assinatura] == ["600001"]
+    assert repo_mem.blocos_espelho[cand.processo_id] == r2.id_bloco_assinatura
+    assert len(sei_fake.chamadas_marcador) == 1
+
+
+def test_bloco_desligado_volta_ao_parecer_sem_bloco() -> None:
+    candidatos = _candidatos_verdes(1, inicio=30)
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(id_procedimento=c.id_procedimento_sei, protocolo=c.numero_processo_sei) for c in candidatos]
+    )
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=False),
+        repositorio=_RepositorioMemoriaAcoes(),
+    )
+    r = res.resultados[0]
+    assert r.status == "CONCLUIDO"
+    assert r.etapa_bloco == "NAO_APLICAVEL"
+    assert r.id_bloco_assinatura is None
+    assert sei_fake.blocos == {}
+
+
+def test_dry_run_planeja_o_bloco_sem_criar() -> None:
+    candidatos = _candidatos_verdes(1, inicio=40)
+    plano = propor_distribuicao_equitativa(candidatos, [EstadoCargaJarista("joao", "1001", "João Machado")])
+    sei_fake = _ClienteSeiFakeInstrumentado(
+        [_EstadoProcFake(id_procedimento=c.id_procedimento_sei, protocolo=c.numero_processo_sei) for c in candidatos]
+    )
+    res = executar_acoes_plano_sei(
+        plano,
+        sei_fake,  # type: ignore[arg-type]
+        ConfigAcoesSEI(dry_run=True, mapa_modelos=MAPA_MODELOS_6_JARI),
+    )
+    assert res.resultados[0].etapa_bloco == "PLANEJADA"
+    assert sei_fake.blocos == {}

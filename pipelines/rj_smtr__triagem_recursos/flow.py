@@ -32,6 +32,11 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     resolver_banco_url,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers import garantir_nivel_logs_pipeline
+from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
+    concluir_execucao_pipeline,
+    iniciar_execucao_pipeline,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.execucoes import resumir_rodada
 from pipelines.rj_smtr__triagem_recursos.helpers.infisical import carregar_secrets_infisical_se_necessario
 from pipelines.rj_smtr__triagem_recursos.helpers.sei_client import SeiConfig, SeiHybridClient
 from pipelines.rj_smtr__triagem_recursos.helpers.sei_soap import SeiSoapConfig
@@ -53,6 +58,17 @@ from pipelines.rj_smtr__triagem_recursos.tasks import (
 from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def _id_flow_run() -> str | None:
+    """Id da execução no Prefect (para cruzar a rodada com o log); ``None`` fora de um flow run."""
+    try:
+        from prefect.runtime import flow_run  # noqa: PLC0415
+
+        valor = flow_run.get_id()
+    except Exception:
+        return None
+    return str(valor) if valor else None
 
 
 def _criar_cliente_sei_padrao(
@@ -128,6 +144,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     jaristas_override: list[str] | None = None,
     mapa_modelos: dict[str, Any] | None = None,
     modo_parecer: str | None = None,
+    registrar_execucao: bool = True,
 ) -> dict[str, Any]:
     """Orquestra triagem por IA, distribuição equilibrada entre jaristas e ações seguras no SEI."""
     garantir_nivel_logs_pipeline()
@@ -174,9 +191,24 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
         if not getattr(cliente_sei, "token", None) and hasattr(cliente_sei, "autenticar"):
             cliente_sei.autenticar()
 
+    # Migração 014: uma linha por rodada em caixa.execucoes_pipeline (falha de registro nunca para a pipeline)
+    db_url_execucao: str | None = None
+    if registrar_execucao:
+        try:
+            db_url_execucao = resolver_banco_url(is_local)
+        except RuntimeError:
+            logger.warning("Rodada não registrada: URL do banco ausente.")
+    execucao_id = (
+        iniciar_execucao_pipeline(db_url_execucao, flow_run_id=_id_flow_run(), limite=limite_lote)
+        if db_url_execucao
+        else None
+    )
+    estado_execucao, erro_execucao = "CONCLUIDA", None
+    resultados: list[dict[str, Any]] = []
+    resultado_acoes_sei = None
+
     configurar_semaforo_sei(max_downloads_sei if fonte_pdf == "sei" else None)
     try:
-        resultados: list[dict[str, Any]] = []
 
         if not somente_distribuir:
             artefatos = task_carregar_artefatos_referencia(
@@ -229,7 +261,6 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                 )
 
         plano_distribuicao = None
-        resultado_acoes_sei = None
 
         if executar_fase_sei:
             referencias_sei = task_sincronizar_referencias_sei(
@@ -290,7 +321,22 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             if hasattr(cliente_sei, "metricas_cache"):
                 sumario_final["telemetria_sei_cache"] = cliente_sei.metricas_cache
         return sumario_final
+    except BaseException as exc:
+        estado_execucao = "INTERROMPIDA" if isinstance(exc, KeyboardInterrupt) else "ERRO"
+        erro_execucao = type(exc).__name__  # só o tipo: a mensagem pode trazer dado de processo
+        raise
     finally:
+        if execucao_id and db_url_execucao:
+            processados, erros, tempos = resumir_rodada(resultados, resultado_acoes_sei)
+            concluir_execucao_pipeline(
+                db_url_execucao,
+                execucao_id,
+                estado=estado_execucao,
+                processados=processados,
+                erros=erros,
+                tempos_por_etapa=tempos,
+                erro=erro_execucao,
+            )
         configurar_semaforo_sei(None)
         limpar_cache_cliente_llm()
         if cliente_proprio and cliente_sei is not None:
