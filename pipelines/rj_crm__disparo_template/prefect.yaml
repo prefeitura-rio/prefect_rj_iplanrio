@@ -499,7 +499,7 @@ deployments:
           dispatch_interval_days: 30
           batch_size: 20000
           batch_sleep_minutes: 3
-          query_file: queries/smtr/smtr_sistema_rio_novas_linhas_onibus_teste.sql
+          query_file: queries/smtr/smtr_sistema_rio_novas_linhas_onibus.sql
 
       # SMTR - Novas linhas de ônibus Conexão BRT (Ilha e Jacarepaguá) (one-shot)
       # Reenvio de 27/11/2026: a query já exclui quem teve disparo hoje e devolve quem falhou nesta
@@ -542,7 +542,6 @@ deployments:
           query_file: queries/smtr/smtr_sistema_rio_proxima_etapa.sql
 
       # SMTR - Novo terminal no bairro (Template 4, one-shot)
-      # TODO: confirmar nome do HSM e da Data Extension (provisórios)
       - cron: "0 17 * * *"
         timezone: America/Sao_Paulo
         active: false

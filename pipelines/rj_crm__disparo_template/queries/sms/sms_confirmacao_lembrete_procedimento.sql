@@ -14,6 +14,22 @@ with rmi as (
     and pf.telefone.principal.ddd is not null
 ),
 
+base as (
+  -- A coluna dias_para_atendimento da tabela é fixa (calculada no dia em que ela foi criada).
+  -- Recalcula em relação à data de execução: dias entre hoje e a data do agendamento.
+  select
+    * except (dias_para_atendimento),
+    date_diff(
+      coalesce(
+        safe_cast(data as date),
+        safe.parse_date('%d/%m/%Y', cast(data as string))
+      ),
+      current_date('America/Sao_Paulo'),
+      day
+    ) as dias_para_atendimento
+  from `rj-sms.projeto_whatsapp.disparo_whatsapp_supercentro_20261130`
+),
+
 saude as (
   -- Dados de saúde: agendamentos com telefone da base
   select
@@ -44,7 +60,7 @@ saude as (
       when dias_para_atendimento = 30 then '23 dias pra confirmar novamente sua presença.'
       when dias_para_atendimento = 60 then '30 dias pra confirmar novamente sua presença.'
     end as janela_confirmacao
-  from `rj-sms.projeto_whatsapp.disparo_whatsapp_supercentro_20261130`
+  from base
   where
     cpf is not null
     and dias_para_atendimento in (7, 30, 60)
