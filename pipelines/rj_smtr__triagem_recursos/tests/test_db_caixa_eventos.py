@@ -16,6 +16,7 @@ from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     CargaJarista,
     ErroExecucaoPipeline,
     ObservacaoEspelho,
+    concluir_execucao_pipeline,
     consultar_carga_jaristas,
     consultar_eventos_acoes_sei,
     finalizar_execucao_pipeline,
@@ -23,8 +24,10 @@ from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     limpar_cache_compat_014,
     listar_falhas_parciais_pipeline,
     listar_jaristas_ativos,
+    registrar_bloco_espelho,
     registrar_erros_execucao_pipeline,
     registrar_evento_pipeline,
+    registrar_parecer_espelho,
     resumir_erros_execucao_texto,
     upsert_caixa_espelho,
 )
@@ -546,7 +549,7 @@ def test_consultar_carga_jaristas_separa_faixas_hitl_e_view_looker(banco_migrado
             assert linhas["000351.000010/2026-10"] == ("AGUARDANDO_JARISTA", False, False, None, None, False, None)
             assert linhas["000351.000011/2026-11"] == ("AGUARDANDO_JARISTA", True, False, None, None, False, None)
             assert linhas["000351.000013/2026-13"] == (
-                "PARECER_CRIADO",
+                "PARECER_CRIADO",  # 014: homologado completo sem bloco de assinatura
                 False,
                 True,
                 "pipeline",
@@ -853,6 +856,81 @@ def test_migracao_014_espelho_parecer_preservado_e_execucoes_pipeline(  # noqa: 
         conn.close()
 
 
+# --- Migração 014: parecer no espelho e rodadas da pipeline ---------------------------------------------------------
+
+
+def test_parecer_vai_para_o_espelho_e_status_acompanha(banco_migrado: str) -> None:
+    processo_id, _ = _inserir_processo_e_predicao(
+        banco_migrado, numero_sei="2026-0301/JARI", id_proc_sei="30301", faixa="VERDE",
+        classe="hipotese_esgotada", encaminhamento="publicar_intempestivo", prob=0.97,
+    )
+    t0 = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    upsert_caixa_espelho(banco_migrado, [ObservacaoEspelho(
+        processo_id=processo_id, id_procedimento_sei="30301", observado_em=t0,
+        responsavel_login="joao", responsavel_nome="João", marcador_nome="06 - JULGAR - JOÃO")])
+
+    assert registrar_parecer_espelho(banco_migrado, processo_id=processo_id, id_procedimento_sei="30301",
+                                     id_documento_parecer="901", protocolo_parecer="0001234", criado_em=t0)
+    # retry do mesmo documento mais tarde: não muda a data de criação nem apaga o protocolo
+    assert registrar_parecer_espelho(banco_migrado, processo_id=processo_id, id_procedimento_sei="30301",
+                                     id_documento_parecer="901", protocolo_parecer=None,
+                                     criado_em=datetime.now(timezone.utc))
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT responsavel_login, marcador_nome, observado_em, protocolo_parecer, parecer_criado_em "
+                        "FROM caixa.caixa_espelho WHERE processo_id = %s", (processo_id,))
+            assert cur.fetchone() == ("joao", "06 - JULGAR - JOÃO", t0, "0001234", t0)   # o resto não mexe
+            cur.execute("SELECT status, id_documento_parecer, dias_pendente_assinatura FROM caixa.caixa_status "
+                        "WHERE processo_id = %s", (processo_id,))
+            status, id_doc, dias = cur.fetchone()
+            assert (status, id_doc) == ("PARECER_CRIADO", "901")
+            assert dias >= 11  # noqa: PLR2004 (o parecer foi criado há 12 dias, contado no fuso de São Paulo)
+        assert registrar_bloco_espelho(banco_migrado, processo_id=processo_id, id_documento_parecer="901",
+                                       id_bloco_assinatura="77")
+        registrar_bloco_espelho(banco_migrado, processo_id=processo_id, id_documento_parecer="999",
+                                id_bloco_assinatura="78")   # bloco de outro parecer: não mexe na linha
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, id_bloco_assinatura FROM caixa.caixa_status WHERE processo_id = %s",
+                        (processo_id,))
+            assert cur.fetchone() == ("AGUARDANDO_ASSINATURA", "77")
+    finally:
+        conn.close()
+
+
+def test_parecer_sem_linha_no_espelho_cria_a_linha(banco_migrado: str) -> None:
+    processo_id, _ = _inserir_processo_e_predicao(
+        banco_migrado, numero_sei="2026-0302/JARI", id_proc_sei="30302", faixa="VERDE",
+        classe="hipotese_esgotada", encaminhamento="publicar_intempestivo", prob=0.97,
+    )
+    assert registrar_parecer_espelho(banco_migrado, processo_id=processo_id, id_procedimento_sei="30302",
+                                     id_documento_parecer="902", protocolo_parecer="0001235",
+                                     criado_em=datetime.now(timezone.utc))
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT origem, na_caixa, id_documento_parecer FROM caixa.caixa_espelho WHERE processo_id = %s",
+                        (processo_id,))
+            assert cur.fetchone() == ("ESCRITA_PIPELINE", True, "902")
+    finally:
+        conn.close()
+
+
+def test_rodada_da_pipeline_e_registrada(banco_migrado: str) -> None:
+    execucao_id = iniciar_execucao_pipeline(banco_migrado, flow_run_id="run-teste", limite=1000)
+    assert execucao_id
+    assert concluir_execucao_pipeline(banco_migrado, execucao_id, estado="CONCLUIDA", processados=2, erros=1,
+                                      tempos_por_etapa={"ia": 40.5, "parecer": 12.0})
+    conn = psycopg2.connect(banco_migrado)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT estado, limite, processados, erros, tempos_por_etapa, concluido_em IS NOT NULL "
+                        "FROM caixa.execucoes_pipeline WHERE execucao_id = %s", (execucao_id,))
+            assert cur.fetchone() == ("CONCLUIDA", 1000, 2, 1, {"ia": 40.5, "parecer": 12.0}, True)
+    finally:
+        conn.close()
+
+
 def test_degradacao_graciosa_banco_staging_v013(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1144,3 +1222,20 @@ def test_migracao_015_backfill_parecer_erros_individuais_e_filtro_jarista_inativ
             )
     finally:
         conn.close()
+
+
+def test_sem_a_migracao_014_a_pipeline_so_avisa(banco_migrado: str) -> None:
+    conn = psycopg2.connect(banco_migrado)
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute("DROP TABLE caixa.execucoes_pipeline CASCADE")
+        cur.execute("ALTER TABLE caixa.caixa_espelho DROP COLUMN protocolo_parecer CASCADE")
+    conn.close()
+    processo_id, _ = _inserir_processo_e_predicao(
+        banco_migrado, numero_sei="2026-0303/JARI", id_proc_sei="30303", faixa="VERDE",
+        classe="hipotese_esgotada", encaminhamento="publicar_intempestivo", prob=0.97,
+    )
+    assert iniciar_execucao_pipeline(banco_migrado, flow_run_id=None, limite=10) is None
+    assert registrar_parecer_espelho(banco_migrado, processo_id=processo_id, id_procedimento_sei="30303",
+                                     id_documento_parecer="903", protocolo_parecer="1",
+                                     criado_em=datetime.now(timezone.utc)) is False

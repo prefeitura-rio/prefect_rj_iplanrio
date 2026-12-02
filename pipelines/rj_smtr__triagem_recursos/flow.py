@@ -216,6 +216,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     jaristas_override: list[str] | None = None,
     mapa_modelos: dict[str, Any] | None = None,
     modo_parecer: str | None = None,
+    registrar_execucao: bool = True,
 ) -> dict[str, Any]:
     """Orquestra triagem por IA, distribuição equilibrada entre jaristas e ações seguras no SEI."""
     garantir_nivel_logs_pipeline()
@@ -270,15 +271,16 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
 
     db_url_exec: str | None = None
     execucao_id: str | None = None
-    try:
-        db_url_exec = resolver_banco_url(is_local)
-        execucao_id = iniciar_execucao_pipeline(
-            db_url_exec,
-            flow_run_id=_obter_flow_run_id_prefect(),
-            limite=limite_lote,
-        )
-    except Exception as exc_exec:
-        logger.warning("Não foi possível abrir telemetria em caixa.execucoes_pipeline: %s", exc_exec)
+    if registrar_execucao:
+        try:
+            db_url_exec = resolver_banco_url(is_local)
+            execucao_id = iniciar_execucao_pipeline(
+                db_url_exec,
+                flow_run_id=_obter_flow_run_id_prefect(),
+                limite=limite_lote,
+            )
+        except Exception as exc_exec:
+            logger.warning("Não foi possível abrir telemetria em caixa.execucoes_pipeline: %s", exc_exec)
 
     resultados: list[dict[str, Any]] = []
     plano_distribuicao = None

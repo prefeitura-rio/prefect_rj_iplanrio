@@ -404,14 +404,14 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
         finally:
             conn.close()
 
-        assert linhas_looker["10001"][0] == "PARECER_CRIADO"
+        assert linhas_looker["10001"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
         assert linhas_looker["10001"][1].endswith(" - JULGADOS")
         assert linhas_looker["10001"][2] == "ESCRITA_PIPELINE"
         assert linhas_looker["10001"][3] is True
         assert linhas_looker["10001"][4] is not None
         assert linhas_looker["10001"][5] == "2110001"
 
-        assert linhas_looker["10002"][0] == "PARECER_CRIADO"
+        assert linhas_looker["10002"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
         assert linhas_looker["10002"][1].endswith(" - GIT - PRESCRIÇÃO")
         assert linhas_looker["10002"][3] is True
 
@@ -834,7 +834,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 assert row_r1 is not None
                 relator_original = str(row_r1[0])
                 assert row_r1[1] is None
-                assert row_r1[2] == "PARECER_CRIADO"
+                assert row_r1[2] == "AGUARDANDO_ASSINATURA"  # parecer já no bloco, mesmo com o marcador pendente
                 assert row_r1[3] is not None
 
                 # Infla artificialmente a carga do relator_original para provar que a retomada
@@ -901,7 +901,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 row_r2 = cur.fetchone()
                 assert row_r2 is not None
                 assert str(row_r2[0]) == relator_original
-                assert row_r2[1] == "PARECER_CRIADO"
+                assert row_r2[1] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
                 assert str(row_r2[2]).endswith(" - JULGADOS")
                 assert row_r2[3] is True
         finally:
@@ -1117,7 +1117,7 @@ def test_flow_e2e_catch_up_fernanda_fail_fast_priscila_blindagem_e_telemetria_01
                 assert linhas[pid_auto][2] is not None
                 assert linhas[pid_auto][3] is not None
                 assert linhas[pid_auto][4] is not None
-                assert linhas[pid_auto][5] == "PARECER_CRIADO"
+                assert linhas[pid_auto][5] == "AGUARDANDO_ASSINATURA"
             for pid_hitl in ("10004", "10005", "10006"):
                 assert linhas[pid_hitl][0] == "26235232"
                 assert linhas[pid_hitl][1] == "FERNANDA - JULGAR"

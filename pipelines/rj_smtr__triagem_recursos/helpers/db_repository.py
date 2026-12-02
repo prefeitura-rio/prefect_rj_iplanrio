@@ -38,6 +38,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 import psycopg2
+import psycopg2.errors
 from psycopg2.extras import RealDictCursor, execute_values
 
 from pipelines.rj_smtr__triagem_recursos.constants import (
@@ -1558,6 +1559,145 @@ def registrar_evento_pipeline(  # noqa: PLR0913
     finally:
         if conexao_propria:
             active_conn.close()
+
+
+# Migração 014 ainda não aplicada (coluna/tabela ausente) ou sem GRANT: a rodada segue, só não registra.
+_ERROS_SCHEMA_014 = (
+    psycopg2.errors.UndefinedColumn,
+    psycopg2.errors.UndefinedTable,
+    psycopg2.errors.InsufficientPrivilege,
+)
+
+
+def registrar_parecer_espelho(  # noqa: PLR0913
+    db_url: str,
+    *,
+    processo_id: str,
+    id_procedimento_sei: str,
+    id_documento_parecer: str,
+    protocolo_parecer: str | None,
+    criado_em: datetime,
+    conn: Any | None = None,
+) -> bool:
+    """Grava em ``caixa.caixa_espelho`` o parecer criado pela pipeline (colunas da migração 014).
+
+    Não altera responsável, marcador nem ``observado_em``. ``parecer_criado_em`` guarda a primeira gravação
+    do mesmo documento (um retry não "rejuvenesce" o parecer).
+
+    :returns: ``True`` se gravou; ``False`` se o banco ainda não tem a migração 014 (só registra aviso).
+    """
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "registrar_parecer_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            cursor.execute(
+                query,
+                (
+                    processo_id,
+                    id_procedimento_sei,
+                    criado_em,
+                    id_documento_parecer,
+                    (protocolo_parecer or "").strip() or None,
+                    criado_em,
+                ),
+            )
+        active_conn.commit()
+        return True
+    except _ERROS_SCHEMA_014 as exc:
+        active_conn.rollback()
+        logger.warning("Parecer não gravado no espelho (migração 014 ausente?): %s", type(exc).__name__)
+        return False
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+
+def registrar_bloco_espelho(
+    db_url: str,
+    *,
+    processo_id: str,
+    id_documento_parecer: str,
+    id_bloco_assinatura: str,
+    conn: Any | None = None,
+) -> bool:
+    """Grava em ``caixa.caixa_espelho`` o bloco de assinatura do parecer (coluna da migração 014).
+
+    :returns: ``True`` se gravou; ``False`` se o banco ainda não tem a migração 014 (só registra aviso).
+    """
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "registrar_bloco_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            cursor.execute(query, (str(id_bloco_assinatura), processo_id, str(id_documento_parecer)))
+        active_conn.commit()
+        return True
+    except _ERROS_SCHEMA_014 as exc:
+        active_conn.rollback()
+        logger.warning("Bloco não gravado no espelho (migração 014 ausente?): %s", type(exc).__name__)
+        return False
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def concluir_execucao_pipeline(  # noqa: PLR0913
+    db_url: str,
+    execucao_id: str | None,
+    *,
+    estado: str,
+    processados: int,
+    erros: int,
+    tempos_por_etapa: dict[str, float],
+    erro: str | None = None,
+) -> bool:
+    """Fecha a rodada com contagens e o tempo somado por etapa. Nunca levanta exceção.
+
+    :param erro: Só tipo/código do erro; nunca dado de processo.
+    """
+    if not execucao_id:
+        return False
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "concluir_execucao_pipeline",
+        tabela_execucoes=TABELA_EXECUCOES_PIPELINE,
+    )
+    tempos = {k: round(float(v), 3) for k, v in tempos_por_etapa.items() if v is not None}
+    try:
+        conn = psycopg2.connect(db_url)
+    except Exception as exc:
+        logger.warning("Rodada %s não fechada (sem conexão): %s", execucao_id, type(exc).__name__)
+        return False
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                query,
+                (estado, max(0, int(processados)), max(0, int(erros)), json.dumps(tempos), erro, execucao_id),
+            )
+        conn.commit()
+        return True
+    except Exception as exc:
+        conn.rollback()
+        logger.warning("Rodada %s não fechada: %s", execucao_id, type(exc).__name__)
+        return False
+    finally:
+        conn.close()
 
 
 def consultar_eventos_acoes_sei(
