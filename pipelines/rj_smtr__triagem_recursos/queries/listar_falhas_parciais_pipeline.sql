@@ -47,6 +47,15 @@ WHERE ce.origem = 'ESCRITA_PIPELINE'
         AND ev_q.tipo = 'NEGADO'
         AND COALESCE(ev_q.detalhes->>'quarentena', 'false') = 'true'
   )
+  AND EXISTS (
+      SELECT 1
+      FROM $tabela_papeis pp
+      WHERE lower(btrim(pp.usuario_sei)) = lower(
+          COALESCE(NULLIF(btrim(ce.responsavel_login), ''), ev_ini.detalhes->>'para')
+      )
+        AND pp.papel = 'JARISTA'
+        AND pp.ativo = TRUE
+  )
   AND (%s::uuid[] IS NULL OR p.processo_id = ANY(%s::uuid[]))
 ORDER BY ev_ini.criado_em ASC, p.numero_processo_sei ASC
 LIMIT %s;

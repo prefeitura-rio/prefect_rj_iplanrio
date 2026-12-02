@@ -17,6 +17,7 @@ WHERE cs.status = 'PRONTO_PARA_DISTRIBUIR'
   AND p.id_procedimento_sei IS NOT NULL
   AND btrim(p.id_procedimento_sei) <> ''
   AND (%s::uuid[] IS NULL OR p.processo_id = ANY(%s::uuid[]))
+  AND (%s::uuid[] IS NULL OR NOT (p.processo_id = ANY(%s::uuid[])))
 ORDER BY
     (p.data_autuacao IS NULL),
     p.data_autuacao ASC,
