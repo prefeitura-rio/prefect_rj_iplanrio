@@ -14,10 +14,8 @@
 --
 -- Compatível com o que já está gravado: um HOMOLOGADO completo sem colunas novas no espelho ainda conta (com `id_bloco`
 -- nos detalhes = aguardando assinatura; sem = parecer criado). Estritamente aditiva e idempotente (pode rodar de novo).
--- NÃO trata de privilégios. Para a infra aplicar (staging/prod; em dev estão em db/seeds/dev.sql):
---   GRANT SELECT, INSERT, UPDATE ON caixa.execucoes_pipeline TO pipeline;
---   GRANT SELECT ON caixa.execucoes_pipeline TO mcp;
---   (as colunas novas do espelho e das views herdam os GRANTs que as tabelas e views já têm)
+-- Privilégios: a tabela nova recebe os mesmos papéis que já têm acesso a caixa.caixa_espelho (ver o fim da seção 2);
+-- as colunas novas do espelho e das views herdam os GRANTs que as tabelas e views já têm.
 
 -- 1. Parecer, bloco e assinatura no espelho. -----------------------------------------------------------------------
 ALTER TABLE caixa.caixa_espelho
@@ -62,6 +60,29 @@ CREATE TABLE IF NOT EXISTS caixa.execucoes_pipeline (
 );
 
 CREATE INDEX IF NOT EXISTS execucoes_pipeline_recentes_idx ON caixa.execucoes_pipeline (iniciado_em DESC);
+
+-- Quem já grava no espelho (a pipeline, seja qual for o nome do papel dela) também grava as rodadas; quem só lê o
+-- espelho só lê as rodadas. Copia os GRANTs explícitos de caixa.caixa_espelho, então não depende do nome do papel.
+DO $$
+DECLARE
+    papel TEXT;
+BEGIN
+    FOR papel IN
+        SELECT DISTINCT grantee FROM information_schema.role_table_grants
+        WHERE table_schema = 'caixa' AND table_name = 'caixa_espelho' AND privilege_type = 'INSERT'
+          AND grantee NOT IN ('PUBLIC', current_user)
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE ON caixa.execucoes_pipeline TO %I', papel);
+    END LOOP;
+    FOR papel IN
+        SELECT DISTINCT grantee FROM information_schema.role_table_grants
+        WHERE table_schema = 'caixa' AND table_name = 'caixa_espelho' AND privilege_type = 'SELECT'
+          AND grantee NOT IN ('PUBLIC', current_user)
+    LOOP
+        EXECUTE format('GRANT SELECT ON caixa.execucoes_pipeline TO %I', papel);
+    END LOOP;
+END
+$$;
 
 -- 3. Status. Mesmas colunas da 012 na mesma ordem, novas no fim (CREATE OR REPLACE mantém GRANTs e dependentes). ------
 --    A ordem do CASE é a precedência. Assinado-e-tramitado cai em ENCAMINHADO (saiu da caixa: o resto não importa).

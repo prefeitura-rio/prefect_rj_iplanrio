@@ -42,15 +42,17 @@ def listar_migracoes_combinadas(diretorios: list[Path]) -> list[tuple[int, Path]
     for diretorio in diretorios:
         if not diretorio.exists():
             continue
+        vistas_no_dir: dict[int, Path] = {}
         for arq in sorted(diretorio.glob("*.sql")):
             match = PADRAO_MIGRACAO.match(arq.name)
             if not match:
                 raise ValueError(f"Nome de migração inválido: {arq.name} (esperado NNN_nome.sql)")
             versao = int(match.group(1))
-            if versao in achadas:
+            if versao in vistas_no_dir:
                 raise ValueError(
-                    f"Migração duplicada {versao:03d}: {achadas[versao]} e {arq}"
+                    f"Migração duplicada {versao:03d}: {vistas_no_dir[versao]} e {arq}"
                 )
+            vistas_no_dir[versao] = arq
             achadas[versao] = arq
     return sorted(achadas.items(), key=lambda item: item[0])
 

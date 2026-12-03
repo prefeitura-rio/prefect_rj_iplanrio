@@ -6,29 +6,24 @@
 --    do evento `HOMOLOGADO` em `public.eventos`. Por isso, 63 registros antigos (`ESCRITA_PIPELINE`)
 --    ficaram com `id_documento_parecer IS NULL` no espelho, embora o parecer exista no SEI e no
 --    evento `HOMOLOGADO`. Este backfill copia esses campos apenas onde ainda estão nulos (`IS NULL`),
---    preservando 100% dos registros novos e respeitando a constraint `caixa_espelho_parecer_coerente`.
+--    preservando 100% dos registros novos, sem alterar `parecer_assinado` (NULL = não conferido) nem
+--    `atualizado_em` (data da última sincronização com o SEI), respeitando `caixa_espelho_parecer_coerente`.
 --
 -- 2. Tabela `caixa.execucoes_pipeline_erros`:
 --    A tabela `caixa.execucoes_pipeline` (014) guarda apenas o contador agregado `erros` e um texto
---    curto `erro` por rodada. Quando um lote falha em processos individuais (ex.: HTTP 504 na Etapa 1
---    ou erro de pré-checagem), não havia trilha estruturada por processo/etapa no banco para auditoria
---    quando o log do terminal não ficava salvo.
---    Esta tabela registra 1 linha por erro individual da pipeline sem poluir `public.eventos` (que
---    pertence ao domínio operacional compartilhado com o MCP) e sem armazenar conteúdo textual/PII
---    de processos — apenas códigos, etapa, motivo, status HTTP e mensagem técnica sanitizada.
+--    curto `erro` por rodada. Esta tabela registra 1 linha por erro individual da pipeline sem poluir
+--    `public.eventos` e sem armazenar conteúdo textual/PII de processos — apenas códigos, etapa,
+--    motivo, status HTTP e mensagem técnica sanitizada (<= 400 chars).
 --
 -- Estritamente aditiva e idempotente (pode ser executada novamente com segurança).
--- NÃO trata de privilégios. Para a infra aplicar (staging/prod; em dev o dono do schema já possui):
---   GRANT SELECT, INSERT ON caixa.execucoes_pipeline_erros TO pipeline;
---   GRANT SELECT ON caixa.execucoes_pipeline_erros TO mcp;
+-- Privilégios: a tabela nova recebe os mesmos papéis que já têm acesso a caixa.caixa_espelho
+-- (SELECT e INSERT para quem grava no espelho; SELECT para quem só lê).
 
 -- 1. Backfill idempotente de pareceres pré-Migração 014 no espelho da caixa. -----------------------------------------
 UPDATE caixa.caixa_espelho AS e
 SET id_documento_parecer = src.id_doc,
     protocolo_parecer    = COALESCE(e.protocolo_parecer, src.proto_doc),
-    parecer_criado_em    = COALESCE(e.parecer_criado_em, src.criado_em),
-    parecer_assinado     = COALESCE(e.parecer_assinado, FALSE),
-    atualizado_em        = CURRENT_TIMESTAMP
+    parecer_criado_em    = COALESCE(e.parecer_criado_em, src.criado_em)
 FROM (
     SELECT DISTINCT ON (ev.processo_id)
         ev.processo_id,
@@ -74,9 +69,25 @@ CREATE TABLE IF NOT EXISTS caixa.execucoes_pipeline_erros (
     motivo         VARCHAR(64) NOT NULL,                              -- ex.: falha_atribuicao, falha_consulta_sei, falha_criacao_parecer
     codigo_http    INTEGER CHECK (codigo_http IS NULL OR (codigo_http >= 100 AND codigo_http <= 599)),
     tentativas     INTEGER NOT NULL DEFAULT 1 CHECK (tentativas >= 1),
-    erro_resumo    TEXT,                                              -- mensagem técnica sanitizada (sem credenciais/PII, <= 400 chars)
+    erro_resumo    TEXT CHECK (length(erro_resumo) <= 400),           -- mensagem técnica sanitizada (sem credenciais/PII)
     ocorrido_em    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Garante a constraint mesmo se a tabela já tiver sido criada antes sem o limite de tamanho.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'caixa.execucoes_pipeline_erros'::regclass
+          AND conname = 'execucoes_pipeline_erros_erro_resumo_check'
+    ) THEN
+        ALTER TABLE caixa.execucoes_pipeline_erros
+            ADD CONSTRAINT execucoes_pipeline_erros_erro_resumo_check
+            CHECK (length(erro_resumo) <= 400);
+    END IF;
+END
+$$;
 
 -- Permite auditar rapidamente o breakdown de erros de uma rodada por etapa e motivo.
 CREATE INDEX IF NOT EXISTS execucoes_pipeline_erros_exec_idx
@@ -85,3 +96,25 @@ CREATE INDEX IF NOT EXISTS execucoes_pipeline_erros_exec_idx
 -- Permite consultar o histórico recente de falhas técnicas de um processo específico.
 CREATE INDEX IF NOT EXISTS execucoes_pipeline_erros_proc_idx
     ON caixa.execucoes_pipeline_erros (processo_id, ocorrido_em DESC);
+
+-- Copia os GRANTs explícitos de caixa.caixa_espelho: SELECT e INSERT para quem grava; SELECT para quem só lê.
+DO $$
+DECLARE
+    papel TEXT;
+BEGIN
+    FOR papel IN
+        SELECT DISTINCT grantee FROM information_schema.role_table_grants
+        WHERE table_schema = 'caixa' AND table_name = 'caixa_espelho' AND privilege_type = 'INSERT'
+          AND grantee NOT IN ('PUBLIC', current_user)
+    LOOP
+        EXECUTE format('GRANT SELECT, INSERT ON caixa.execucoes_pipeline_erros TO %I', papel);
+    END LOOP;
+    FOR papel IN
+        SELECT DISTINCT grantee FROM information_schema.role_table_grants
+        WHERE table_schema = 'caixa' AND table_name = 'caixa_espelho' AND privilege_type = 'SELECT'
+          AND grantee NOT IN ('PUBLIC', current_user)
+    LOOP
+        EXECUTE format('GRANT SELECT ON caixa.execucoes_pipeline_erros TO %I', papel);
+    END LOOP;
+END
+$$;
