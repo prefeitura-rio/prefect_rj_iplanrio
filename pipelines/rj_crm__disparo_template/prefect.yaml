@@ -481,6 +481,7 @@ deployments:
           batch_size: 8500
           batch_sleep_minutes: 5
           query_file: queries/smtr/smtr_rio_rotativo_novas_vagas.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Sistema Rio - Novas linhas de ônibus (one-shot)
       - cron: "0 17 * * *"
@@ -500,6 +501,7 @@ deployments:
           batch_size: 20000
           batch_sleep_minutes: 3
           query_file: queries/smtr/smtr_sistema_rio_novas_linhas_onibus.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Novas linhas de ônibus Conexão BRT (Ilha e Jacarepaguá) (one-shot)
       # Reenvio de 27/11/2026: a query já exclui quem teve disparo hoje e devolve quem falhou nesta
@@ -522,6 +524,7 @@ deployments:
           batch_size: 6000
           batch_sleep_minutes: 5
           query_file: queries/smtr/smtr_novas_linhas_onibus.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Sistema Rio - Aviso de próxima etapa na região (Template 3, one-shot)
       - cron: "0 17 * * *"
@@ -540,6 +543,7 @@ deployments:
           batch_size: 20000
           batch_sleep_minutes: 3
           query_file: queries/smtr/smtr_sistema_rio_proxima_etapa.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Novo terminal no bairro (Template 4, one-shot)
       - cron: "0 17 * * *"
@@ -558,6 +562,7 @@ deployments:
           batch_size: 20000
           batch_sleep_minutes: 3
           query_file: queries/smtr/smtr_novos_terminais_no_bairro.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Novos terminais: resumo regional (Template 5, one-shot)
       - cron: "0 17 * * *"
@@ -576,6 +581,7 @@ deployments:
           batch_size: 20000
           batch_sleep_minutes: 3
           query_file: queries/smtr/smtr_novos_terminais.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
       # SMTR - Terminais: conexões disponíveis (Template 6, one-shot)
       # TODO: confirmar nome do HSM e da Data Extension (provisórios)
@@ -595,6 +601,7 @@ deployments:
           batch_size: 20000
           batch_sleep_minutes: 3
           query_file: queries/smtr/smtr_terminais_conexoes.sql
+          query_replacements: {"limite_linhas_placeholder": 1000000}
 
   - name: rj-crm--disparo-template-sf--prod
     version: '{{ get-commit-hash.stdout }}'

@@ -220,3 +220,5 @@ INNER JOIN base_rmi AS rmi
   ON rmi.cpf_particao = pub.cpf_particao
 INNER JOIN config_campanhas AS cfg
   ON cfg.prioridade = pub.prioridade
+-- Limite de linhas do disparo (parâmetro limite_linhas_placeholder, em query_replacements do prefect.yaml)
+LIMIT CAST({limite_linhas_placeholder} AS INT64)

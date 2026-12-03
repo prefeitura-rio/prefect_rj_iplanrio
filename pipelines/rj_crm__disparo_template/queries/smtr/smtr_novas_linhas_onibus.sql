@@ -280,3 +280,5 @@ WHERE
   p.cpf IN (SELECT cpf FROM falhas_reenviar)
   AND p.cpf NOT IN (SELECT cpf FROM impactados_hoje WHERE cpf IS NOT NULL)
   AND p.telefone NOT IN (SELECT telefone FROM impactados_hoje WHERE telefone IS NOT NULL)
+-- Limite de linhas do disparo (parâmetro limite_linhas_placeholder, em query_replacements do prefect.yaml)
+LIMIT CAST({limite_linhas_placeholder} AS INT64)
