@@ -85,11 +85,20 @@ class ClassificacaoConstants(Enum):
     # Confirma cada match das regras de taxonomia_regras: só tira rótulo, nunca põe.
     # prompts/juiz_taxonomia.txt é cópia literal de clustering_v3/prompts/coleta.txt (o
     # juiz que mediu a precisão das regras na 08_precisao); parâmetros iguais aos de lá
-    # (config/parametros.yaml, seção auditoria_precisao). Modelo = BIFROST_MODEL.
+    # (config/parametros.yaml, seção auditoria_precisao e llm.modelo_juiz). Modelo próprio
+    # (JUIZ_MODELO), separado da classificação (BIFROST_MODEL).
     # Subir JUIZ_PROMPT_VERSAO quando o .txt mudar: o recálculo só reaproveita julgamento
-    # da mesma versão e do mesmo modelo.
+    # da mesma versão e de JUIZ_MODELO ou de um dos JUIZ_MODELOS_REAPROVEITAVEIS.
+    # 03/12/2026: 3.6 -> 3.8 e lote 50 -> 10, igual ao clustering (01/12: com lote 50 o aceite
+    # oscilava conforme a ordem dos textos; com 3.8 + lote 10 a amplitude entre repetições caiu
+    # de 0,44 para 0,08). Por enquanto os julgamentos do 3.6 continuam valendo (rejulgar a base
+    # inteira são ~104 mil julgamentos): só regra nova ou alterada passa pelo 3.8. Tirar o 3.6
+    # da lista rejulga tudo no próximo recálculo. O modelo_juiz da sessão fica com o do último
+    # julgamento feito nela.
+    JUIZ_MODELO = "salesforce/gemini-3.8-flash"
+    JUIZ_MODELOS_REAPROVEITAVEIS = ("salesforce/gemini-3.6-flash",)
     JUIZ_PROMPT_VERSAO = "v1"
-    JUIZ_TAMANHO_LOTE = 50
+    JUIZ_TAMANHO_LOTE = 10
     JUIZ_THINKING_BUDGET = 1000
     JUIZ_MAX_OUTPUT_TOKENS = 8192
     JUIZ_TENTATIVAS_JSON = 3  # JSON inválido: repete a chamada (igual a 04_coleta.julga)
