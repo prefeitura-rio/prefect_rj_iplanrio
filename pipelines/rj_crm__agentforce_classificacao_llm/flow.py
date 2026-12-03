@@ -75,6 +75,7 @@ def rj_crm__agentforce_classificacao_llm(
     lookback_days: int = C.LOOKBACK_DAYS.value,
     bifrost_base_url: str = C.BIFROST_BASE_URL.value,
     bifrost_model: str = C.BIFROST_MODEL.value,
+    juiz_model: str = C.JUIZ_MODELO.value,
     max_workers: int = C.MAX_WORKERS.value,
     max_tentativas_llm: int = C.MAX_TENTATIVAS_LLM.value,
     espera_inicial_segundos: int = C.ESPERA_INICIAL_SEGUNDOS.value,
@@ -96,7 +97,7 @@ def rj_crm__agentforce_classificacao_llm(
     cfg_juiz = ConfigJuiz(
         bf_key=bf_key,
         base_url=bifrost_base_url,
-        modelo=bifrost_model,
+        modelo=juiz_model,
         prompt_versao=C.JUIZ_PROMPT_VERSAO.value,
         tamanho_lote=C.JUIZ_TAMANHO_LOTE.value,
         thinking_budget=C.JUIZ_THINKING_BUDGET.value,
@@ -105,6 +106,7 @@ def rj_crm__agentforce_classificacao_llm(
         max_workers=max_workers,
         max_tentativas=max_tentativas_llm,
         espera_inicial=espera_inicial_segundos,
+        modelos_reaproveitaveis=C.JUIZ_MODELOS_REAPROVEITAVEIS.value,
     )
 
     # Modo alternativo do flow: a taxonomia (catálogo de regras) mudou e as sessões já
