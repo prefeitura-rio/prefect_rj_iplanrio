@@ -404,14 +404,14 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
         finally:
             conn.close()
 
-        assert linhas_looker["10001"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
+        assert linhas_looker["10001"][0] == "PARECER_CRIADO"  # parecer sem bloco (CRIAR_BLOCO_ASSINATURA=False)
         assert linhas_looker["10001"][1].endswith(" - JULGADOS")
         assert linhas_looker["10001"][2] == "ESCRITA_PIPELINE"
         assert linhas_looker["10001"][3] is True
         assert linhas_looker["10001"][4] is not None
         assert linhas_looker["10001"][5] == "2110001"
 
-        assert linhas_looker["10002"][0] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
+        assert linhas_looker["10002"][0] == "PARECER_CRIADO"  # parecer sem bloco (CRIAR_BLOCO_ASSINATURA=False)
         assert linhas_looker["10002"][1].endswith(" - GIT - PRESCRIÇÃO")
         assert linhas_looker["10002"][3] is True
 
@@ -449,7 +449,7 @@ def test_flow_e2e_completo_com_mock_sei_postgres_e_idempotencia_de_lote(  # noqa
 
 
 @pytest.mark.filterwarnings("ignore:.*timeout.*:DeprecationWarning:starlette.testclient")
-def test_flow_modo_apenas_distribuicao_aproveita_triados_sem_chamar_llm(
+def test_flow_modo_apenas_distribuicao_aproveita_triados_sem_chamar_llm(  # noqa: PLR0915
     pg_temp_e2e: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -534,7 +534,8 @@ def test_flow_modo_apenas_distribuicao_aproveita_triados_sem_chamar_llm(
         assert sumario_dry["distribuicao_sei"]["pareceres_inseridos"] == 0
         assert sumario_dry["distribuicao_sei"]["marcadores_aplicados"] == 0
 
-        # Agora com escrita real (dry_run_acoes_sei=False) -> distribui os 6 casos sem tocar na LLM!
+        # Agora com escrita real (dry_run_acoes_sei=False) e default incluir_parecer_verdes=False:
+        # distribui os 6 casos sem tocar na LLM, 100% marcador JULGAR, 0 pareceres e 0 blocos!
         sumario_real = rj_smtr__triagem_recursos(
             is_local=True,
             apenas_distribuicao=True,
@@ -545,10 +546,17 @@ def test_flow_modo_apenas_distribuicao_aproveita_triados_sem_chamar_llm(
         dist = sumario_real["distribuicao_sei"]
         assert dist["dry_run"] is False
         assert dist["concluidos"] == 6
-        assert dist["pareceres_inseridos"] == 3
+        assert dist["pareceres_inseridos"] == 0
         assert dist["marcadores_aplicados"] == 6
         assert dist["equilibrio_hitl_depois_dif"] <= 1
         assert dist["equilibrio_total_depois_dif"] <= 1
+        for pid in ("10001", "10002", "10003", "10004", "10005", "10006"):
+            pareceres_proc = [d for d in cliente.listar_documentos_processo(pid) if d["tipo"] == "Parecer"]
+            assert pareceres_proc == []
+            marcadores_proc = cliente.listar_andamentos_marcadores(f"2026-0000{pid[-1]}/JARI")
+            assert marcadores_proc
+            assert marcadores_proc[0].nome_marcador.endswith(" - JULGAR")
+        assert mock_sei_server._BLOCOS_ASSINATURA == {}
 
     # Confirma que os custos e tempos originais em predicoes_pipeline permaneceram intactos
     conn = psycopg2.connect(pg_temp_e2e)
@@ -660,11 +668,13 @@ def test_prefect_yaml_tags_code_owner_e_consistencia_schedules() -> None:
     stg_params = deps["rj-smtr--triagem-recursos--staging"]["parameters"]
     assert stg_params["aplicar_acoes_sei"] is True
     assert stg_params["dry_run_acoes_sei"] is False
+    assert stg_params["incluir_parecer_verdes"] is False
 
     prod_dep = deps["rj-smtr--triagem-recursos--prod"]
     prod_params = prod_dep["parameters"]
     assert prod_params["aplicar_acoes_sei"] is True
     assert prod_params["dry_run_acoes_sei"] is True
+    assert prod_params["incluir_parecer_verdes"] is False
 
     schedules = prod_dep.get("schedules") or []
     assert len(schedules) >= 1
@@ -834,7 +844,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 assert row_r1 is not None
                 relator_original = str(row_r1[0])
                 assert row_r1[1] is None
-                assert row_r1[2] == "AGUARDANDO_ASSINATURA"  # parecer já no bloco, mesmo com o marcador pendente
+                assert row_r1[2] == "PARECER_CRIADO"  # parecer sem bloco (CRIAR_BLOCO_ASSINATURA=False)
                 assert row_r1[3] is not None
 
                 # Infla artificialmente a carga do relator_original para provar que a retomada
@@ -874,6 +884,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
             incluir_parecer_verdes=True,
             mapa_modelos=MAPA_MODELOS_MOCK,
             max_rps_soap=100.0,
+            executar_sincronizacao_caixa=False,
         )
 
         dist_r2 = sumario_r2["distribuicao_sei"]
@@ -901,7 +912,7 @@ def test_auto_cura_falha_parcial_preserva_relator_entre_execucoes_do_flow(  # no
                 row_r2 = cur.fetchone()
                 assert row_r2 is not None
                 assert str(row_r2[0]) == relator_original
-                assert row_r2[1] == "AGUARDANDO_ASSINATURA"  # parecer no bloco do jarista
+                assert row_r2[1] == "PARECER_CRIADO"  # parecer sem bloco (CRIAR_BLOCO_ASSINATURA=False)
                 assert str(row_r2[2]).endswith(" - JULGADOS")
                 assert row_r2[3] is True
         finally:
@@ -1076,6 +1087,7 @@ def test_flow_e2e_catch_up_fernanda_fail_fast_priscila_blindagem_e_telemetria_01
             incluir_parecer_verdes=True,
             mapa_modelos=MAPA_MODELOS_MOCK,
             max_rps_soap=100.0,
+            executar_sincronizacao_caixa=False,
         )
 
         dist = sumario["distribuicao_sei"]
@@ -1117,7 +1129,7 @@ def test_flow_e2e_catch_up_fernanda_fail_fast_priscila_blindagem_e_telemetria_01
                 assert linhas[pid_auto][2] is not None
                 assert linhas[pid_auto][3] is not None
                 assert linhas[pid_auto][4] is not None
-                assert linhas[pid_auto][5] == "AGUARDANDO_ASSINATURA"
+                assert linhas[pid_auto][5] == "PARECER_CRIADO"
             for pid_hitl in ("10004", "10005", "10006"):
                 assert linhas[pid_hitl][0] == "26235232"
                 assert linhas[pid_hitl][1] == "FERNANDA - JULGAR"

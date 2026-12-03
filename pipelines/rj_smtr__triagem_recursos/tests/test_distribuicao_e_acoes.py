@@ -660,7 +660,7 @@ def test_gating_classes_auto_parecer_em_execucao_real() -> None:
     res = executar_acoes_plano_sei(
         plano,
         sei_fake,  # type: ignore[arg-type]
-        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True),
         repositorio=repo_mem,
     )
 
@@ -707,7 +707,12 @@ def test_recuperacao_falha_parcial_etapa3_nao_repete_atribuicao_nem_duplica_pare
     sei_fake = _ClienteSeiFakeInstrumentado([_EstadoProcFake(id_procedimento="90100", protocolo="2026-0100/JARI")])
     sei_fake.falhar_em_marcador.add("2026-0100/JARI")
     repo_mem = _RepositorioMemoriaAcoes()
-    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, atrasos_pos_atribuicao=(0.0, 0.0))
+    cfg = ConfigAcoesSEI(
+        dry_run=False,
+        mapa_modelos=MAPA_MODELOS_6_JARI,
+        atrasos_pos_atribuicao=(0.0, 0.0),
+        criar_bloco_assinatura=True,
+    )
 
     # Rodada 1: Etapas 1 e 2 passam, Etapa 3 (marcador) falha nas 3 tentativas protegidas com timeout
     res1 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem)  # type: ignore[arg-type]
@@ -819,7 +824,7 @@ def test_guardrails_anti_sobrescrita_humana_e_sigilo_abortam_sem_mutacao() -> No
     res = executar_acoes_plano_sei(
         plano,
         sei_fake,  # type: ignore[arg-type]
-        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True),
         repositorio=repo_mem,
     )
 
@@ -994,7 +999,7 @@ def test_integracao_postgres_checkpoint_retomada_caixa_status_e_looker(pg_temp_f
         [_EstadoProcFake("901", "2026-0901/JARI"), _EstadoProcFake("902", "2026-0902/JARI")]
     )
     sei_fake.falhar_em_marcador.add("2026-0901/JARI")
-    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True)
 
     # Rodada 1: p_auto falha na Etapa 3 após criar parecer; p_hitl conclui com JOAO - JULGAR
     res1 = executar_acoes_plano_sei(plano, sei_fake, cfg, db_url=pg_temp_fase3)  # type: ignore[arg-type]
@@ -1918,7 +1923,7 @@ def test_bloco_um_por_jarista_por_rodada_com_todos_os_pareceres() -> None:
     res = executar_acoes_plano_sei(
         plano,
         sei_fake,  # type: ignore[arg-type]
-        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI),
+        ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True),
         repositorio=repo_mem,
     )
 
@@ -1950,7 +1955,7 @@ def test_falha_no_bloco_nao_aplica_marcador_e_retry_so_inclui_no_bloco() -> None
         [_EstadoProcFake(id_procedimento=cand.id_procedimento_sei, protocolo=cand.numero_processo_sei)]
     )
     repo_mem = _RepositorioMemoriaAcoes()
-    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI)
+    cfg = ConfigAcoesSEI(dry_run=False, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True)
     sei_fake.falhar_em_bloco.add("600001")  # o primeiro parecer criado pelo fake
 
     r1 = executar_acoes_plano_sei(plano, sei_fake, cfg, repositorio=repo_mem).resultados[0]  # type: ignore[arg-type]
@@ -2001,7 +2006,7 @@ def test_dry_run_planeja_o_bloco_sem_criar() -> None:
     res = executar_acoes_plano_sei(
         plano,
         sei_fake,  # type: ignore[arg-type]
-        ConfigAcoesSEI(dry_run=True, mapa_modelos=MAPA_MODELOS_6_JARI),
+        ConfigAcoesSEI(dry_run=True, mapa_modelos=MAPA_MODELOS_6_JARI, criar_bloco_assinatura=True),
     )
     assert res.resultados[0].etapa_bloco == "PLANEJADA"
     assert sei_fake.blocos == {}

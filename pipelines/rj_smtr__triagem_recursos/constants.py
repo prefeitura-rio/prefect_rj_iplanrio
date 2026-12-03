@@ -155,8 +155,8 @@ MAX_REST_WRITES_SEI: int = int(obter_env("SEI_MAX_REST_WRITES", "2") or "2")
 MAX_WORKERS_ACOES_SEI: int = int(obter_env("MAX_WORKERS_ACOES_SEI", "3") or "3")
 MAX_WORKERS_PRECHECAGEM_SOAP: int = int(obter_env("MAX_WORKERS_PRECHECAGEM_SOAP", "6") or "6")
 MAX_RPS_SOAP_PADRAO: float = float(obter_env("SEI_SOAP_MAX_RPS", "2.0") or "2.0")
-# Etapa do bloco de assinatura (entre o parecer e o marcador). "false" volta ao fluxo antigo: parecer sem bloco.
-CRIAR_BLOCO_ASSINATURA: bool = (obter_env("CRIAR_BLOCO_ASSINATURA", "true") or "true").strip().lower() in (
+# Etapa do bloco de assinatura (desligada por padrão desde a daily de 02/12/2026: MCP/API cria parecer e bloco).
+CRIAR_BLOCO_ASSINATURA: bool = (obter_env("CRIAR_BLOCO_ASSINATURA", "false") or "false").strip().lower() in (
     "1",
     "true",
     "s",
