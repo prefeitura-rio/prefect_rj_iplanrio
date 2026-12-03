@@ -421,7 +421,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
         estado_execucao = "INTERROMPIDA"
         erro_execucao = (
             f"CircuitBreakerTriagemError(falhas={exc.falhas_consecutivas},"
-            f"categoria={exc.categoria})"
+            f"motivo={exc.motivo})"
         )
         raise
     except Exception as exc:
