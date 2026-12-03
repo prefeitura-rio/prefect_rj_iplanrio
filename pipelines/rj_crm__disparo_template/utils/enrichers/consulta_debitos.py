@@ -243,5 +243,12 @@ def enrich_with_debitos_api(df: pd.DataFrame, params: dict = {}) -> pd.DataFrame
     enrichment_df = pd.DataFrame(rows, columns=[cpf_column, *OUTPUT_FIELDS])
     merged_df = df.merge(enrichment_df, on=cpf_column, how="inner")
 
+    # Contagens para a tabela de métricas do flow (utils/metrics.py); o merge não propaga attrs
+    merged_df.attrs["enricher"] = {
+        "cpfs_consultados": consultados,
+        "cpfs_com_divida": len(rows),
+        "cpfs_sem_resposta_ou_sem_divida": falhas,
+    }
+
     log(f"Débitos confirmados para {len(merged_df)} de {len(cpfs)} CPFs consultados.")
     return merged_df

@@ -136,6 +136,10 @@ def flow_sem_rede(monkeypatch, tmp_path):
         "create_log_df": _log_df,
         "create_date_partitions": lambda **_kwargs: str(tmp_path),
         "create_table_and_upload_to_gcs_task": lambda **_kwargs: None,
+        # Métricas da execução (utils/metrics.py): grava fora do contexto de flow/task do
+        # Prefect quando chamado via `.fn()`, como neste teste; sem stub, a tentativa real
+        # de salvar_metricas levanta MissingContextError ao logar a falha.
+        "salvar_metricas": lambda *_args, **_kwargs: None,
     }
     for nome, substituto in substituicoes.items():
         monkeypatch.setattr(flow, nome, substituto)
