@@ -36,6 +36,14 @@ WITH
       )
     ])
   ),
+  -- Público da SMTR: só quem consta nas tabelas de comunicados da SMTR pode receber o disparo
+  publico_smtr AS (
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_servicos_20261124`
+    UNION DISTINCT
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_paradas_20261124`
+  ),
   -- 2. Base elegível da RMI
   base_rmi AS (
     SELECT
@@ -53,7 +61,8 @@ WITH
       obito.indicador = FALSE
       AND menor_idade = FALSE
       AND (nome IS NOT NULL OR nome_social IS NOT NULL)
-      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR', 'EVITAR')
+      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR')
+      AND cpf_particao IN (SELECT cpf_particao FROM publico_smtr)
   ),
   -- 3. Consolida passageiros por código de estação/terminal (serviço) e por parada
   registros_classificados AS (
