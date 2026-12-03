@@ -58,6 +58,7 @@ from pipelines.rj_smtr__triagem_recursos.tasks import (
     task_gerar_sumario_lote,
     task_persistir_lote_resultados,
     task_sanear_candidatos_sei,
+    task_sincronizar_caixa_sei,
     task_sincronizar_referencias_sei,
     task_triar_processo_individual,
 )
@@ -78,6 +79,7 @@ def _obter_flow_run_id_prefect() -> str | None:
 def _consolidar_tempos_por_etapa(
     resultados: list[dict[str, Any]],
     resultado_acoes_sei: Any | None,
+    resultado_sincronizacao: Any | None = None,
 ) -> dict[str, float]:
     """Consolida soma de segundos por etapa compatível com ``caixa.execucoes_pipeline.tempos_por_etapa``."""
     download_s = 0.0
@@ -108,6 +110,10 @@ def _consolidar_tempos_por_etapa(
             if chave in tempos_sei:
                 val = float(tempos_sei.get(chave) or 0.0)
                 tempos[chave] = round(max(0.0, val), 3)
+
+    if resultado_sincronizacao is not None:
+        duracao_sync = float(getattr(resultado_sincronizacao, "duracao_s", 0.0) or 0.0)
+        tempos["sincronizacao"] = round(max(0.0, duracao_sync), 3)
     return tempos
 
 
@@ -116,8 +122,16 @@ def _contar_processados_e_erros(
     resultado_acoes_sei: Any | None,
     *,
     somente_distribuir: bool,
+    resultado_sincronizacao: Any | None = None,
+    somente_sincronizar: bool = False,
 ) -> tuple[int, int]:
     """Calcula totais de ``processados`` e ``erros`` da rodada para ``caixa.execucoes_pipeline``."""
+    erros_sync = int(getattr(resultado_sincronizacao, "total_erros", 0)) if resultado_sincronizacao is not None else 0
+    if somente_sincronizar:
+        if resultado_sincronizacao is None:
+            return 0, 0
+        return int(getattr(resultado_sincronizacao, "total_conferidos", 0)), erros_sync
+
     erros_triagem = sum(
         1 for r in resultados if r.get("status_fila") == StatusProcessamento.ERRO_PROCESSAMENTO.value
     )
@@ -128,14 +142,14 @@ def _contar_processados_e_erros(
     )
     if somente_distribuir or not resultados:
         if resultado_acoes_sei is None:
-            return 0, erros_triagem
+            return 0, erros_triagem + erros_sync
         proc_sei = (
             int(getattr(resultado_acoes_sei, "planejados_dry_run", 0))
             if getattr(resultado_acoes_sei, "dry_run", False)
             else int(getattr(resultado_acoes_sei, "concluidos", 0))
         )
-        return proc_sei, erros_sei
-    return len(resultados), erros_triagem + erros_sei
+        return proc_sei, erros_sei + erros_sync
+    return len(resultados), erros_triagem + erros_sei + erros_sync
 
 
 def _criar_cliente_sei_padrao(  # noqa: PLR0913
@@ -206,7 +220,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     apenas_distribuicao: bool = False,
     aplicar_acoes_sei: bool = False,
     dry_run_acoes_sei: bool = True,
-    incluir_parecer_verdes: bool = True,
+    incluir_parecer_verdes: bool = False,
     classes_auto_parecer: list[str] | None = None,
     max_rps_soap: float = MAX_RPS_SOAP_PADRAO,
     max_rest_writes_sei: int = MAX_REST_WRITES_SEI,
@@ -217,21 +231,39 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     mapa_modelos: dict[str, Any] | None = None,
     modo_parecer: str | None = None,
     registrar_execucao: bool = True,
+    executar_sincronizacao_caixa: bool = True,
+    dry_run_sincronizacao_caixa: bool | None = None,
+    estrategia_saidas_sync: str = "auto",
 ) -> dict[str, Any]:
-    """Orquestra triagem por IA, distribuição equilibrada entre jaristas e ações seguras no SEI."""
+    """Orquestra triagem por IA, distribuição equilibrada entre jaristas, ações SEI e sincronização da caixa."""
     garantir_nivel_logs_pipeline()
-    somente_distribuir = bool(apenas_distribuicao or str(modo_execucao).strip().upper() == "DISTRIBUIR_TRIADOS")
-    executar_fase_sei = bool(aplicar_acoes_sei or somente_distribuir)
+    modo_norm = str(modo_execucao).strip().upper()
+    somente_sincronizar = modo_norm == "SINCRONIZAR_CAIXA"
+    somente_distribuir = (not somente_sincronizar) and bool(
+        apenas_distribuicao or modo_norm == "DISTRIBUIR_TRIADOS"
+    )
+    executar_fase_sei = (not somente_sincronizar) and bool(aplicar_acoes_sei or somente_distribuir)
+    rodar_sincronizacao = bool(somente_sincronizar or (executar_sincronizacao_caixa and executar_fase_sei))
+    dry_run_sync = (
+        bool(dry_run_sincronizacao_caixa)
+        if dry_run_sincronizacao_caixa is not None
+        else (False if somente_sincronizar else bool(dry_run_acoes_sei))
+    )
 
     logger.info(
-        "Iniciando pipeline | Local=%s | Fonte=%s | Modo=%s | ApenasDistribuicao=%s | AcoesSEI=%s (dry_run=%s) | "
+        "Iniciando pipeline | Local=%s | Fonte=%s | Modo=%s | ApenasDistribuicao=%s | ApenasSync=%s | "
+        "AcoesSEI=%s (dry_run=%s) | SyncCaixa=%s (dry_run=%s, estrategia=%s) | "
         "Limite=%d | DownloadsSEI=%d | RestWritesSEI=%d | WorkersAcoes=%d | WorkersSOAP=%d | MaxRpsSOAP=%.1f",
         is_local,
         fonte_pdf,
         modo_execucao,
         somente_distribuir,
+        somente_sincronizar,
         executar_fase_sei,
         dry_run_acoes_sei,
+        rodar_sincronizacao,
+        dry_run_sync,
+        estrategia_saidas_sync,
         limite_lote,
         max_downloads_sei,
         max_rest_writes_sei,
@@ -252,7 +284,11 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             max_paginas = int(env_max_pag)
 
     cliente_proprio = False
-    precisa_cliente_sei = (fonte_pdf == "sei" and not somente_distribuir) or executar_fase_sei
+    precisa_cliente_sei = (
+        (not somente_sincronizar and fonte_pdf == "sei" and not somente_distribuir)
+        or executar_fase_sei
+        or rodar_sincronizacao
+    )
     if precisa_cliente_sei:
         if cliente_sei is None:
             cliente_sei = _criar_cliente_sei_padrao(
@@ -260,14 +296,14 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                 max_downloads_sei=max_downloads_sei,
                 max_rest_writes_sei=max_rest_writes_sei,
                 max_rps_soap=max_rps_soap,
-                habilitar_soap=executar_fase_sei,
+                habilitar_soap=bool(executar_fase_sei or rodar_sincronizacao),
                 permitir_fallback_rest_leitura=bool(executar_fase_sei and dry_run_acoes_sei),
             )
             cliente_proprio = True
         if not getattr(cliente_sei, "token", None) and hasattr(cliente_sei, "autenticar"):
             cliente_sei.autenticar()
 
-    configurar_semaforo_sei(max_downloads_sei if fonte_pdf == "sei" else None)
+    configurar_semaforo_sei(max_downloads_sei if (fonte_pdf == "sei" and not somente_sincronizar) else None)
 
     db_url_exec: str | None = None
     execucao_id: str | None = None
@@ -277,7 +313,7 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             execucao_id = iniciar_execucao_pipeline(
                 db_url_exec,
                 flow_run_id=_obter_flow_run_id_prefect(),
-                limite=limite_lote,
+                limite=None if somente_sincronizar else limite_lote,
             )
         except Exception as exc_exec:
             logger.warning("Não foi possível abrir telemetria em caixa.execucoes_pipeline: %s", exc_exec)
@@ -285,11 +321,12 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     resultados: list[dict[str, Any]] = []
     plano_distribuicao = None
     resultado_acoes_sei = None
+    resultado_sincronizacao = None
     estado_execucao = "CONCLUIDA"
     erro_execucao: str | None = None
 
     try:
-        if not somente_distribuir:
+        if not somente_distribuir and not somente_sincronizar:
             artefatos = task_carregar_artefatos_referencia(
                 is_local=is_local,
                 arquivo_prompt=arquivo_prompt,
@@ -395,7 +432,40 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                     f"parciais={resultado_acoes_sei.falhas_parciais})"
                 )
 
-        if not resultados and plano_distribuicao is None:
+        if rodar_sincronizacao and not getattr(resultado_acoes_sei, "circuit_breaker_acionado", False):
+            resultado_sincronizacao = task_sincronizar_caixa_sei(
+                cliente_sei=cliente_sei,
+                is_local=is_local,
+                dry_run=dry_run_sync,
+                estrategia_saidas=estrategia_saidas_sync,
+                max_rps_soap=max_rps_soap,
+                max_workers_soap=max_workers_prechecagem_soap,
+            )
+
+        if somente_sincronizar:
+            tempos_rodada = _consolidar_tempos_por_etapa(
+                resultados,
+                resultado_acoes_sei,
+                resultado_sincronizacao,
+            )
+            sumario_sync: dict[str, Any] = {
+                "modo_apenas_sincronizacao": True,
+                "sincronizacao_caixa": (
+                    resultado_sincronizacao.como_dict() if resultado_sincronizacao is not None else {}
+                ),
+            }
+            if execucao_id is not None:
+                sumario_sync["execucao_pipeline_id"] = execucao_id
+            if tempos_rodada:
+                sumario_sync["tempos_por_etapa"] = tempos_rodada
+            if cliente_sei is not None:
+                if hasattr(cliente_sei, "metricas_rest"):
+                    sumario_sync["telemetria_sei_rest"] = cliente_sei.metricas_rest
+                if hasattr(cliente_sei, "metricas_soap") and cliente_sei.metricas_soap is not None:
+                    sumario_sync["telemetria_sei_soap"] = cliente_sei.metricas_soap
+            return sumario_sync
+
+        if not resultados and plano_distribuicao is None and resultado_sincronizacao is None:
             return {"status": "SEM_DADOS", "total": 0}
 
         sumario_final = task_gerar_sumario_lote(
@@ -403,8 +473,14 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             plano_distribuicao=plano_distribuicao,
             resultado_acoes_sei=resultado_acoes_sei,
         )
-        tempos_rodada = _consolidar_tempos_por_etapa(resultados, resultado_acoes_sei)
+        tempos_rodada = _consolidar_tempos_por_etapa(
+            resultados,
+            resultado_acoes_sei,
+            resultado_sincronizacao,
+        )
         if isinstance(sumario_final, dict):
+            if resultado_sincronizacao is not None:
+                sumario_final["sincronizacao_caixa"] = resultado_sincronizacao.como_dict()
             if execucao_id is not None:
                 sumario_final["execucao_pipeline_id"] = execucao_id
             if tempos_rodada:
@@ -435,18 +511,32 @@ def rj_smtr__triagem_recursos(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
                     resultados,
                     resultado_acoes_sei,
                     somente_distribuir=somente_distribuir,
+                    resultado_sincronizacao=resultado_sincronizacao,
+                    somente_sincronizar=somente_sincronizar,
                 )
                 erro_final_exec = erro_execucao
                 if erro_final_exec is None and resultado_acoes_sei is not None:
                     erros_sei_lista = _converter_resultados_para_erros_db(resultado_acoes_sei.resultados)
                     erro_final_exec = resumir_erros_execucao_texto(erros_sei_lista)
+                if (
+                    erro_final_exec is None
+                    and resultado_sincronizacao is not None
+                    and resultado_sincronizacao.erros_por_tipo
+                ):
+                    erro_final_exec = "; ".join(
+                        f"{k}={v}" for k, v in resultado_sincronizacao.erros_por_tipo.items()
+                    )[:400]
                 finalizar_execucao_pipeline(
                     db_url_exec,
                     execucao_id,
                     estado=estado_execucao,
                     processados=qtd_proc,
                     erros=qtd_err,
-                    tempos_por_etapa=_consolidar_tempos_por_etapa(resultados, resultado_acoes_sei),
+                    tempos_por_etapa=_consolidar_tempos_por_etapa(
+                        resultados,
+                        resultado_acoes_sei,
+                        resultado_sincronizacao,
+                    ),
                     erro=erro_final_exec,
                 )
             except Exception as exc_fin:

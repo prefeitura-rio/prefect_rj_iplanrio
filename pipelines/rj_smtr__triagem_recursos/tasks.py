@@ -17,6 +17,7 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     LIMIAR_BAIXA,
     LIMIAR_DISPERSAO_COT_MAX,
     MAX_PAGINAS_PDF,
+    MAX_RPS_SOAP_PADRAO,
     MAX_WORKERS_ACOES_SEI,
     MAX_WORKERS_PRECHECAGEM_SOAP,
     NIVEL_ACESSO_PARECER_PADRAO,
@@ -55,6 +56,11 @@ from pipelines.rj_smtr__triagem_recursos.helpers.distribuicao import (
     PlanoDistribuicao,
     anexar_retomadas_parciais_ao_plano,
     propor_distribuicao_equitativa,
+)
+from pipelines.rj_smtr__triagem_recursos.helpers.sincronizacao_caixa import (
+    ConfigSincronizacaoCaixa,
+    ResultadoSincronizacaoCaixa,
+    executar_sincronizacao_diaria_caixa,
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.triage import (
     eh_erro_permanente_llm,
@@ -256,7 +262,7 @@ def task_planejar_distribuicao_lote(  # noqa: PLR0913, PLR0917
     limite_lote: int = 300,
     processo_ids: list[str] | None = None,
     classes_auto_parecer: list[str] | None = None,
-    incluir_parecer_verdes: bool = True,
+    incluir_parecer_verdes: bool = False,
     cota_por_jarista: int | None = None,
     cota_novos_por_jarista: int | None = None,
     referencias_sei: dict[str, Any] | None = None,
@@ -443,7 +449,7 @@ def task_sanear_candidatos_sei(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     limite_lote: int = 300,
     processo_ids: list[str] | None = None,
     classes_auto_parecer: list[str] | None = None,
-    incluir_parecer_verdes: bool = True,
+    incluir_parecer_verdes: bool = False,
     cota_por_jarista: int | None = None,
     cota_novos_por_jarista: int | None = None,
     referencias_sei: dict[str, Any] | None = None,
@@ -657,7 +663,7 @@ def task_aplicar_acoes_sei_dinamicas(  # noqa: PLR0913, PLR0917
     cliente_sei: Any,
     is_local: bool = False,
     dry_run_acoes_sei: bool = True,
-    incluir_parecer_verdes: bool = True,
+    incluir_parecer_verdes: bool = False,
     classes_auto_parecer: list[str] | None = None,
     mapa_modelos: dict[str, Any] | None = None,
     modo_parecer: str | None = None,
@@ -713,7 +719,7 @@ def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
     cliente_sei: Any,
     is_local: bool = False,
     dry_run_acoes_sei: bool = True,
-    incluir_parecer_verdes: bool = True,
+    incluir_parecer_verdes: bool = False,
     classes_auto_parecer: list[str] | None = None,
     mapa_modelos: dict[str, Any] | None = None,
     modo_parecer: str | None = None,
@@ -752,6 +758,40 @@ def task_aplicar_acoes_sei_lote(  # noqa: PLR0913, PLR0917
         db_url=db_url,
         referencias_sei=referencias_sei,
         execucao_id=execucao_id,
+    )
+
+
+@task(
+    name="sincronizar_caixa_sei",
+    cache_policy=NO_CACHE,
+    cache_result_in_memory=False,
+    persist_result=False,
+    retries=0,
+)
+def task_sincronizar_caixa_sei(  # noqa: PLR0913, PLR0917
+    cliente_sei: Any,
+    is_local: bool = False,
+    dry_run: bool = False,
+    estrategia_saidas: str = "auto",
+    max_rps_soap: float = MAX_RPS_SOAP_PADRAO,
+    max_workers_soap: int = MAX_WORKERS_PRECHECAGEM_SOAP,
+    conferir_assinaturas: bool = True,
+    conferir_saidas: bool = True,
+) -> ResultadoSincronizacaoCaixa:
+    """Executa a sincronização diária somente leitura de assinaturas e saídas da caixa no SEI."""
+    db_url = resolver_banco_url(is_local)
+    config = ConfigSincronizacaoCaixa(
+        dry_run=dry_run,
+        estrategia_saidas=estrategia_saidas,
+        max_rps_soap=max_rps_soap,
+        max_workers_soap=max(1, int(max_workers_soap)),
+        conferir_assinaturas=conferir_assinaturas,
+        conferir_saidas=conferir_saidas,
+    )
+    return executar_sincronizacao_diaria_caixa(
+        db_url=db_url,
+        cliente_sei=cliente_sei,
+        config=config,
     )
 
 

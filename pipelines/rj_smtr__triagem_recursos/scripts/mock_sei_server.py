@@ -594,7 +594,11 @@ def listar_processos(  # noqa: PLR0913, PLR0917
     logger.info("Mock SEI: listar_processos unidade=%s apenas_meus=%s usuario=%s", unidade, apenas_meus, usuario)
 
     with _STATE_LOCK:
-        processos = list(MOCK_PROCESSOS)
+        processos = [
+            p
+            for p in MOCK_PROCESSOS
+            if str((p.get("status") or {}).get("processoAberto", "S")).upper() != "N"
+        ]
         if apenas_meus == "S" or usuario is not None:
             target_uid = str(usuario) if usuario else "100142718"
             processos = [
@@ -848,6 +852,21 @@ def _executar_operacao_soap(operacao: str, args: dict[str, Any]) -> Response:  #
                 if isinstance(ua, dict)
                 else None
             )
+            aberto_na_unidade = str((proc.get("status") or {}).get("processoAberto", "S")).upper() != "N"
+            unidades_abertas = (
+                [
+                    {
+                        "Unidade": {
+                            "IdUnidade": VALID_UNIDADE_ID,
+                            "Sigla": VALID_UNIDADE_SIGLA,
+                            "Descricao": "10ª Junta Administrativa de Recursos de Infrações",
+                        },
+                        "UsuarioAtribuicao": usuario_atrib,
+                    }
+                ]
+                if aberto_na_unidade
+                else []
+            )
             retorno = {
                 "IdProcedimento": proc["id"],
                 "ProcedimentoFormatado": proc["atributos"]["numero"],
@@ -864,16 +883,7 @@ def _executar_operacao_soap(operacao: str, args: dict[str, Any]) -> Response:  #
                 "LinkAcesso": f"https://sei.mock.local/sei/controlador.php?acao=procedimento_trabalhar&id={proc['id']}",
                 "NivelAcessoLocal": "0",
                 "NivelAcessoGlobal": "0",
-                "UnidadesProcedimentoAberto": [
-                    {
-                        "Unidade": {
-                            "IdUnidade": VALID_UNIDADE_ID,
-                            "Sigla": VALID_UNIDADE_SIGLA,
-                            "Descricao": "10ª Junta Administrativa de Recursos de Infrações",
-                        },
-                        "UsuarioAtribuicao": usuario_atrib,
-                    }
-                ],
+                "UnidadesProcedimentoAberto": unidades_abertas,
             }
             return _envelope_soap_ok(operacao, retorno)
 

@@ -2211,3 +2211,265 @@ def registrar_erros_execucao_pipeline(
     finally:
         if conexao_propria:
             active_conn.close()
+
+
+# ==============================================================================
+# SINCRONIZAÇÃO DIÁRIA DA CAIXA (ASSINATURAS E SAÍDAS) — MIGRAÇÃO 014+
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class ItemPendenteAssinatura:
+    """Processo na caixa com parecer criado e assinatura ainda não confirmada."""
+
+    processo_id: str
+    numero_processo_sei: str
+    id_procedimento_sei: str
+    id_documento_parecer: str
+    protocolo_parecer: str | None
+    parecer_assinado: bool | None
+
+
+@dataclass(frozen=True)
+class ItemNaCaixaEspelho:
+    """Processo registrado como ``na_caixa = TRUE`` em ``caixa.caixa_espelho``."""
+
+    processo_id: str
+    numero_processo_sei: str
+    id_procedimento_sei: str
+    id_documento_parecer: str | None
+    parecer_assinado: bool | None
+    observado_em: datetime
+
+
+@dataclass(frozen=True)
+class AtualizacaoAssinaturaEspelho:
+    """Resultado confirmado de conferência de assinatura no SEI para gravar no espelho."""
+
+    processo_id: str
+    assinado: bool
+    observado_em: datetime
+
+
+def listar_pendentes_assinatura_espelho(
+    db_url: str,
+    *,
+    limite: int = 5000,
+    conn: Any | None = None,
+) -> list[ItemPendenteAssinatura]:
+    """Lista processos com parecer criado e assinatura ainda não confirmada (``caixa_espelho_pend_assinatura_idx``).
+
+    Degrada graciosamente retornando lista vazia quando a Migração 014 ainda não estiver aplicada.
+    """
+    recurso = "sync_assinaturas_014"
+    if not _suporta_recurso_014(db_url, recurso):
+        return []
+    limite_efetivo = max(1, int(limite))
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "listar_pendentes_assinatura_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+        tabela_processos=TABELA_PROCESSOS,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            try:
+                if not conexao_propria:
+                    cursor.execute("SAVEPOINT sp_listar_pend_ass_014;")
+                cursor.execute(query, (limite_efetivo,))
+                rows = cursor.fetchall()
+                if not conexao_propria:
+                    cursor.execute("RELEASE SAVEPOINT sp_listar_pend_ass_014;")
+            except psycopg2.Error as exc:
+                if _eh_erro_compat_014(exc):
+                    if conexao_propria:
+                        active_conn.rollback()
+                    else:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_listar_pend_ass_014;")
+                        cursor.execute("RELEASE SAVEPOINT sp_listar_pend_ass_014;")
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    return []
+                raise
+        return [
+            ItemPendenteAssinatura(
+                processo_id=str(row[0]),
+                numero_processo_sei=str(row[1]),
+                id_procedimento_sei=str(row[2] or "").strip(),
+                id_documento_parecer=str(row[3]).strip(),
+                protocolo_parecer=str(row[4]).strip() if row[4] is not None and str(row[4]).strip() else None,
+                parecer_assinado=row[5] if isinstance(row[5], bool) else None,
+            )
+            for row in rows
+        ]
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def atualizar_assinaturas_espelho(  # noqa: PLR0912
+    db_url: str,
+    atualizacoes: list[AtualizacaoAssinaturaEspelho],
+    *,
+    conn: Any | None = None,
+) -> int:
+    """Atualiza ``parecer_assinado`` e ``parecer_assinado_em`` de forma cirúrgica e monotônica.
+
+    Nunca sobrescreve colunas de responsável, marcador, parecer/bloco ou origem, nem rebaixa ``TRUE`` para ``FALSE``.
+    """
+    if not atualizacoes:
+        return 0
+    recurso = "sync_assinaturas_014"
+    if not _suporta_recurso_014(db_url, recurso):
+        return 0
+
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "atualizar_assinatura_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    atualizados = 0
+    try:
+        with active_conn.cursor() as cursor:
+            try:
+                if not conexao_propria:
+                    cursor.execute("SAVEPOINT sp_atualizar_ass_014;")
+                for item in atualizacoes:
+                    obs_em = item.observado_em
+                    if obs_em.tzinfo is None:
+                        obs_em = obs_em.replace(tzinfo=timezone.utc)
+                    cursor.execute(
+                        query,
+                        (
+                            bool(item.assinado),
+                            bool(item.assinado),
+                            obs_em,
+                            obs_em,
+                            str(item.processo_id).strip(),
+                        ),
+                    )
+                    if cursor.fetchone() is not None:
+                        atualizados += 1
+                if not conexao_propria:
+                    cursor.execute("RELEASE SAVEPOINT sp_atualizar_ass_014;")
+            except psycopg2.Error as exc:
+                if _eh_erro_compat_014(exc):
+                    if conexao_propria:
+                        active_conn.rollback()
+                    else:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_atualizar_ass_014;")
+                        cursor.execute("RELEASE SAVEPOINT sp_atualizar_ass_014;")
+                    _registrar_fallback_014(db_url, recurso, exc)
+                    return 0
+                raise
+        active_conn.commit()
+        return atualizados
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def listar_na_caixa_espelho(
+    db_url: str,
+    *,
+    limite: int = 10000,
+    conn: Any | None = None,
+) -> list[ItemNaCaixaEspelho]:
+    """Lista processos em ``caixa.caixa_espelho`` com ``na_caixa IS TRUE`` ordenados por prioridade de saída."""
+    limite_efetivo = max(1, int(limite))
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "listar_na_caixa_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+        tabela_processos=TABELA_PROCESSOS,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            try:
+                if not conexao_propria:
+                    cursor.execute("SAVEPOINT sp_listar_na_caixa;")
+                cursor.execute(query, (limite_efetivo,))
+                rows = cursor.fetchall()
+                if not conexao_propria:
+                    cursor.execute("RELEASE SAVEPOINT sp_listar_na_caixa;")
+            except psycopg2.Error as exc:
+                if _eh_erro_compat_014(exc):
+                    if conexao_propria:
+                        active_conn.rollback()
+                    else:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_listar_na_caixa;")
+                        cursor.execute("RELEASE SAVEPOINT sp_listar_na_caixa;")
+                    # Fallback v013 sem coluna id_documento_parecer
+                    cursor.execute(
+                        f"SELECT e.processo_id::text, p.numero_processo_sei, e.id_procedimento_sei, "
+                        f"NULL::varchar, e.parecer_assinado, e.observado_em "
+                        f"FROM {TABELA_CAIXA_ESPELHO} e "
+                        f"JOIN {TABELA_PROCESSOS} p ON p.processo_id = e.processo_id "
+                        f"WHERE e.na_caixa IS TRUE "
+                        f"ORDER BY (e.parecer_assinado IS TRUE) DESC, e.observado_em ASC, e.processo_id ASC "
+                        f"LIMIT %s;",
+                        (limite_efetivo,),
+                    )
+                    rows = cursor.fetchall()
+                else:
+                    raise
+        return [
+            ItemNaCaixaEspelho(
+                processo_id=str(row[0]),
+                numero_processo_sei=str(row[1]),
+                id_procedimento_sei=str(row[2] or "").strip(),
+                id_documento_parecer=str(row[3]).strip() if row[3] is not None and str(row[3]).strip() else None,
+                parecer_assinado=row[4] if isinstance(row[4], bool) else None,
+                observado_em=row[5],
+            )
+            for row in rows
+        ]
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def marcar_saidas_caixa_espelho(
+    db_url: str,
+    processo_ids: list[str],
+    *,
+    observado_em: datetime,
+    conn: Any | None = None,
+) -> int:
+    """Marca ``na_caixa = FALSE`` e ``saiu_da_caixa_em`` apenas para processos cuja saída foi confirmada no SEI."""
+    ids_limpos = [str(pid).strip() for pid in processo_ids if pid and str(pid).strip()]
+    if not ids_limpos:
+        return 0
+    obs_em = observado_em
+    if obs_em.tzinfo is None:
+        obs_em = obs_em.replace(tzinfo=timezone.utc)
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "marcar_saida_caixa_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    marcados = 0
+    try:
+        with active_conn.cursor() as cursor:
+            for pid in ids_limpos:
+                cursor.execute(query, (obs_em, obs_em, pid))
+                if cursor.fetchone() is not None:
+                    marcados += 1
+        active_conn.commit()
+        return marcados
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
