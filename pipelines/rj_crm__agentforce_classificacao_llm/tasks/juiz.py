@@ -45,6 +45,8 @@ class ConfigJuiz:
     max_workers: int
     max_tentativas: int
     espera_inicial: int
+    # modelos cujo julgamento o recálculo reaproveita (além de `modelo`): trocar de modelo sem rejulgar tudo
+    modelos_reaproveitaveis: tuple[str, ...] = ()
 
 
 def _valor(texto) -> str:
