@@ -35,6 +35,14 @@ WITH
     WHERE np.cep IS NOT NULL
       AND np.geometry IS NOT NULL
   ),
+  -- Público da SMTR: só quem consta nas tabelas de comunicados da SMTR pode receber o disparo
+  publico_smtr AS (
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_servicos_20261124`
+    UNION DISTINCT
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_paradas_20261124`
+  ),
   -- 3. Base elegível da RMI com endereço normalizado e ponto geográfico (lat/long)
   base_rmi AS (
     SELECT
@@ -60,7 +68,8 @@ WITH
       obito.indicador = FALSE
       AND menor_idade = FALSE
       AND (nome IS NOT NULL OR nome_social IS NOT NULL)
-      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR', 'EVITAR')
+      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR')
+      AND cpf_particao IN (SELECT cpf_particao FROM publico_smtr)
   ),
   -- 3b. Ponto geográfico validado: ponto da RMI dentro do polígono de um bairro-alvo e
   --     coerente com o endereço cadastrado, ou seja:
@@ -141,3 +150,5 @@ INNER JOIN base_rmi AS rmi
   ON rmi.cpf_particao = pub.cpf_particao
 INNER JOIN config_campanhas AS cfg
   ON cfg.prioridade = pub.prioridade
+-- Limite de linhas do disparo (parâmetro limite_linhas_placeholder, em query_replacements do prefect.yaml)
+LIMIT CAST({limite_linhas_placeholder} AS INT64)
