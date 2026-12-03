@@ -628,7 +628,7 @@ deployments:
   # decide qual HSM enviar por linha)
       - cron: "0 11 * * *"
         timezone: America/Sao_Paulo
-        active: false
+        active: true
         slug: daily-cvl-pesquisa1746-unificado
         flow_run_name: cvl-pesquisa1746
         parameters:

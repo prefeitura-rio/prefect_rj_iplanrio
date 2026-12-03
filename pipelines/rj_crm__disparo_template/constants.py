@@ -37,6 +37,9 @@ class TemplateConstants(Enum):
     # Log de quem saiu do disparo pelo bloqueio de contatos (utils/bloqueio.py); vai
     # para o mesmo dataset_id do log de disparos
     BLOCKED_TABLE_ID = "disparos_bloqueados"
+    # Métricas de cada execução do flow (utils/metrics.py): uma linha por execução, no
+    # mesmo dataset_id do log de disparos
+    METRICS_TABLE_ID = "disparos_efetuados_metricas"
     DUMP_MODE = "append"
     CHUNK_SIZE = 1000
 
