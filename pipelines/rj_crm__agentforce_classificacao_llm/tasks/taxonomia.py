@@ -351,10 +351,12 @@ def _candidatos(row, coluna_texto: str, coluna_agrupamento: str | None, regras_p
 
 def _julgamentos_reaproveitaveis(row, cfg_juiz: ConfigJuiz, coluna: str, etapa: str) -> dict:
     """{chave: (pertence, por_que)} dos julgamentos já gravados na sessão, só se foram
-    feitos pelo mesmo modelo e versão de prompt do juiz atual. Chave = (etapa, nome_funcao,
+    feitos pela mesma versão de prompt e pelo modelo atual ou um de cfg_juiz.modelos_reaproveitaveis
+    (troca de modelo sem rejulgar a base inteira). Chave = (etapa, nome_funcao,
     versão da regra): mudou a regra, julga de novo. Itens com
     pertence None também são reaproveitados (sem decisão do juiz não se julga de novo)."""
-    if row.get("modelo_juiz") != cfg_juiz.modelo or row.get("prompt_versao_juiz") != cfg_juiz.prompt_versao:
+    modelos = {cfg_juiz.modelo, *cfg_juiz.modelos_reaproveitaveis}
+    if row.get("modelo_juiz") not in modelos or row.get("prompt_versao_juiz") != cfg_juiz.prompt_versao:
         return {}
     saida = {}
     for item in _lista(row.get(coluna)):
