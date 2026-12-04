@@ -163,6 +163,16 @@ def append_data_to_storage(
     return dataset_id
 
 
+def free_tmp_gb() -> float:
+    """Espaço livre em /tmp, em GB."""
+    return shutil.disk_usage("/tmp").free / (1024**3)
+
+
+def folder_size_gb(folder: Path) -> float:
+    """Tamanho dos arquivos de uma pasta, em GB."""
+    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) / (1024**3)
+
+
 def ingest_file_sync(
     blob_name: str,
     bucket_name: str,
@@ -216,7 +226,13 @@ def ingest_file_sync(
         unzip_output_directory.mkdir(parents=True, exist_ok=True)
         with ZipFile(fname, "r") as zip_file:
             zip_file.extractall(unzip_output_directory)
+        zip_size_gb = Path(fname).stat().st_size / (1024**3)
         Path(fname).unlink()
+        log(
+            f"🧹 [{partition}] ZIP apagado: {file_short_name} ({zip_size_gb:.1f} GB) | "
+            f"extraído: {folder_size_gb(unzip_output_directory):.1f} GB | "
+            f"livre em /tmp: {free_tmp_gb():.1f} GB"
+        )
 
         extracted_files = list(unzip_output_directory.glob("*"))
         file_logger.complete_step(True, {"arquivos_extraidos": len(extracted_files)})
@@ -266,8 +282,14 @@ def ingest_file_sync(
                         f"split falhou em {txt_file.name} (código {result.returncode}): "
                         f"{result.stderr.strip()}"
                     )
-                txt_file.unlink()
                 parts = sorted(unzip_output_directory.glob(f"{txt_file.name}.PART_*"))
+                free_at_peak_gb = free_tmp_gb()
+                txt_file.unlink()
+                log(
+                    f"🧹 [{partition}] TXT apagado após split: {txt_file.name} "
+                    f"({txt_file_size_gb:.1f} GB) → {len(parts)} partes | livre em /tmp: "
+                    f"{free_at_peak_gb:.1f} GB no pico → {free_tmp_gb():.1f} GB agora"
+                )
                 txt_files_after_split.extend(parts)
             else:
                 txt_files_after_split.append(txt_file)
@@ -381,8 +403,28 @@ def ingest_file_sync(
 
     finally:
         # Limpar diretórios temporários
+        # Um erro no log não pode esconder o erro original do processamento
+        try:
+            removed_gb = folder_size_gb(temp_directory) + folder_size_gb(output_directory_path)
+        except Exception:
+            removed_gb = 0.0
         shutil.rmtree(temp_directory, ignore_errors=True)
         shutil.rmtree(output_directory_path, ignore_errors=True)
+        try:
+            leftovers = [str(p) for p in (temp_directory, output_directory_path) if p.exists()]
+            if leftovers:
+                log(
+                    f"⚠️ [{partition}] não foi possível apagar: {leftovers} | "
+                    f"livre em /tmp: {free_tmp_gb():.1f} GB",
+                    level="warning",
+                )
+            else:
+                log(
+                    f"🧹 [{partition}] arquivos locais apagados ({removed_gb:.1f} GB) | "
+                    f"livre em /tmp: {free_tmp_gb():.1f} GB"
+                )
+        except Exception:
+            pass
 
 
 def get_existing_partitions(
@@ -541,9 +583,8 @@ def ingest_files(
                 if stop.is_set():
                     return
 
-                free_gb = shutil.disk_usage("/tmp").free / (1024**3)
                 log(
-                    f"📦 [{index}/{total}] {file_name} | livre em /tmp: {free_gb:.1f} GB",
+                    f"📦 [{index}/{total}] {file_name} | livre em /tmp: {free_tmp_gb():.1f} GB",
                     level="info",
                 )
                 file_start_time = datetime.now()
