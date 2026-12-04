@@ -2,11 +2,12 @@
 # ruff: noqa
 
 import asyncio
+import errno
 import os
 import shutil
 from datetime import datetime
-from os import system
 from pathlib import Path
+from subprocess import run
 from typing import List
 from uuid import uuid4
 from zipfile import ZipFile
@@ -172,6 +173,8 @@ def ingest_file_sync(
     """
     Processa um arquivo ZIP: baixa, extrai, divide em chunks, converte para CSV e faz upload.
 
+    Os arquivos locais são apagados ao final, com ou sem erro. Nada é apagado no GCS.
+
     Args:
         blob_name (str): Nome do blob para ingerir.
         bucket_name (str): Nome do bucket GCS.
@@ -192,6 +195,7 @@ def ingest_file_sync(
 
     # Inicializar logger especializado
     file_logger = FileProcessingLogger(file_id, file_short_name)
+    staging_partition_prefix = None
 
     try:
         # ETAPA 1: Download
@@ -212,6 +216,7 @@ def ingest_file_sync(
         unzip_output_directory.mkdir(parents=True, exist_ok=True)
         with ZipFile(fname, "r") as zip_file:
             zip_file.extractall(unzip_output_directory)
+        Path(fname).unlink()
 
         extracted_files = list(unzip_output_directory.glob("*"))
         file_logger.complete_step(True, {"arquivos_extraidos": len(extracted_files)})
@@ -221,6 +226,8 @@ def ingest_file_sync(
         txt_files = list(unzip_output_directory.glob("*.txt")) + list(
             unzip_output_directory.glob("*.TXT")
         )
+        if not txt_files:
+            raise ValueError(f"O ZIP {file_short_name} não tem arquivo TXT")
 
         # Processar arquivos TXT e coletar informações
         txt_files_info = []
@@ -248,9 +255,19 @@ def ingest_file_sync(
 
             if txt_file_size > 1e9:
                 large_files_count += 1
-                system(f"split -b 1G {txt_file} {txt_file}.PART_")
+                # -C mantém as linhas inteiras em cada parte; -b cortaria registros
+                result = run(
+                    ["split", "-C", "1G", str(txt_file), f"{txt_file}.PART_"],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"split falhou em {txt_file.name} (código {result.returncode}): "
+                        f"{result.stderr.strip()}"
+                    )
                 txt_file.unlink()
-                parts = list(unzip_output_directory.glob("*.PART_*"))
+                parts = sorted(unzip_output_directory.glob(f"{txt_file.name}.PART_*"))
                 txt_files_after_split.extend(parts)
             else:
                 txt_files_after_split.append(txt_file)
@@ -317,6 +334,10 @@ def ingest_file_sync(
 
         # ETAPA 8: Upload para BigQuery/GCS
         file_logger.start_step("Upload para BigQuery/GCS", 8, 8)
+        staging_partition_prefix = (
+            f"staging/{dataset_id}/{table_id}/"
+            f"{partition_directory.relative_to(output_directory_path).as_posix()}/"
+        )
         append_data_to_storage(
             data_path=output_directory_path,
             dataset_id=dataset_id,
@@ -324,6 +345,12 @@ def ingest_file_sync(
             dump_mode="append",
             bucket_name=staging_bucket,
         )
+        uploaded = list(gcs_client.list_blobs(staging_bucket, prefix=staging_partition_prefix))
+        if len(uploaded) < len(csv_files):
+            raise RuntimeError(
+                f"Upload incompleto: {len(uploaded)} de {len(csv_files)} arquivo(s) em "
+                f"gs://{staging_bucket}/{staging_partition_prefix}"
+            )
         file_logger.complete_step(True)
 
         # Finalização bem-sucedida
@@ -339,6 +366,17 @@ def ingest_file_sync(
 
     except Exception as e:
         file_logger.complete_processing(False, {"erro": str(e)[:100]})
+        if staging_partition_prefix:
+            log(
+                f"⚠️ O upload falhou e pode ter deixado a partição incompleta em "
+                f"gs://{staging_bucket}/{staging_partition_prefix}. Enquanto houver "
+                "blobs nela, a data é tratada como ingerida.",
+                level="error",
+            )
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise RuntimeError(
+                f"Sem espaço no disco do pod ao processar {file_short_name}: {e}"
+            ) from e
         raise
 
     finally:
@@ -461,10 +499,15 @@ def ingest_files(
     dataset_id: str,
     table_id: str,
     staging_bucket: str,
-    max_concurrent: int = 3,
+    max_concurrent: int = 1,
 ) -> None:
     """
-    Processa múltiplos arquivos ZIP de forma assíncrona com controle de concorrência.
+    Processa os arquivos ZIP, `max_concurrent` por vez. Cada ZIP é baixado, extraído,
+    enviado para staging e tem seus arquivos locais apagados antes do próximo começar.
+
+    O primeiro erro (download, extração, falta de espaço no disco do pod ou upload)
+    para a ingestão: os ZIPs que ainda não começaram são pulados, os que já estão
+    rodando terminam, e a função lança `RuntimeError`.
 
     Args:
         files_to_ingest (List[str]): Lista de nomes de blobs para ingerir.
@@ -472,28 +515,39 @@ def ingest_files(
         dataset_id (str): ID do dataset de destino.
         table_id (str): ID da tabela de destino.
         staging_bucket (str): Bucket GCS onde os dados de staging são gravados.
-        max_concurrent (int): Número máximo de downloads/processamentos simultâneos.
+        max_concurrent (int): Número máximo de ZIPs processados ao mesmo tempo.
     """
     if not files_to_ingest:
         log("❌ Nenhum arquivo para ingerir", level="info")
         return
 
+    total = len(files_to_ingest)
     processing_results = []
+    failures = []
 
     async def _run_async():
         log(
-            f"🚀 INICIANDO INGESTÃO ASSÍNCRONA: {len(files_to_ingest)} arquivo(s) | Concorrência: {max_concurrent}",
+            f"🚀 INICIANDO INGESTÃO: {total} arquivo(s) | Concorrência: {max_concurrent}",
             level="info",
         )
 
         semaphore = asyncio.Semaphore(max_concurrent)
+        stop = asyncio.Event()
 
-        async def _run_with_semaphore(blob_name):
-            file_start_time = datetime.now()
-            success = True
-            error_msg = None
+        async def _run_with_semaphore(index: int, blob_name: str):
+            file_name = blob_name.split("/")[-1]
 
             async with semaphore:
+                if stop.is_set():
+                    return
+
+                free_gb = shutil.disk_usage("/tmp").free / (1024**3)
+                log(
+                    f"📦 [{index}/{total}] {file_name} | livre em /tmp: {free_gb:.1f} GB",
+                    level="info",
+                )
+                file_start_time = datetime.now()
+
                 try:
                     await run_sync_in_worker_thread(
                         ingest_file_sync,
@@ -504,34 +558,48 @@ def ingest_files(
                         staging_bucket,
                     )
                 except Exception as e:
-                    success = False
-                    error_msg = str(e)
+                    stop.set()
+                    failures.append((index, file_name, e))
+                    processing_results.append(
+                        {
+                            "file_name": file_name,
+                            "success": False,
+                            "duration_seconds": (datetime.now() - file_start_time).total_seconds(),
+                            "error": f"{type(e).__name__}: {e}",
+                            "partition": None,
+                            "size_mb": 0,
+                        }
+                    )
+                    return
 
-            # Coletar métricas do processamento
-            duration = (datetime.now() - file_start_time).total_seconds()
-            processing_results.append(
-                {
-                    "file_name": blob_name.split("/")[-1],
-                    "success": success,
-                    "duration_seconds": duration,
-                    "error": error_msg,
-                    "partition": (
-                        parse_partition_from_filename(blob_name) if success else None
-                    ),
-                    "size_mb": 0,  # Placeholder - seria ideal capturar do processo
-                }
+                processing_results.append(
+                    {
+                        "file_name": file_name,
+                        "success": True,
+                        "duration_seconds": (datetime.now() - file_start_time).total_seconds(),
+                        "error": None,
+                        "partition": parse_partition_from_filename(blob_name),
+                        "size_mb": 0,  # Placeholder - seria ideal capturar do processo
+                    }
+                )
+
+        await asyncio.gather(
+            *(
+                _run_with_semaphore(index, blob_name)
+                for index, blob_name in enumerate(files_to_ingest, start=1)
             )
-
-            return success
-
-        tasks = []
-        for blob_name in files_to_ingest:
-            task = _run_with_semaphore(blob_name)
-            tasks.append(task)
-
-        await asyncio.gather(*tasks, return_exceptions=True)
+        )
 
     asyncio.run(_run_async())
 
     # Log consolidado final
     log_ingestion_summary(files_to_ingest, max_concurrent, processing_results)
+
+    if failures:
+        index, file_name, error = failures[0]
+        skipped = total - len(processing_results)
+        raise RuntimeError(
+            f"Ingestão interrompida: {len(failures)} ZIP(s) falharam, {skipped} não "
+            f"processado(s). Primeira falha no ZIP {index}/{total} ({file_name}): "
+            f"{type(error).__name__}: {error}"
+        ) from error

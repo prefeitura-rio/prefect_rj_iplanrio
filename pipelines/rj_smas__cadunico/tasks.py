@@ -44,7 +44,7 @@ def ingest_files_task(
     dataset_id: str,
     table_id: str,
     staging_bucket: str,
-    max_concurrent: int = 3,
+    max_concurrent: int = 1,
 ) -> None:
     return ingest_files(
         files_to_ingest=files_to_ingest,

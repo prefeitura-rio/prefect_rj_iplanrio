@@ -86,7 +86,7 @@ O dbt precisa dos `.sql`/`.yml` dentro do projeto para materializar e documentar
 ### Passo a passo de uma execução
 
 1. Lista as partições `data_particao` que já estão em staging e compara com os ZIPs do raw.
-2. Ingere os ZIPs novos (até `max_concurrent` em paralelo): baixa → extrai → divide → sobe para staging.
+2. Ingere os ZIPs novos, `max_concurrent` por vez (padrão **1**): baixa → extrai (apaga o ZIP) → divide (`split -C 1G`, sem cortar linhas) → sobe para staging → apaga os arquivos locais → próximo ZIP. Qualquer erro (download, extração, falta de espaço no disco do pod, upload incompleto) para a pipeline. Nada é apagado no GCS.
 3. Se algo foi ingerido, ou se `force_create_models=True`:
    1. Clona o `queries-rj-iplanrio` na branch `cadunico`.
    2. Sincroniza layouts novos (XLSX → `brutos_cadunico_staging.layout`).
@@ -163,9 +163,9 @@ def need_to_ingest_task(files_to_ingest: list) -> bool
 
 #### `ingest_files_task`
 **Arquivo**: `tasks.py:41`
-**Função**: Processa arquivos de forma assíncrona com controle de concorrência
+**Função**: Processa os arquivos `max_concurrent` por vez (padrão 1) e para no primeiro erro
 ```python
-def ingest_files_task(files_to_ingest: List[str], bucket_name: str, dataset_id: str, table_id: str, max_concurrent: int = 3) -> None
+def ingest_files_task(files_to_ingest: List[str], bucket_name: str, dataset_id: str, table_id: str, staging_bucket: str, max_concurrent: int = 1) -> None
 ```
 
 ### 🔧 Utils do Dump
@@ -174,7 +174,7 @@ def ingest_files_task(files_to_ingest: List[str], bucket_name: str, dataset_id: 
 **Funções principais**:
 - `get_existing_partitions()`: Lista partições em staging
 - `get_files_to_ingest()`: Compara raw vs staging
-- `ingest_files()`: Processamento assíncrono de arquivos
+- `ingest_files()`: Processamento com concorrência controlada (padrão 1)
 - `need_to_ingest()`: Validação de necessidade de ingestão
 
 **Características**:
@@ -292,7 +292,7 @@ def rj_smas__cadunico(
     raw_prefix_area: str = "raw/protecao_social_cadunico/registro_familia",
     staging_bucket: str = "rj-iplanrio",
     dataset_id: str = "brutos_cadunico",
-    max_concurrent: int = 3,
+    max_concurrent: int = 1,
     force_create_models: bool = False,
     git_repository_path: str = "https://github.com/prefeitura-rio/queries-rj-iplanrio",
     branch: str = "cadunico",
@@ -318,7 +318,7 @@ dbt_repository/
 
 ### Otimizações
 - **Processamento incremental**: Só processa dados novos
-- **Concorrência controlada**: Upload paralelo com limite configurável
+- **Concorrência controlada**: `max_concurrent` ZIPs por vez (padrão 1, um ZIP por vez no disco do pod)
 - **Validação prévia**: Verifica dicionários antes da geração
 - **Cache inteligente**: Reutiliza layouts já processados
 
