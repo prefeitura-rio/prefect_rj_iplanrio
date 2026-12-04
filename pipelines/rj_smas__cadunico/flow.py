@@ -36,7 +36,7 @@ def rj_smas__cadunico(
 ):
     """
     Pipeline otimizada do CadÚnico:
-    1. Verifica partições existentes em staging
+    1. Verifica partições existentes em staging.
     2. Compara com arquivos em raw
     3. Processa, cria tabela e faz upload de cada arquivo individualmente
     """
