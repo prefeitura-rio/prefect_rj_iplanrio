@@ -635,6 +635,22 @@ def get_destinations(
     return []
 
 
+_PHONE_LOG_PREFIX = 8
+_CPF_LOG_PREFIX = 4
+
+
+def _mask_phone(phone: Any) -> str:
+    """Mascara o telefone para log: 8 primeiros dígitos e o resto como ****, como em validate_destinations."""
+    phone_str = "" if phone is None else str(phone)
+    return phone_str[:_PHONE_LOG_PREFIX] + "****" if len(phone_str) > _PHONE_LOG_PREFIX else "****"
+
+
+def _mask_cpf(cpf: Any) -> str:
+    """Mascara o CPF para log: 4 primeiros dígitos e o resto como ****, como em validate_destinations."""
+    cpf_str = "" if cpf is None else str(cpf)
+    return cpf_str[:_CPF_LOG_PREFIX] + "****" if len(cpf_str) > _CPF_LOG_PREFIX else "****"
+
+
 @task
 def remove_duplicate_phones(destinations: List[Dict]) -> List[Dict]:
     """
@@ -664,7 +680,7 @@ def remove_duplicate_phones(destinations: List[Dict]) -> List[Dict]:
             unique_destinations.append(destination.model_dump())  # Convert back to dict
         else:
             duplicates_count += 1
-            log(f"Duplicate phone removed: {phone[:8]}**** (cpf: {cpf})")
+            log(f"Duplicate phone removed: {_mask_phone(phone)} (cpf: {_mask_cpf(cpf)})")
 
     log(f"Removed {duplicates_count} duplicate phone numbers")
     log(f"Total unique destinations: {len(unique_destinations)}")
@@ -700,7 +716,7 @@ def remove_duplicate_cpfs(destinations: List[Dict]) -> List[Dict]:
             unique_destinations.append(destination.model_dump())  # Convert back to dict
         else:
             duplicates_count += 1
-            log(f"Duplicate CPF removed: {cpf[:4]}**** (phone: {destination.telefone})")
+            log(f"Duplicate CPF removed: {_mask_cpf(cpf)} (phone: {_mask_phone(destination.telefone)})")
 
     log(f"Removed {duplicates_count} duplicate CPFs")
     log(f"Total unique destinations: {len(unique_destinations)}")
