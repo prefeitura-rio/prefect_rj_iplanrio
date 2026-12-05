@@ -9,6 +9,8 @@ import logging
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 from typing import Optional, List
 
+from prefect_rj_iplanrio.logging import get_logger
+
 from pipelines.rj_pic__disparos_email.env import (
     DATA_RELAY_URL,
     DATA_RELAY_API_KEY,
@@ -27,9 +29,8 @@ logging.basicConfig(
     handlers=[logging.StreamHandler()],  # Terminal
 )
 
-success_logger = logging.getLogger("success")
-success_logger.setLevel(logging.INFO)
-success_logger.propagate = False
+# Nunca logar nome, e-mail nem o corpo da resposta da API (pode ecoar o destinatário).
+logger = get_logger(__name__)
 
 
 class EmailSender:
@@ -134,30 +135,28 @@ class EmailSender:
             if response.json().get("success") == True:
                 return True
             else:
-                logging.error(f"Falha ao enviar para {to_email}: {response.text}")
+                logger.error("API do Data Relay não confirmou o envio (status %s)", response.status_code)
                 raise
         except requests.exceptions.HTTPError as e:
             if e.response.status_code in [400, 401, 403]:
                 # Erros de autenticação ou validação - não devem ser retentados
-                logging.error(f"Erro de autenticação/validação para {to_email}: {e}")
-                logging.error(f"Response: {e.response.text}")
+                logger.error("Erro de autenticação/validação no envio (status %s)", e.response.status_code)
                 raise
             else:
                 # Outros erros HTTP
-                logging.error(f"Erro HTTP ao enviar para {to_email}: {e}")
-                logging.error(f"Response: {e.response.text}")
+                logger.error("Erro HTTP no envio (status %s)", e.response.status_code)
                 raise
 
         except requests.exceptions.Timeout as e:
-            logging.error(f"Timeout ao enviar para {to_email}: {e}")
+            logger.error("Timeout no envio: %s", type(e).__name__)
             raise
 
         except requests.exceptions.RequestException as e:
-            logging.error(f"Erro de requisição ao enviar para {to_email}: {e}")
+            logger.error("Erro de requisição no envio: %s", type(e).__name__)
             raise
 
         except Exception as e:
-            logging.error(f"Erro inesperado ao enviar para {to_email}: {e}")
+            logger.error("Erro inesperado no envio: %s", type(e).__name__)
             raise
 
     def send_email(
@@ -166,7 +165,6 @@ class EmailSender:
         subject: str,
         html_body: str,
         from_email: Optional[str] = None,
-        recipient_name: Optional[str] = None,
         cc_addresses: Optional[List[str]] = None,
         bcc_addresses: Optional[List[str]] = None,
         reply_to: Optional[List[str]] = None,
@@ -179,7 +177,6 @@ class EmailSender:
             subject: Assunto do e-mail
             html_body: Corpo HTML do e-mail
             from_email: E-mail do remetente (opcional)
-            recipient_name: Nome do destinatário (para logs)
             cc_addresses: Lista de e-mails para CC (opcional)
             bcc_addresses: Lista de e-mails para BCC (opcional)
             reply_to: Lista de e-mails para reply-to (opcional)
@@ -187,8 +184,6 @@ class EmailSender:
         Returns:
             True se enviado com sucesso, False caso contrário
         """
-        display_name = recipient_name or to_email
-
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 response = self._send_email_internal(
@@ -202,50 +197,49 @@ class EmailSender:
                 )
 
                 # Sucesso
-                success_msg = (
-                    f"E-mail enviado com sucesso para {display_name} ({to_email})"
-                )
-                logging.info(success_msg)
-                success_logger.info(f"{to_email} | {display_name}")
+                logger.info("E-mail enviado com sucesso")
                 return response
 
             except requests.exceptions.HTTPError as e:
                 if e.response and e.response.status_code in [400, 401, 403]:
                     # Erros que não devem ser retentados
-                    error_msg = f"Falha permanente ao enviar para {display_name} ({to_email}): {e}"
-                    logging.error(error_msg)
+                    logger.error("Falha permanente no envio (status %s)", e.response.status_code)
                     return False
                 # Outros erros HTTP podem ser retentados
                 if attempt < MAX_RETRIES:
-                    error_msg = (
-                        f"Tentativa {attempt}/{MAX_RETRIES} falhou para {display_name} "
-                        f"({to_email}): {e}. Tentando novamente em {RETRY_DELAY}s..."
+                    logger.warning(
+                        "Tentativa %d/%d de envio falhou (%s). Tentando novamente em %ss...",
+                        attempt,
+                        MAX_RETRIES,
+                        type(e).__name__,
+                        RETRY_DELAY,
                     )
-                    logging.warning(error_msg)
                     time.sleep(RETRY_DELAY)
                 else:
-                    error_msg = (
-                        f"Falha ao enviar para {display_name} ({to_email}) após "
-                        f"{MAX_RETRIES} tentativas: {e}"
+                    logger.error(
+                        "Falha no envio após %d tentativas (%s)",
+                        MAX_RETRIES,
+                        type(e).__name__,
                     )
-                    logging.error(error_msg)
                     return False
 
             except Exception as e:
                 # Erros temporários - tenta novamente
                 if attempt < MAX_RETRIES:
-                    error_msg = (
-                        f"Tentativa {attempt}/{MAX_RETRIES} falhou para {display_name} "
-                        f"({to_email}): {e}. Tentando novamente em {RETRY_DELAY}s..."
+                    logger.warning(
+                        "Tentativa %d/%d de envio falhou (%s). Tentando novamente em %ss...",
+                        attempt,
+                        MAX_RETRIES,
+                        type(e).__name__,
+                        RETRY_DELAY,
                     )
-                    logging.warning(error_msg)
                     time.sleep(RETRY_DELAY)
                 else:
-                    error_msg = (
-                        f"Falha ao enviar para {display_name} ({to_email}) após "
-                        f"{MAX_RETRIES} tentativas: {e}"
+                    logger.error(
+                        "Falha no envio após %d tentativas (%s)",
+                        MAX_RETRIES,
+                        type(e).__name__,
                     )
-                    logging.error(error_msg)
                     return False
 
         return False
