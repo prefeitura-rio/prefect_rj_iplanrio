@@ -7,6 +7,7 @@ into GCS bucket rj-agent-cgm-triagem-nf/staging/brutos_osinfo_mongo/.
 from iplanrio.pipelines_templates.dump_db.tasks import (
     get_database_username_and_password_from_secret_task,
 )
+from iplanrio.pipelines_utils.env import inject_bd_credentials_task
 from iplanrio.pipelines_utils.prefect import rename_current_flow_run_task
 from prefect import flow
 from prefect.task_runners import ConcurrentTaskRunner
@@ -18,12 +19,14 @@ from pipelines.rj_cvl__osinfo_mongo.tasks import (
     map_filenames_to_files_ids_task,
     refresh_metadata_cache_task,
 )
+from pipelines.rj_cvl__osinfo_mongo.utils.bigquery import validate_month_range
 from pipelines.rj_cvl__osinfo_mongo.utils.mongodb import MongoConnectionConfig
-from iplanrio.pipelines_utils.env import inject_bd_credentials_task
+
 
 @flow(log_prints=True, task_runner=ConcurrentTaskRunner())
 def rj_cvl__osinfo_mongo(
-    meses_envio: list[str] | None = None,
+    mes_inicio: str | None = None,
+    mes_fim: str | None = None,
     db_host: str = "187.111.98.189",
     db_port: str = "27017",
     db_database: str = "OSINFO_FILES",
@@ -39,32 +42,50 @@ def rj_cvl__osinfo_mongo(
     max_file_size_mb: int = 200,
     max_batch_mb: int = 400,
 ) -> None:
-    """Download and reconstruct PDFs from OSINFO MongoDB by mes_envio.
+    """Download and reconstruct PDFs from OSINFO MongoDB by ``mes_envio`` range.
 
-    Args:
-        meses_envio: List of months to process in YYYY-MM-DD format
-            (e.g., ["2021-11-01", "2021-12-01"]). Required unless
-            check_indexes_only=True.
-        db_host: MongoDB hostname.
-        db_port: MongoDB port.
-        db_database: MongoDB database name.
-        db_auth_source: MongoDB auth source database.
-        infisical_secret_path: Infisical path for DB credentials.
-        gcs_bucket_name: GCS bucket name for uploads.
-        gcs_base_path: Base path in GCS bucket.
-        files_id_batch_size: Number of files per batch.
-        batch_workers: Number of concurrent batches.
-        upload_max_workers: Max workers for parallel uploads.
-        check_indexes_only: If True, only run the MongoDB connectivity/index
-            check (FILES.chunks and FILES.files).
-        bq_files_limit: Optional limit on number of files to process. If set,
-            adds a LIMIT clause to the BigQuery query.
-        max_file_size_mb: Files larger than this (MB) are skipped with a warning
-            to protect the pod memory. 0 disables the check.
-        max_batch_mb: Maximum total size (MB) of the files in one batch, besides
-            files_id_batch_size, to bound the memory of each concurrent batch.
-            0 disables the check.
+    Usage modes for ``mes_inicio`` and ``mes_fim`` (both in ``YYYY-MM-DD`` format):
+    - Single month: pass only ``mes_inicio`` (e.g., ``mes_inicio="2022-08-01"``) and leave
+      ``mes_fim=None`` (or set ``mes_fim`` equal to ``mes_inicio``).
+    - Inclusive month range: pass both ``mes_inicio`` and ``mes_fim`` (e.g.,
+      ``mes_inicio="2022-07-01"``, ``mes_fim="2022-08-01"``) to download all pending files
+      with ``mes_envio`` between those dates, inclusive.
+    - Diagnostic mode: set ``check_indexes_only=True`` (both ``mes_inicio`` and ``mes_fim``
+      can be omitted).
+
+    Raises ``ValueError`` if ``check_indexes_only=False`` and both ``mes_inicio`` and
+    ``mes_fim`` are ``None``/empty, if only ``mes_fim`` is provided without ``mes_inicio``,
+    if any date is not a valid ``YYYY-MM-DD`` string, or if ``mes_inicio > mes_fim``.
+
+    :param mes_inicio: Start month in ``YYYY-MM-DD`` format (e.g., ``"2022-08-01"``). Required
+        unless ``check_indexes_only=True``.
+    :param mes_fim: Optional end month in ``YYYY-MM-DD`` format (inclusive). When ``None`` or
+        empty, defaults to ``mes_inicio`` so only a single month is processed.
+    :param db_host: MongoDB hostname.
+    :param db_port: MongoDB port.
+    :param db_database: MongoDB database name.
+    :param db_auth_source: MongoDB auth source database.
+    :param infisical_secret_path: Infisical path for DB credentials.
+    :param gcs_bucket_name: GCS bucket name for uploads.
+    :param gcs_base_path: Base path in GCS bucket.
+    :param files_id_batch_size: Maximum number of files per batch.
+    :param batch_workers: Number of concurrent batches per wave.
+    :param upload_max_workers: Max workers for parallel uploads within each batch.
+    :param check_indexes_only: If ``True``, only run the MongoDB connectivity/index check
+        (``FILES.chunks`` and ``FILES.files``) and exit.
+    :param bq_files_limit: Optional positive limit on pending rows returned by BigQuery.
+    :param max_file_size_mb: Files larger than this (MB) are skipped with a warning to protect
+        pod memory. ``0`` disables the check.
+    :param max_batch_mb: Maximum total size (MB) of files in one batch, besides
+        ``files_id_batch_size``, to bound memory per concurrent batch. ``0`` disables the check.
+    :raises TypeError: If ``mes_inicio`` or ``mes_fim`` is not a string or ``None``.
+    :raises ValueError: If month parameters are invalid or both are omitted when
+        ``check_indexes_only=False``.
     """
+    mes_inicio_norm: str | None = None
+    mes_fim_norm: str | None = None
+    if not check_indexes_only:
+        mes_inicio_norm, mes_fim_norm = validate_month_range(mes_inicio=mes_inicio, mes_fim=mes_fim)
 
     inject_bd_credentials_task(environment="prod")
     # Get DB credentials from Infisical
@@ -85,14 +106,15 @@ def rj_cvl__osinfo_mongo(
         check_mongo_indexes_task(mongo_config=mongo_config)
         return
 
-    if not meses_envio:
-        raise ValueError("meses_envio is required unless check_indexes_only=True")
+    if mes_inicio_norm is None or mes_fim_norm is None:
+        raise ValueError("mes_inicio and mes_fim cannot both be None or empty.")
 
-    # Rename flow run to show months
-    rename_current_flow_run_task(new_name=",".join(meses_envio))
+    # Rename flow run to show target month or inclusive range
+    flow_run_name = mes_inicio_norm if mes_inicio_norm == mes_fim_norm else f"{mes_inicio_norm}..{mes_fim_norm}"
+    rename_current_flow_run_task(new_name=flow_run_name)
 
     # Get pending files from BigQuery
-    pendentes = get_pendentes_task(meses_envio=meses_envio, bq_files_limit=bq_files_limit)
+    pendentes = get_pendentes_task(mes_inicio=mes_inicio_norm, mes_fim=mes_fim_norm, bq_files_limit=bq_files_limit)
 
     # Map filenames to files_id in MongoDB
     files_map = map_filenames_to_files_ids_task(pendentes=pendentes, mongo_config=mongo_config)

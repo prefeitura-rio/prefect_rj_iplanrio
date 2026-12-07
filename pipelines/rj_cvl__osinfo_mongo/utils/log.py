@@ -17,7 +17,7 @@ entre os dois é adiada para cada chamada (``.info``, ``.warning`` etc.), não
 para a criação do logger — do contrário sempre cairia no fallback.
 """
 
-from logging import Logger
+from logging import INFO, Logger
 
 from prefect.exceptions import MissingContextError
 from prefect.logging import get_run_logger
@@ -30,6 +30,9 @@ class _VisibleLogger:
 
     def __init__(self, name: str) -> None:
         self._fallback = _get_shared_logger(name)
+        # Garante INFO no fallback (PREFECT_LOGGING_EXTRA_LOGGERS copia handlers, não o nível).
+        if self._fallback.level == 0:
+            self._fallback.setLevel(INFO)
 
     def _resolve(self) -> Logger:
         """Escolhe o logger de destino no momento da chamada.

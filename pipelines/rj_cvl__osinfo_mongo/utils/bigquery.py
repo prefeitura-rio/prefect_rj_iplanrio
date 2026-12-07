@@ -6,30 +6,28 @@ external table metadata caches.
 
 import os
 import re
+from datetime import date
 from string import Template
 
 import pandas as pd
-from google.cloud import bigquery
 from google.api_core.exceptions import GoogleAPIError
+from google.cloud import bigquery
 
 from .log import get_logger
 
 logger = get_logger(__name__)
 
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 
 def load_query(package_path: str, query_name: str) -> str:
     """Load SQL query from file.
 
-    Args:
-        package_path: Path to the package (from __file__).
-        query_name: Query name (without .sql extension).
-
-    Returns:
-        SQL query as string.
-
-    Raises:
-        FileNotFoundError: If query file does not exist.
-        IOError: If query file cannot be read.
+    :param package_path: Path to the package (pass ``__file__``).
+    :param query_name: Query name (without ``.sql`` extension).
+    :returns: SQL query as string.
+    :raises FileNotFoundError: If query file does not exist.
+    :raises OSError: If query file cannot be read.
     """
     # Go up one level from utils/ to pipeline root
     pipeline_dir = os.path.dirname(os.path.dirname(package_path))
@@ -43,38 +41,121 @@ def load_query(package_path: str, query_name: str) -> str:
         )
 
     try:
-        with open(query_file) as f:
+        with open(query_file, encoding="utf-8") as f:
             return f.read()
-    except IOError as e:
+    except OSError as e:
         logger.error(f"Failed to read query file {query_file}: {e}")
         raise
 
 
-def get_pendentes(meses_envio: list[str], bq_files_limit: int | None = None) -> pd.DataFrame:
-    """Query BigQuery for pending PDFs (uri IS NULL) by month.
+def normalize_month_param(value: str | None, param_name: str) -> str | None:
+    """Validate and normalize an optional ``YYYY-MM-DD`` month parameter.
 
-    Args:
-        meses_envio: List of months in YYYY-MM-DD format (e.g., ["2021-11-01", "2021-12-01"]).
-        bq_files_limit: Optional limit on number of files to retrieve.
-
-    Returns:
-        DataFrame with columns: mes_envio (DATE), filename (STRING).
-
-    Raises:
-        ValueError: If meses_envio is empty or bq_files_limit is invalid.
-        KeyError: If query template is missing required variables.
-        GoogleAPIError: If BigQuery query fails.
+    :param value: Date string in ``YYYY-MM-DD`` format, empty string, or ``None``.
+    :param param_name: Parameter name used in error and warning messages.
+    :returns: Normalized ISO date string, or ``None`` if empty/``None``.
+    :raises TypeError: If ``value`` is neither ``None`` nor ``str``.
+    :raises ValueError: If ``value`` does not match ``YYYY-MM-DD`` or is an invalid date.
     """
-    # Validate meses_envio
-    if not meses_envio:
-        raise ValueError("meses_envio cannot be empty. Provide at least one month in YYYY-MM-DD format.")
+    if value is None:
+        return None
 
-    if not isinstance(meses_envio, list):
-        raise TypeError(f"meses_envio must be a list, got {type(meses_envio).__name__}")
+    if not isinstance(value, str):
+        raise TypeError(f"{param_name} must be a str in YYYY-MM-DD format, got {type(value).__name__}")
 
-    # Validate bq_files_limit
-    if bq_files_limit is not None and bq_files_limit <= 0:
-        raise ValueError(f"bq_files_limit must be positive, got {bq_files_limit}")
+    stripped = value.strip()
+    if not stripped:
+        return None
+
+    if not DATE_PATTERN.fullmatch(stripped):
+        raise ValueError(f"Invalid {param_name}: '{value}'. Expected YYYY-MM-DD format (e.g., '2022-08-01').")
+
+    try:
+        parsed = date.fromisoformat(stripped)
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid {param_name}: '{value}'. Expected a valid calendar date in YYYY-MM-DD format."
+        ) from e
+
+    if parsed.day != 1:
+        logger.warning(
+            f"{param_name} '{stripped}' does not use day '01'; "
+            "mes_envio partitions in BigQuery use the 1st of the month."
+        )
+
+    return parsed.isoformat()
+
+
+def validate_month_range(mes_inicio: str | None, mes_fim: str | None = None) -> tuple[str, str]:
+    """Validate and resolve the inclusive month range ``[mes_inicio, mes_fim]``.
+
+    Usage rules:
+    - Both ``mes_inicio`` and ``mes_fim`` ``None``/empty -> raises ``ValueError``.
+    - Only ``mes_fim`` provided (``mes_inicio`` ``None``/empty) -> raises ``ValueError`` to prevent
+      accidental full-history backfills.
+    - Only ``mes_inicio`` provided (``mes_fim`` ``None``/empty) -> resolves ``mes_fim = mes_inicio``
+      (processes only that single month).
+    - Both provided -> validates ``YYYY-MM-DD`` format and ``mes_inicio <= mes_fim``.
+
+    :param mes_inicio: Start month in ``YYYY-MM-DD`` format (e.g., ``"2022-08-01"``).
+    :param mes_fim: Optional end month in ``YYYY-MM-DD`` format. Defaults to ``mes_inicio``.
+    :returns: Tuple ``(mes_inicio, mes_fim)`` as normalized ``YYYY-MM-DD`` strings.
+    :raises TypeError: If either parameter is not ``str | None``.
+    :raises ValueError: If both parameters are ``None``/empty, ``mes_inicio`` is missing, format is
+        invalid, or ``mes_inicio > mes_fim``.
+    """
+    inicio = normalize_month_param(mes_inicio, "mes_inicio")
+    fim = normalize_month_param(mes_fim, "mes_fim")
+
+    if inicio is None and fim is None:
+        raise ValueError(
+            "mes_inicio and mes_fim cannot both be None or empty. "
+            "Provide mes_inicio (and optionally mes_fim) in YYYY-MM-DD format (e.g., '2022-08-01')."
+        )
+
+    if inicio is None:
+        raise ValueError(
+            "mes_inicio is required when mes_fim is provided. "
+            "Pass only mes_inicio for a single month, or both mes_inicio and mes_fim for an inclusive range."
+        )
+
+    if fim is None:
+        fim = inicio
+
+    if date.fromisoformat(inicio) > date.fromisoformat(fim):
+        raise ValueError(f"mes_inicio ({inicio}) must be <= mes_fim ({fim}).")
+
+    return inicio, fim
+
+
+def get_pendentes(
+    mes_inicio: str | None,
+    mes_fim: str | None = None,
+    bq_files_limit: int | None = None,
+) -> pd.DataFrame:
+    """Query BigQuery for pending PDFs (``n_arquivos_gcs = 0``) within ``[mes_inicio, mes_fim]``.
+
+    Pass only ``mes_inicio`` (leaving ``mes_fim=None``) to process a single month, or both
+    ``mes_inicio`` and ``mes_fim`` to process an inclusive range of months.
+
+    :param mes_inicio: Start month in ``YYYY-MM-DD`` format (e.g., ``"2022-08-01"``).
+    :param mes_fim: Optional end month in ``YYYY-MM-DD`` format. Defaults to ``mes_inicio``.
+    :param bq_files_limit: Optional positive limit on the number of rows returned by BigQuery.
+    :returns: DataFrame with columns ``mes_envio`` (DATE) and ``filename`` (STRING).
+    :raises TypeError: If ``mes_inicio`` or ``mes_fim`` has an invalid type.
+    :raises ValueError: If the month range or ``bq_files_limit`` is invalid.
+    :raises FileNotFoundError: If ``queries/get_meses_pendentes.sql`` is missing.
+    :raises KeyError: If the SQL template is missing required placeholders.
+    :raises GoogleAPIError: If BigQuery query execution fails.
+    """
+    inicio, fim = validate_month_range(mes_inicio, mes_fim)
+
+    # Validate bq_files_limit (reject bool since bool is a subclass of int)
+    if bq_files_limit is not None:
+        if isinstance(bq_files_limit, bool) or not isinstance(bq_files_limit, int):
+            raise TypeError(f"bq_files_limit must be an int or None, got {type(bq_files_limit).__name__}")
+        if bq_files_limit <= 0:
+            raise ValueError(f"bq_files_limit must be positive, got {bq_files_limit}")
 
     try:
         query_template = load_query(__file__, "get_meses_pendentes")
@@ -82,21 +163,22 @@ def get_pendentes(meses_envio: list[str], bq_files_limit: int | None = None) -> 
         logger.error(f"Cannot load query template: {e}")
         raise
 
-    # Format months as SQL array literal: ['2021-11-01', '2021-12-01']
-    meses_sql = "[" + ", ".join(f"'{m}'" for m in meses_envio) + "]"
-
     # Format LIMIT clause if bq_files_limit is provided
     limit_clause = f"LIMIT {bq_files_limit}" if bq_files_limit else ""
 
     # Use string.Template for substitution with error handling
     template = Template(query_template)
     try:
-        query = template.substitute(meses_envio=meses_sql, bq_files_limit_clause=limit_clause)
+        query = template.substitute(
+            mes_inicio=inicio,
+            mes_fim=fim,
+            bq_files_limit_clause=limit_clause,
+        )
     except KeyError as e:
         logger.error(f"Query template missing required variable: {e}")
         raise KeyError(
             f"Query template 'get_meses_pendentes.sql' is missing required variable: {e}. "
-            f"Expected variables: $meses_envio, $bq_files_limit_clause"
+            "Expected variables: $mes_inicio, $mes_fim, $bq_files_limit_clause"
         ) from e
 
     # Execute BigQuery query with error handling
@@ -110,9 +192,13 @@ def get_pendentes(meses_envio: list[str], bq_files_limit: int | None = None) -> 
         logger.error(f"Unexpected error querying BigQuery: {e}")
         raise
 
+    d_inicio = date.fromisoformat(inicio)
+    d_fim = date.fromisoformat(fim)
+    meses_count = (d_fim.year - d_inicio.year) * 12 + (d_fim.month - d_inicio.month) + 1
+
     logger.info(
-        f"Fetched {len(df)} pending files across {len(meses_envio)} months",
-        extra={"meses_count": len(meses_envio), "files_count": len(df)},
+        f"Fetched {len(df)} pending files for range {inicio} to {fim} ({meses_count} month(s))",
+        extra={"meses_count": meses_count, "files_count": len(df)},
     )
     return df
 

@@ -4,6 +4,7 @@ Task wrappers around utility functions.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 
 import pandas as pd
 from prefect import task
@@ -19,27 +20,26 @@ logger = get_logger(__name__)
 def check_mongo_indexes_task(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
     """Diagnostic task: connect to MongoDB and return index metadata.
 
-    Args:
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        Dictionary mapping collection name -> index_information() result.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Dictionary mapping collection name -> ``index_information()`` result.
     """
     return mongodb.check_mongo_indexes(mongo_config)
 
 
 @task
-def get_pendentes_task(meses_envio: list[str], bq_files_limit: int | None = None) -> pd.DataFrame:
-    """Get pending PDFs from BigQuery.
+def get_pendentes_task(
+    mes_inicio: str | None,
+    mes_fim: str | None = None,
+    bq_files_limit: int | None = None,
+) -> pd.DataFrame:
+    """Get pending PDFs from BigQuery for the inclusive range ``[mes_inicio, mes_fim]``.
 
-    Args:
-        meses_envio: List of months to query in YYYY-MM-DD format.
-        bq_files_limit: Optional limit on number of files to retrieve.
-
-    Returns:
-        DataFrame with pending files (mes_envio, filename).
+    :param mes_inicio: Start month in ``YYYY-MM-DD`` format (e.g., ``"2022-08-01"``).
+    :param mes_fim: Optional end month in ``YYYY-MM-DD`` format. Defaults to ``mes_inicio``.
+    :param bq_files_limit: Optional positive limit on number of files to retrieve.
+    :returns: DataFrame with pending files (``mes_envio``, ``filename``).
     """
-    return bigquery.get_pendentes(meses_envio, bq_files_limit=bq_files_limit)
+    return bigquery.get_pendentes(mes_inicio, mes_fim, bq_files_limit=bq_files_limit)
 
 
 @task
@@ -182,18 +182,17 @@ def process_batch_task(
             return {"status": "success", "filename": filename}
 
         except Exception as e:
-            logger.error(
-                f"✗ Failed (upload): {filename} (files_id={files_id[:8]}...)",
-                extra={"error": str(e)},
-            )
+            logger.error(f"✗ Failed (upload): {filename} (files_id={files_id[:8]}...): {e}")
             return {"status": "error", "filename": filename, "error": str(e)}
 
         finally:
             memory.UPLOAD_BUDGET.release(weight)
 
     with ThreadPoolExecutor(max_workers=upload_max_workers) as executor:
+        # copy_context() per task keeps Prefect TaskRunContext/FlowRunContext active in worker threads.
         futures = {
-            executor.submit(upload_file, files_id, file_chunks_df): files_id for files_id, file_chunks_df in grouped
+            executor.submit(copy_context().run, upload_file, files_id, file_chunks_df): files_id
+            for files_id, file_chunks_df in grouped
         }
 
         for future in as_completed(futures):
@@ -214,7 +213,12 @@ def process_batch_task(
     logger.info(f"Batch {batch_idx + 1} complete: {batch_stats}")
 
     if errors:
-        logger.warning(f"Batch {batch_idx + 1} had {len(errors)} errors", extra={"errors": errors})
+        error_summary = "; ".join(f"{err['filename']}: {err['error']}" for err in errors[:10])
+        suffix = f" (+{len(errors) - 10} more)" if len(errors) > 10 else ""
+        logger.warning(
+            f"Batch {batch_idx + 1} had {len(errors)} error(s): {error_summary}{suffix}",
+            extra={"errors": errors},
+        )
 
     return batch_stats
 
@@ -226,7 +230,7 @@ def dump_files_to_gcs_task(
     mongo_config: MongoConnectionConfig,
     bucket_name: str,
     base_path: str = "staging/brutos_osinfo_mongo",
-    files_id_batch_size: int = 500,
+    files_id_batch_size: int = 5000,
     batch_workers: int = 5,
     upload_max_workers: int = 50,
     max_file_size_mb: int = 200,
@@ -335,8 +339,10 @@ def dump_files_to_gcs_task(
 
         # Submit batches in this wave
         with ThreadPoolExecutor(max_workers=batch_workers) as executor:
+            # copy_context() preserves FlowRunContext/TaskRunContext so batch task logs stay linked to the flow run.
             futures = {
                 executor.submit(
+                    copy_context().run,
                     process_batch_task,
                     wave_start + i,
                     batch_items,
