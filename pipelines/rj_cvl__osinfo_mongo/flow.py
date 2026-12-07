@@ -20,7 +20,10 @@ from pipelines.rj_cvl__osinfo_mongo.tasks import (
     refresh_metadata_cache_task,
 )
 from pipelines.rj_cvl__osinfo_mongo.utils.bigquery import validate_month_range
+from pipelines.rj_cvl__osinfo_mongo.utils.log import get_logger
 from pipelines.rj_cvl__osinfo_mongo.utils.mongodb import MongoConnectionConfig
+
+logger = get_logger(__name__)
 
 
 @flow(log_prints=True, task_runner=ConcurrentTaskRunner())
@@ -41,6 +44,7 @@ def rj_cvl__osinfo_mongo(
     bq_files_limit: int | None = None,
     max_file_size_mb: int = 200,
     max_batch_mb: int = 400,
+    save_chunks: bool = False,
 ) -> None:
     """Download and reconstruct PDFs from OSINFO MongoDB by ``mes_envio`` range.
 
@@ -78,6 +82,7 @@ def rj_cvl__osinfo_mongo(
         pod memory. ``0`` disables the check.
     :param max_batch_mb: Maximum total size (MB) of files in one batch, besides
         ``files_id_batch_size``, to bound memory per concurrent batch. ``0`` disables the check.
+    :param save_chunks: If ``True``, also upload raw chunk Parquets to ``chunks/`` after PDF upload.
     :raises TypeError: If ``mes_inicio`` or ``mes_fim`` is not a string or ``None``.
     :raises ValueError: If month parameters are invalid or both are omitted when
         ``check_indexes_only=False``.
@@ -120,7 +125,7 @@ def rj_cvl__osinfo_mongo(
     files_map = map_filenames_to_files_ids_task(pendentes=pendentes, mongo_config=mongo_config)
 
     # Process batches: fetch chunks, reconstruct PDF, upload
-    dump_files_to_gcs_task(
+    batch_stats = dump_files_to_gcs_task(
         pendentes=pendentes,
         files_map=files_map,
         mongo_config=mongo_config,
@@ -131,11 +136,16 @@ def rj_cvl__osinfo_mongo(
         upload_max_workers=upload_max_workers,
         max_file_size_mb=max_file_size_mb,
         max_batch_mb=max_batch_mb,
+        save_chunks=save_chunks,
     )
 
-    # Refresh BigQuery external table metadata cache
-    refresh_metadata_cache_task(
-        project_id="rj-agent-cgm-triagem-nf",
-        dataset_id="brutos_osinfo_mongo",
-        table_id="files_pdfs_metadata",
-    )
+    # Refresh BigQuery external table metadata cache only if new PDFs were uploaded
+    total_processed = sum(s.get("processed", 0) for s in batch_stats)
+    if total_processed > 0:
+        refresh_metadata_cache_task(
+            project_id="rj-agent-cgm-triagem-nf",
+            dataset_id="brutos_osinfo_mongo",
+            table_id="files_pdfs_metadata",
+        )
+    else:
+        logger.info("Skipping BigQuery metadata cache refresh (0 files processed)")

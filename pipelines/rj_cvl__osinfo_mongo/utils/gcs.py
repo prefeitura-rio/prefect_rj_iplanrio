@@ -3,7 +3,7 @@
 Functions for uploading and checking PDF and chunk files in GCS.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 
 import pandas as pd
@@ -39,7 +39,7 @@ def save_chunks_to_gcs(
     Returns:
         GCS path (blob name) of saved file.
     """
-    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     blob_name = f"{base_path}/chunks/files_id={files_id}/{timestamp}.parquet"
 
     client = get_storage_client()
@@ -103,3 +103,33 @@ def pdf_exists_in_gcs(
     if exists:
         logger.debug(f"PDF already exists in GCS: {blob_name}")
     return exists
+
+
+def list_existing_pdfs_by_month(
+    meses_envio: set[str] | list[str],
+    bucket_name: str,
+    base_path: str = "staging/brutos_osinfo_mongo",
+) -> set[tuple[str, str]]:
+    """List existing PDFs in GCS for the given ``mes_envio`` partitions.
+
+    Issues one ``list_blobs`` call per unique ``mes_envio`` instead of one
+    ``blob.exists()`` HTTP request per file.
+
+    :param meses_envio: Collection of ``mes_envio`` strings (``YYYY-MM-DD``).
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS bucket.
+    :returns: Set of ``(mes_envio, filename)`` pairs already present in GCS.
+    """
+    if not meses_envio:
+        return set()
+
+    client = get_storage_client()
+    bucket = client.bucket(bucket_name)
+    existing: set[tuple[str, str]] = set()
+    for mes_envio in sorted(set(meses_envio)):
+        prefix = f"{base_path}/files_pdfs/mes_envio={mes_envio}/"
+        for blob in bucket.list_blobs(prefix=prefix):
+            filename = blob.name[len(prefix) :]
+            if filename:
+                existing.add((mes_envio, filename))
+    return existing

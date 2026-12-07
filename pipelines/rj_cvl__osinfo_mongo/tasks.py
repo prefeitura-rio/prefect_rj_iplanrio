@@ -3,7 +3,7 @@
 Task wrappers around utility functions.
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
 
 import pandas as pd
@@ -67,30 +67,31 @@ def process_batch_task(
     bucket_name: str,
     base_path: str = "staging/brutos_osinfo_mongo",
     upload_max_workers: int = 50,
+    save_chunks: bool = False,
+    skip_gcs_check: bool = False,
 ) -> dict[str, int]:
     """Process a batch of files with a single Mongo $in query + parallel GCS uploads.
 
     Architecture (mirrors the batching/concurrency pattern validated in production,
     commit bff7549b, using pymongo directly instead of the iplanrio Mongo wrapper):
-    - Phase 0 (pre-filter, no Mongo access): Check GCS for already-processed files
-      (gcs.pdf_exists_in_gcs) and exclude them from the Mongo query entirely.
+    - Phase 0 (pre-filter, no Mongo access): Unless ``skip_gcs_check=True``, list
+      existing PDFs in GCS per ``mes_envio`` and exclude them from the Mongo query.
     - Phase 1 (single query): Fetch chunks for ALL remaining files_id in this batch
       with ONE $in query (not one query per file), matching the validated pattern.
     - Phase 2 (parallel): Group chunks by files_id, reconstruct PDFs, upload to GCS
-      in parallel (doesn't touch Mongo).
+      in parallel (doesn't touch Mongo), and optionally save chunk Parquets.
     - Result: 1 MongoDB query per batch (batch_workers concurrent batches -> at most
       batch_workers concurrent Mongo connections), not one query per file.
 
-    Args:
-        batch_idx: Batch index (for logging).
-        batch_items: List of dicts with keys: files_id, filename, mes_envio.
-        mongo_config: MongoDB connection configuration.
-        bucket_name: GCS bucket name.
-        base_path: Base path in GCS.
-        upload_max_workers: Max workers for parallel GCS uploads (Phase 2).
-
-    Returns:
-        Dictionary with batch stats (processed, skipped, failed).
+    :param batch_idx: Batch index (for logging).
+    :param batch_items: List of dicts with keys: ``files_id``, ``filename``, ``mes_envio``.
+    :param mongo_config: MongoDB connection configuration.
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS.
+    :param upload_max_workers: Max workers for parallel GCS uploads (Phase 2).
+    :param save_chunks: If ``True``, also upload raw chunk Parquets to ``chunks/`` after PDF upload.
+    :param skip_gcs_check: If ``True``, skip Phase 0 GCS listing (already filtered upstream).
+    :returns: Dictionary with batch stats (``processed``, ``skipped``, ``failed``).
     """
     logger.info(f"Processing batch {batch_idx + 1}: {len(batch_items)} files")
 
@@ -99,19 +100,27 @@ def process_batch_task(
     failed = 0
     errors = []
 
-    # ===== PHASE 0: Pre-filter via GCS exists() check (no Mongo access) =====
-    # Exclude already-processed files from the Mongo query entirely.
+    # ===== PHASE 0: Pre-filter via GCS list_blobs per mes_envio (no Mongo access) =====
     items_by_files_id = {}
-    for item in batch_items:
-        filename = item["filename"]
-        mes_envio = item["mes_envio"]
+    if skip_gcs_check:
+        for item in batch_items:
+            items_by_files_id[item["files_id"]] = item
+    else:
+        existing_pdfs = gcs.list_existing_pdfs_by_month(
+            {item["mes_envio"] for item in batch_items},
+            bucket_name,
+            base_path,
+        )
+        for item in batch_items:
+            filename = item["filename"]
+            mes_envio = item["mes_envio"]
 
-        if gcs.pdf_exists_in_gcs(filename, mes_envio, bucket_name, base_path):
-            logger.info(f"⊘ Skipped: {filename} (already in GCS)")
-            skipped += 1
-            continue
+            if (mes_envio, filename) in existing_pdfs:
+                logger.info(f"⊘ Skipped: {filename} (already in GCS)")
+                skipped += 1
+                continue
 
-        items_by_files_id[item["files_id"]] = item
+            items_by_files_id[item["files_id"]] = item
 
     files_ids_to_fetch = list(items_by_files_id.keys())
     logger.info(f"Batch {batch_idx + 1} Phase 0 complete: {len(files_ids_to_fetch)} files to fetch from Mongo")
@@ -135,7 +144,13 @@ def process_batch_task(
         mongodb.close_mongo_connection(client)
 
     if chunks_df.empty:
-        logger.warning(f"Batch {batch_idx + 1}: no chunks found for any of {len(files_ids_to_fetch)} files_id")
+        errors = [{"filename": item["filename"], "error": "No chunks found"} for item in items_by_files_id.values()]
+        error_summary = "; ".join(f"{err['filename']}: {err['error']}" for err in errors[:10])
+        suffix = f" (+{len(errors) - 10} more)" if len(errors) > 10 else ""
+        logger.warning(
+            f"Batch {batch_idx + 1}: no chunks found for any of {len(files_ids_to_fetch)} files_id: "
+            f"{error_summary}{suffix}"
+        )
         failed += len(files_ids_to_fetch)
         batch_stats = {
             "batch_idx": batch_idx,
@@ -160,7 +175,7 @@ def process_batch_task(
 
     # ===== PHASE 2: Parallel GCS uploads (no Mongo access) =====
     def upload_file(files_id: str, file_chunks_df: pd.DataFrame) -> dict:
-        """Reconstruct and upload chunks + PDF for a single file (no Mongo access)."""
+        """Reconstruct and upload PDF (and optionally chunks) for a single file (no Mongo access)."""
         item = items_by_files_id[files_id]
         filename = item["filename"]
         mes_envio = item["mes_envio"]
@@ -169,14 +184,12 @@ def process_batch_task(
         weight = memory.upload_weight(item.get("length"))
         memory.UPLOAD_BUDGET.acquire(weight)
         try:
-            # Save chunks to GCS
-            gcs.save_chunks_to_gcs(file_chunks_df, files_id, bucket_name, base_path)
-
-            # Reconstruct PDF
+            # Reconstruct and save PDF first so failures never leave orphan chunk Parquets
             pdf_bytes = pdf.reconstruct_pdf_bytes(file_chunks_df)
-
-            # Save PDF to GCS
             gcs.save_pdf_to_gcs(pdf_bytes, filename, mes_envio, bucket_name, base_path)
+
+            if save_chunks:
+                gcs.save_chunks_to_gcs(file_chunks_df, files_id, bucket_name, base_path)
 
             logger.info(f"✓ Processed: {filename} (files_id={files_id[:8]}...)")
             return {"status": "success", "filename": filename}
@@ -235,26 +248,24 @@ def dump_files_to_gcs_task(
     upload_max_workers: int = 50,
     max_file_size_mb: int = 200,
     max_batch_mb: int = 400,
+    save_chunks: bool = False,
 ) -> list[dict]:
-    """Orchestrate batch processing of files with wave-based parallelism.
+    """Orchestrate batch processing of files with sliding-window parallelism.
 
-    Args:
-        pendentes: DataFrame with pending files (mes_envio, filename).
-        files_map: Dictionary mapping filename -> list of files_id, newest first.
-        mongo_config: MongoDB connection configuration.
-        bucket_name: GCS bucket name.
-        base_path: Base path in GCS.
-        files_id_batch_size: Number of files per batch.
-        batch_workers: Number of concurrent batches.
-        upload_max_workers: Max workers for parallel uploads within each batch.
-        max_file_size_mb: Files larger than this (MB) are skipped with a warning,
-            because converting them can exhaust the pod memory. 0 disables the check.
-        max_batch_mb: Maximum total size (MB) of the files in one batch, on top of
-            files_id_batch_size. A batch is held in memory until it finishes, so
-            this bounds the memory of each concurrent batch. 0 disables the check.
-
-    Returns:
-        List of batch statistics.
+    :param pendentes: DataFrame with pending files (``mes_envio``, ``filename``).
+    :param files_map: Dictionary mapping ``filename -> list of files_id``, newest first.
+    :param mongo_config: MongoDB connection configuration.
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS.
+    :param files_id_batch_size: Number of files per batch.
+    :param batch_workers: Maximum number of concurrent batches.
+    :param upload_max_workers: Max workers for parallel uploads within each batch.
+    :param max_file_size_mb: Files larger than this (MB) are skipped with a warning,
+        because converting them can exhaust the pod memory. ``0`` disables the check.
+    :param max_batch_mb: Maximum total size (MB) of the files in one batch, on top of
+        ``files_id_batch_size``. ``0`` disables the check.
+    :param save_chunks: If ``True``, also upload raw chunk Parquets to ``chunks/``.
+    :returns: List of batch statistics.
     """
     # Build items from pendentes + files_map
     items = []
@@ -297,7 +308,23 @@ def dump_files_to_gcs_task(
         logger.warning(f"{len(too_large)} file(s) above {max_file_size_mb} MB were skipped")
     items = kept_items
 
-    logger.info(f"Total items to process: {len(items)}")
+    # Pre-filter files already in GCS once per mes_envio instead of per-file exists() calls
+    existing_pdfs = gcs.list_existing_pdfs_by_month(
+        {item["mes_envio"] for item in items},
+        bucket_name,
+        base_path,
+    )
+    remaining_items = []
+    pre_skipped = 0
+    for item in items:
+        if (item["mes_envio"], item["filename"]) in existing_pdfs:
+            logger.info(f"⊘ Skipped: {item['filename']} (already in GCS)")
+            pre_skipped += 1
+        else:
+            remaining_items.append(item)
+    items = remaining_items
+
+    logger.info(f"Total items to process: {len(items)} (pre-skipped {pre_skipped} already in GCS)")
 
     # Diagnostics: biggest files and how much content is duplicated (same md5)
     sized = sorted((i for i in items if i["length"]), key=lambda i: i["length"], reverse=True)
@@ -329,38 +356,56 @@ def dump_files_to_gcs_task(
         f"largest batch {max(batch_mb, default=0):.0f} MB"
     )
 
-    # Process batches with wave-based parallelism
+    # Process batches with sliding-window parallelism (keeps batch_workers slots full without wave stalls)
     all_stats = []
-    for wave_start in range(0, len(batches), batch_workers):
-        wave_end = min(wave_start + batch_workers, len(batches))
-        wave_batches = batches[wave_start:wave_end]
-
-        logger.info(f"Wave {(wave_start // batch_workers) + 1}: processing batches {wave_start + 1}-{wave_end}")
-
-        # Submit batches in this wave
+    if batches:
+        logger.info(f"Processing {len(batches)} batches with up to {batch_workers} concurrent worker(s)")
         with ThreadPoolExecutor(max_workers=batch_workers) as executor:
-            # copy_context() preserves FlowRunContext/TaskRunContext so batch task logs stay linked to the flow run.
-            futures = {
-                executor.submit(
+            batch_iter = iter(enumerate(batches))
+            in_flight: dict = {}
+
+            for _ in range(min(batch_workers, len(batches))):
+                batch_idx, batch_items = next(batch_iter)
+                # copy_context() preserves FlowRunContext/TaskRunContext so batch task logs stay linked.
+                fut = executor.submit(
                     copy_context().run,
                     process_batch_task,
-                    wave_start + i,
+                    batch_idx,
                     batch_items,
                     mongo_config,
                     bucket_name,
                     base_path,
                     upload_max_workers,
-                ): i
-                for i, batch_items in enumerate(wave_batches)
-            }
+                    save_chunks,
+                    True,
+                )
+                in_flight[fut] = batch_idx
 
-            for future in as_completed(futures):
-                batch_stats = future.result()
-                all_stats.append(batch_stats)
+            while in_flight:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    in_flight.pop(fut)
+                    all_stats.append(fut.result())
+                    next_batch = next(batch_iter, None)
+                    if next_batch is not None:
+                        batch_idx, batch_items = next_batch
+                        new_fut = executor.submit(
+                            copy_context().run,
+                            process_batch_task,
+                            batch_idx,
+                            batch_items,
+                            mongo_config,
+                            bucket_name,
+                            base_path,
+                            upload_max_workers,
+                            save_chunks,
+                            True,
+                        )
+                        in_flight[new_fut] = batch_idx
 
     # Log summary
     total_processed = sum(s.get("processed", 0) for s in all_stats)
-    total_skipped = sum(s.get("skipped", 0) for s in all_stats)
+    total_skipped = pre_skipped + sum(s.get("skipped", 0) for s in all_stats)
     total_failed = sum(s.get("failed", 0) for s in all_stats)
     logger.info(
         f"All batches complete: {total_processed} processed, {total_skipped} skipped, {total_failed} failed",
