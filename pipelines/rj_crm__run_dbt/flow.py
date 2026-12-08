@@ -6,13 +6,15 @@ Migrated DBT Transform Flow from Prefect 1.4 to 3.0..
 
 import os
 import shutil
+from collections.abc import Iterable
 from typing import Optional, TypedDict
 
 import git
+from dbt.cli.main import dbtRunnerResult
 from iplanrio.pipelines_utils.env import getenv_or_action, inject_bd_credentials_task
 from iplanrio.pipelines_utils.logging import log
 from prefect import flow, runtime, task
-from prefect.states import Failed
+from prefect.states import Failed, State
 from prefect_dbt import PrefectDbtRunner
 from utils import (
     Summarizer,
@@ -203,13 +205,13 @@ def install_dbt_dependencies():
 
 @task
 def create_dbt_report(
-    running_results,
+    running_results: dbtRunnerResult,
     repository_path: str,
     bigquery_project: str,
     flow_info: dict,
     github_issue_repository: str,
     send_discord_report: bool,
-) -> None:
+) -> State | None:
     """
     Creates a report based on the results of running dbt commands.
     """
@@ -227,13 +229,14 @@ def create_dbt_report(
 
     summarizer = Summarizer()
     parameters = runtime.flow_run.parameters
-    is_successful, has_warnings = True, False
+    is_successful, has_warnings = running_results.success, False
     general_report = []
     failed_models = []
 
     # Check if the are errors in the running results
-    if hasattr(running_results, "result") and running_results.result:
-        for command_result in running_results.result:
+    results = running_results.result
+    if isinstance(results, Iterable):
+        for command_result in results:
             if hasattr(command_result, "status"):
                 if command_result.status == "fail":
                     is_successful = False
@@ -291,17 +294,13 @@ def create_dbt_report(
         param_report = "\n".join(param_report)
         param_report += " \n"
 
-        # PrefectDbtRunner provides success status directly
-        fully_successful = is_successful and getattr(running_results, "success", True)
-        include_report = has_warnings or (not fully_successful)
+        include_report = has_warnings or not is_successful
 
         # DBT - Sending Logs to Discord
         command = parameters.get("command")
-        emoji = "❌" if not fully_successful else "✅"
-        complement = "com Erros" if not fully_successful else "sem Erros"
-        message = (
-            f"{param_report}\n{general_report}" if include_report else param_report
-        )
+        emoji = "✅" if is_successful else "❌"
+        complement = "sem Erros" if is_successful else "com Erros"
+        message = f"{param_report}\n{general_report}" if include_report else param_report
 
         send_message(
             title=f"{emoji} [{bigquery_project}] - Execução `dbt {command}` finalizada {complement}",
@@ -460,6 +459,7 @@ def create_dbt_report(
     #
     if not is_successful:
         return Failed(message=f"dbt {parameters.get('command')} executed with errors")
+    return None
 
 
 @task
