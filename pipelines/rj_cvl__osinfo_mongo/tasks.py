@@ -425,3 +425,32 @@ def refresh_metadata_cache_task(project_id: str, dataset_id: str, table_id: str)
         table_id: BigQuery table ID.
     """
     bigquery.refresh_metadata_cache(project_id, dataset_id, table_id)
+
+
+@task
+def refresh_files_pdfs_download_task(
+    data_inicio: str,
+    data_fim: str,
+    project_id: str = bigquery.DEFAULT_DOWNLOAD_TABLE_PROJECT,
+    dataset_id: str = bigquery.DEFAULT_DOWNLOAD_TABLE_DATASET,
+    table_id: str = bigquery.DEFAULT_DOWNLOAD_TABLE_ID,
+    metadata_table_id: str = bigquery.DEFAULT_METADATA_TABLE_ID,
+) -> dict:
+    """Materialize the ``files_pdfs_download`` consolidated table in BigQuery.
+
+    :param data_inicio: Inclusive start date for ``data_envio`` (``YYYY-MM-DD``).
+    :param data_fim: Inclusive end date for ``data_envio`` (``YYYY-MM-DD``).
+    :param project_id: GCP project ID.
+    :param dataset_id: BigQuery dataset ID.
+    :param table_id: Target BigQuery table ID.
+    :param metadata_table_id: Source GCS metadata table ID.
+    :returns: Summary dictionary with table, date range, ``updated_at``, and row count.
+    """
+    return bigquery.refresh_files_pdfs_download(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        project_id=project_id,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        metadata_table_id=metadata_table_id,
+    )

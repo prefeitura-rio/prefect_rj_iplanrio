@@ -4,10 +4,12 @@ Functions for querying BigQuery, loading SQL queries, and refreshing
 external table metadata caches.
 """
 
+import calendar
 import os
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from string import Template
+from typing import Any
 
 import pandas as pd
 from google.api_core.exceptions import GoogleAPIError
@@ -18,6 +20,12 @@ from .log import get_logger
 logger = get_logger(__name__)
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+DEFAULT_DESPESAS_DATA_INICIO = "2021-11-01"
+DEFAULT_DOWNLOAD_TABLE_PROJECT = "rj-agent-cgm-triagem-nf"
+DEFAULT_DOWNLOAD_TABLE_DATASET = "brutos_osinfo_mongo"
+DEFAULT_METADATA_TABLE_ID = "files_pdfs_metadata"
+DEFAULT_DOWNLOAD_TABLE_ID = "files_pdfs_download"
 
 
 def load_query(package_path: str, query_name: str) -> str:
@@ -48,15 +56,8 @@ def load_query(package_path: str, query_name: str) -> str:
         raise
 
 
-def normalize_month_param(value: str | None, param_name: str) -> str | None:
-    """Validate and normalize an optional ``YYYY-MM-DD`` month parameter.
-
-    :param value: Date string in ``YYYY-MM-DD`` format, empty string, or ``None``.
-    :param param_name: Parameter name used in error and warning messages.
-    :returns: Normalized ISO date string, or ``None`` if empty/``None``.
-    :raises TypeError: If ``value`` is neither ``None`` nor ``str``.
-    :raises ValueError: If ``value`` does not match ``YYYY-MM-DD`` or is an invalid date.
-    """
+def _parse_date_param(value: str | None, param_name: str) -> date | None:
+    """Validate and parse an optional ``YYYY-MM-DD`` date parameter."""
     if value is None:
         return None
 
@@ -71,19 +72,78 @@ def normalize_month_param(value: str | None, param_name: str) -> str | None:
         raise ValueError(f"Invalid {param_name}: '{value}'. Expected YYYY-MM-DD format (e.g., '2022-08-01').")
 
     try:
-        parsed = date.fromisoformat(stripped)
+        return date.fromisoformat(stripped)
     except ValueError as e:
         raise ValueError(
             f"Invalid {param_name}: '{value}'. Expected a valid calendar date in YYYY-MM-DD format."
         ) from e
 
+
+def _validate_identifier(param_name: str, param_value: str) -> str:
+    """Validate a BigQuery project, dataset, or table identifier."""
+    if not param_value:
+        raise ValueError(f"{param_name} cannot be empty")
+
+    if not IDENTIFIER_PATTERN.match(param_value):
+        raise ValueError(
+            f"{param_name} contains invalid characters: '{param_value}'. "
+            "Only alphanumeric, underscore, and hyphen characters are allowed."
+        )
+
+    return param_value
+
+
+def normalize_month_param(value: str | None, param_name: str) -> str | None:
+    """Validate and normalize an optional ``YYYY-MM-DD`` month parameter.
+
+    :param value: Date string in ``YYYY-MM-DD`` format, empty string, or ``None``.
+    :param param_name: Parameter name used in error and warning messages.
+    :returns: Normalized ISO date string, or ``None`` if empty/``None``.
+    :raises TypeError: If ``value`` is neither ``None`` nor ``str``.
+    :raises ValueError: If ``value`` does not match ``YYYY-MM-DD`` or is an invalid date.
+    """
+    parsed = _parse_date_param(value, param_name)
+    if parsed is None:
+        return None
+
     if parsed.day != 1:
         logger.warning(
-            f"{param_name} '{stripped}' does not use day '01'; "
+            f"{param_name} '{parsed.isoformat()}' does not use day '01'; "
             "mes_envio partitions in BigQuery use the 1st of the month."
         )
 
     return parsed.isoformat()
+
+
+def resolve_despesas_date_range(
+    mes_fim: str,
+    data_inicio: str | None = DEFAULT_DESPESAS_DATA_INICIO,
+    data_fim: str | None = None,
+) -> tuple[str, str]:
+    """Resolve the inclusive ``data_envio`` range for ``files_pdfs_download``.
+
+    When ``data_fim`` is ``None`` or empty, resolves to the last calendar day of ``mes_fim``.
+    """
+    parsed_mes_fim = _parse_date_param(mes_fim, "mes_fim")
+    if parsed_mes_fim is None:
+        raise ValueError("mes_fim cannot be None or empty.")
+
+    parsed_inicio = _parse_date_param(data_inicio, "data_inicio_despesas")
+    if parsed_inicio is None:
+        raise ValueError("data_inicio_despesas cannot be None or empty.")
+
+    parsed_fim = _parse_date_param(data_fim, "data_fim_despesas")
+    if parsed_fim is None:
+        last_day = calendar.monthrange(parsed_mes_fim.year, parsed_mes_fim.month)[1]
+        parsed_fim = date(parsed_mes_fim.year, parsed_mes_fim.month, last_day)
+
+    if parsed_inicio > parsed_fim:
+        raise ValueError(
+            f"data_inicio_despesas ({parsed_inicio.isoformat()}) must be <= "
+            f"data_fim_despesas ({parsed_fim.isoformat()})."
+        )
+
+    return parsed_inicio.isoformat(), parsed_fim.isoformat()
 
 
 def validate_month_range(mes_inicio: str | None, mes_fim: str | None = None) -> tuple[str, str]:
@@ -218,23 +278,12 @@ def refresh_metadata_cache(project_id: str, dataset_id: str, table_id: str) -> N
         ValueError: If any parameter is empty or contains invalid characters.
         GoogleAPIError: If BigQuery procedure call fails.
     """
-    # Validate and sanitize inputs to prevent SQL injection
-    # BigQuery identifiers should match: [a-zA-Z0-9_-]
-    identifier_pattern = r"^[a-zA-Z0-9_-]+$"
-
     for param_name, param_value in [
         ("project_id", project_id),
         ("dataset_id", dataset_id),
         ("table_id", table_id),
     ]:
-        if not param_value:
-            raise ValueError(f"{param_name} cannot be empty")
-
-        if not re.match(identifier_pattern, param_value):
-            raise ValueError(
-                f"{param_name} contains invalid characters: '{param_value}'. "
-                f"Only alphanumeric, underscore, and hyphen characters are allowed."
-            )
+        _validate_identifier(param_name, param_value)
 
     table_ref = f"{project_id}.{dataset_id}.{table_id}"
     query = f"CALL BQ.REFRESH_EXTERNAL_METADATA_CACHE('{table_ref}')"
@@ -249,4 +298,90 @@ def refresh_metadata_cache(project_id: str, dataset_id: str, table_id: str) -> N
         raise
     except Exception as e:
         logger.error(f"Unexpected error refreshing metadata cache for {table_ref}: {e}")
+        raise
+
+
+def refresh_files_pdfs_download(
+    data_inicio: str,
+    data_fim: str,
+    project_id: str = DEFAULT_DOWNLOAD_TABLE_PROJECT,
+    dataset_id: str = DEFAULT_DOWNLOAD_TABLE_DATASET,
+    table_id: str = DEFAULT_DOWNLOAD_TABLE_ID,
+    metadata_table_id: str = DEFAULT_METADATA_TABLE_ID,
+    updated_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Materialize ``files_pdfs_download`` idempotently with a single run ``updated_at``.
+
+    Executes ``queries/update_files_pdfs_download.sql`` using ``WRITE_TRUNCATE`` so each
+    ``filename`` appears at most once and all rows share the same ``updated_at`` timestamp.
+    """
+    for param_name, param_value in [
+        ("project_id", project_id),
+        ("dataset_id", dataset_id),
+        ("table_id", table_id),
+        ("metadata_table_id", metadata_table_id),
+    ]:
+        _validate_identifier(param_name, param_value)
+
+    parsed_inicio = _parse_date_param(data_inicio, "data_inicio")
+    if parsed_inicio is None:
+        raise ValueError("data_inicio cannot be None or empty.")
+    parsed_fim = _parse_date_param(data_fim, "data_fim")
+    if parsed_fim is None:
+        raise ValueError("data_fim cannot be None or empty.")
+    if parsed_inicio > parsed_fim:
+        raise ValueError(
+            f"data_inicio ({parsed_inicio.isoformat()}) must be <= data_fim ({parsed_fim.isoformat()})."
+        )
+
+    run_timestamp = updated_at or datetime.now(timezone.utc)
+    if run_timestamp.tzinfo is None:
+        run_timestamp = run_timestamp.replace(tzinfo=timezone.utc)
+
+    table_ref = f"{project_id}.{dataset_id}.{table_id}"
+    metadata_ref = f"{project_id}.{dataset_id}.{metadata_table_id}"
+    default_metadata_ref = (
+        f"{DEFAULT_DOWNLOAD_TABLE_PROJECT}.{DEFAULT_DOWNLOAD_TABLE_DATASET}.{DEFAULT_METADATA_TABLE_ID}"
+    )
+
+    query = load_query(__file__, "update_files_pdfs_download")
+    if metadata_ref != default_metadata_ref:
+        query = query.replace(f"`{default_metadata_ref}`", f"`{metadata_ref}`")
+
+    job_config = bigquery.QueryJobConfig(
+        destination=table_ref,
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        query_parameters=[
+            bigquery.ScalarQueryParameter("data_inicio", "DATE", parsed_inicio),
+            bigquery.ScalarQueryParameter("data_fim", "DATE", parsed_fim),
+            bigquery.ScalarQueryParameter("updated_at", "TIMESTAMP", run_timestamp),
+        ],
+    )
+
+    try:
+        client = bigquery.Client()
+        logger.info(
+            f"Materializing {table_ref} from {metadata_ref} "
+            f"(data_envio: {parsed_inicio.isoformat()}..{parsed_fim.isoformat()}, "
+            f"updated_at={run_timestamp.isoformat()})"
+        )
+        result = client.query(query, job_config=job_config).result()
+        raw_total_rows = getattr(result, "total_rows", None)
+        total_rows = raw_total_rows if isinstance(raw_total_rows, int) else None
+        logger.info(
+            f"Successfully updated {table_ref}"
+            + (f" ({total_rows} rows)" if total_rows is not None else "")
+        )
+        return {
+            "table": table_ref,
+            "data_inicio": parsed_inicio.isoformat(),
+            "data_fim": parsed_fim.isoformat(),
+            "updated_at": run_timestamp.isoformat(),
+            "total_rows": total_rows,
+        }
+    except GoogleAPIError as e:
+        logger.error(f"BigQuery error updating {table_ref}: {e}")
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error updating {table_ref}: {e}")
         raise

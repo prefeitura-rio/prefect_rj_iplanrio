@@ -17,9 +17,18 @@ from pipelines.rj_cvl__osinfo_mongo.tasks import (
     dump_files_to_gcs_task,
     get_pendentes_task,
     map_filenames_to_files_ids_task,
+    refresh_files_pdfs_download_task,
     refresh_metadata_cache_task,
 )
-from pipelines.rj_cvl__osinfo_mongo.utils.bigquery import validate_month_range
+from pipelines.rj_cvl__osinfo_mongo.utils.bigquery import (
+    DEFAULT_DESPESAS_DATA_INICIO,
+    DEFAULT_DOWNLOAD_TABLE_DATASET,
+    DEFAULT_DOWNLOAD_TABLE_ID,
+    DEFAULT_DOWNLOAD_TABLE_PROJECT,
+    DEFAULT_METADATA_TABLE_ID,
+    resolve_despesas_date_range,
+    validate_month_range,
+)
 from pipelines.rj_cvl__osinfo_mongo.utils.log import get_logger
 from pipelines.rj_cvl__osinfo_mongo.utils.mongodb import MongoConnectionConfig
 
@@ -45,6 +54,8 @@ def rj_cvl__osinfo_mongo(
     max_file_size_mb: int = 200,
     max_batch_mb: int = 400,
     save_chunks: bool = False,
+    data_inicio_despesas: str = DEFAULT_DESPESAS_DATA_INICIO,
+    data_fim_despesas: str | None = None,
 ) -> None:
     """Download and reconstruct PDFs from OSINFO MongoDB by ``mes_envio`` range.
 
@@ -83,14 +94,26 @@ def rj_cvl__osinfo_mongo(
     :param max_batch_mb: Maximum total size (MB) of files in one batch, besides
         ``files_id_batch_size``, to bound memory per concurrent batch. ``0`` disables the check.
     :param save_chunks: If ``True``, also upload raw chunk Parquets to ``chunks/`` after PDF upload.
+    :param data_inicio_despesas: Inclusive start date (``YYYY-MM-DD``) for ``data_envio`` when
+        materializing ``files_pdfs_download``. Defaults to ``"2021-11-01"``.
+    :param data_fim_despesas: Optional inclusive end date (``YYYY-MM-DD``) for ``data_envio`` when
+        materializing ``files_pdfs_download``. When ``None`` or empty, uses the last day of
+        ``mes_fim``.
     :raises TypeError: If ``mes_inicio`` or ``mes_fim`` is not a string or ``None``.
     :raises ValueError: If month parameters are invalid or both are omitted when
         ``check_indexes_only=False``.
     """
     mes_inicio_norm: str | None = None
     mes_fim_norm: str | None = None
+    data_inicio_norm: str | None = None
+    data_fim_norm: str | None = None
     if not check_indexes_only:
         mes_inicio_norm, mes_fim_norm = validate_month_range(mes_inicio=mes_inicio, mes_fim=mes_fim)
+        data_inicio_norm, data_fim_norm = resolve_despesas_date_range(
+            mes_fim=mes_fim_norm,
+            data_inicio=data_inicio_despesas,
+            data_fim=data_fim_despesas,
+        )
 
     inject_bd_credentials_task(environment="prod")
     # Get DB credentials from Infisical
@@ -139,13 +162,22 @@ def rj_cvl__osinfo_mongo(
         save_chunks=save_chunks,
     )
 
-    # Refresh BigQuery external table metadata cache only if new PDFs were uploaded
+    if data_inicio_norm is None or data_fim_norm is None:
+        raise ValueError("data_inicio_despesas and data_fim_despesas cannot be None.")
+
+    # Always refresh external metadata cache first, then materialize files_pdfs_download idempotently
     total_processed = sum(s.get("processed", 0) for s in batch_stats)
-    if total_processed > 0:
-        refresh_metadata_cache_task(
-            project_id="rj-agent-cgm-triagem-nf",
-            dataset_id="brutos_osinfo_mongo",
-            table_id="files_pdfs_metadata",
-        )
-    else:
-        logger.info("Skipping BigQuery metadata cache refresh (0 files processed)")
+    logger.info(f"Download stage complete ({total_processed} processed); refreshing BigQuery tables")
+    refresh_metadata_cache_task(
+        project_id=DEFAULT_DOWNLOAD_TABLE_PROJECT,
+        dataset_id=DEFAULT_DOWNLOAD_TABLE_DATASET,
+        table_id=DEFAULT_METADATA_TABLE_ID,
+    )
+    refresh_files_pdfs_download_task(
+        data_inicio=data_inicio_norm,
+        data_fim=data_fim_norm,
+        project_id=DEFAULT_DOWNLOAD_TABLE_PROJECT,
+        dataset_id=DEFAULT_DOWNLOAD_TABLE_DATASET,
+        table_id=DEFAULT_DOWNLOAD_TABLE_ID,
+        metadata_table_id=DEFAULT_METADATA_TABLE_ID,
+    )
