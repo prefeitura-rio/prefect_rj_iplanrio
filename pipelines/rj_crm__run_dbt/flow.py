@@ -16,7 +16,8 @@ from iplanrio.pipelines_utils.logging import log
 from prefect import flow, runtime, task
 from prefect.states import Failed, State
 from prefect_dbt import PrefectDbtRunner
-from utils import (
+
+from pipelines.rj_crm__run_dbt.utils import (
     Summarizer,
     download_from_cloud_storage,
     log_to_file,

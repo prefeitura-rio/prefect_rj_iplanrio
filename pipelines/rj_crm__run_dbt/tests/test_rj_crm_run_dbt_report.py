@@ -20,10 +20,11 @@ from dbt.contracts.results import (
     SourceFreshnessResult,
 )
 from dbt.node_types import NodeType
-from flow import create_dbt_report
 from prefect import runtime
 from prefect.logging import disable_run_logger
 from prefect.states import State
+
+from pipelines.rj_crm__run_dbt import flow as flow_module
 
 
 @pytest.fixture
@@ -50,8 +51,8 @@ def source() -> SourceDefinition:
 
 def run_report(result: dbtRunnerResult, path: Path, *, notify: bool) -> State | None:
     """Call the report body and intercept only delivery of the notification."""
-    with disable_run_logger(), patch("flow.send_message", autospec=True) as send_message:
-        state = create_dbt_report.fn(
+    with disable_run_logger(), patch.object(flow_module, "send_message", autospec=True) as send_message:
+        state = flow_module.create_dbt_report.fn(
             running_results=result,
             repository_path=str(path),
             bigquery_project="demo",
