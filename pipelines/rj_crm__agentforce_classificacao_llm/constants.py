@@ -82,11 +82,13 @@ class ClassificacaoConstants(Enum):
     BIFROST_BASE_URL = "https://bifrost.iplan.dados.rio"
     BIFROST_MODEL = "salesforce/gemini-3.6-flash"
     # 07/12/2026: 8 -> 2 na classificação, e o juiz com valor próprio (também 2). A BF_KEY é
-    # compartilhada com o rj_crm__salesforce_datacloud: com 8 + 8 workers (o juiz roda
+    # compartilhada com a Salesforce: com 8 + 8 workers (o juiz roda
     # enquanto a classificação continua) o run das 17:00 mandou ~5-8 chamadas/s por 2,5 min
     # e a key foi derrubada pelo módulo de segurança do Bifrost, o que parou a Salesforce.
-    MAX_WORKERS = 2
-    JUIZ_MAX_WORKERS = 2
+    # 08/12/2026: 2 -> 1 nos dois, temporário. A key caiu de novo às 14:02, já com 2 workers
+    # e sem o juiz rodando; causa ainda não confirmada com quem administra o Bifrost.
+    MAX_WORKERS = 1
+    JUIZ_MAX_WORKERS = 1
     MAX_TENTATIVAS_LLM = 3
 
     # --- Juiz de tema/motivo (tasks/juiz.py) ---
