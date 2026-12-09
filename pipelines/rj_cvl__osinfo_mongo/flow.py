@@ -4,6 +4,7 @@ Downloads and reconstructs PDFs from OSINFO MongoDB, partitioned by mes_envio,
 into GCS bucket rj-agent-cgm-triagem-nf/staging/brutos_osinfo_mongo/.
 """
 
+
 from iplanrio.pipelines_templates.dump_db.tasks import (
     get_database_username_and_password_from_secret_task,
 )
