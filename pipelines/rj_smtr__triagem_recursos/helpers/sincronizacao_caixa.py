@@ -39,6 +39,7 @@ from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     listar_na_caixa_espelho,
     listar_pendentes_assinatura_espelho,
     marcar_saidas_caixa_espelho,
+    registrar_resumo_caixa,
 )
 from prefect_rj_iplanrio.logging import get_logger
 
@@ -65,6 +66,7 @@ class ConfigSincronizacaoCaixa:
     pausa_retry_pagina_s: float = 1.0
     conferir_assinaturas: bool = True
     conferir_saidas: bool = True
+    registrar_resumo: bool = True
 
     def __post_init__(self) -> None:
         estrategia = (self.estrategia_saidas or "auto").strip().lower()
@@ -102,6 +104,9 @@ class ResultadoSincronizacaoCaixa:
     saidas_detectadas: int = 0
     saidas_gravadas: int = 0
     erros_saida: int = 0
+    # Série do passivo
+    resumo_gravado: bool = False
+    erros_resumo: int = 0
     # Agregados
     duracao_s: float = 0.0
     erros_por_tipo: dict[str, int] = field(default_factory=dict)
@@ -114,7 +119,7 @@ class ResultadoSincronizacaoCaixa:
     @property
     def total_erros(self) -> int:
         """Total de falhas de consulta/varredura durante a sincronização."""
-        return self.erros_assinatura + self.erros_saida
+        return self.erros_assinatura + self.erros_saida + self.erros_resumo
 
     def como_dict(self) -> dict[str, Any]:
         """Serializa métricas agregadas sem PII para o sumário da pipeline."""
@@ -139,6 +144,8 @@ class ResultadoSincronizacaoCaixa:
             "saidas_detectadas": self.saidas_detectadas,
             "saidas_gravadas": self.saidas_gravadas,
             "erros_saida": self.erros_saida,
+            "resumo_gravado": self.resumo_gravado,
+            "erros_resumo": self.erros_resumo,
             "total_conferidos": self.total_conferidos,
             "total_erros": self.total_erros,
             "duracao_s": round(self.duracao_s, 3),
@@ -448,6 +455,43 @@ def _sincronizar_saidas(  # noqa: PLR0912, PLR0913, PLR0915
         )
 
 
+def _registrar_resumo(
+    *,
+    db_url: str,
+    cliente_sei: Any,
+    config: ConfigSincronizacaoCaixa,
+    resultado: ResultadoSincronizacaoCaixa,
+    erros_counter: Counter[str],
+    agora_fn: Any,
+) -> None:
+    """Grava o total da caixa inteira (inclusive não triados) como um ponto diário em ``caixa.caixa_resumo``.
+
+    Usa o total já lido na conferência de saídas; senão faz uma única chamada REST de 1 item. Sem total
+    confiável, não grava nada (jamais grava zero no lugar de "desconhecido"). Em ``dry_run`` só lê.
+    """
+    total = resultado.total_caixa_sei
+    if total is None and hasattr(cliente_sei, "listar_pagina_caixa_com_total"):
+        try:
+            _, total_lido = cliente_sei.listar_pagina_caixa_com_total(limit=1, start=0)
+            if total_lido and int(total_lido) > 0:
+                total = int(total_lido)
+        except Exception as exc:
+            resultado.erros_resumo += 1
+            erros_counter[f"rest_total_resumo:{type(exc).__name__}"] += 1
+            return
+    if total is None:
+        return
+    resultado.total_caixa_sei = total
+    if config.dry_run:
+        return
+    try:
+        registrar_resumo_caixa(db_url, observado_em=agora_fn(), total_caixa=total)
+        resultado.resumo_gravado = True
+    except Exception as exc:
+        resultado.erros_resumo += 1
+        erros_counter[f"resumo_gravar:{type(exc).__name__}"] += 1
+
+
 def executar_sincronizacao_diaria_caixa(
     *,
     db_url: str,
@@ -481,6 +525,16 @@ def executar_sincronizacao_diaria_caixa(
 
     if cfg.conferir_saidas:
         _sincronizar_saidas(
+            db_url=db_url,
+            cliente_sei=cliente_sei,
+            config=cfg,
+            resultado=resultado,
+            erros_counter=erros_counter,
+            agora_fn=relogio,
+        )
+
+    if cfg.registrar_resumo:
+        _registrar_resumo(
             db_url=db_url,
             cliente_sei=cliente_sei,
             config=cfg,

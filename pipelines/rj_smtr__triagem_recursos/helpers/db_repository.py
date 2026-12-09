@@ -48,6 +48,7 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
     ORIGENS_ESPELHO_VALIDAS,
     PIPELINE_DIR,
     TABELA_CAIXA_ESPELHO,
+    TABELA_CAIXA_RESUMO,
     TABELA_CALIBRACAO,
     TABELA_EVENTOS,
     TABELA_EXECUCOES_PIPELINE,
@@ -2467,6 +2468,44 @@ def marcar_saidas_caixa_espelho(
                     marcados += 1
         active_conn.commit()
         return marcados
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
+
+def registrar_resumo_caixa(
+    db_url: str,
+    *,
+    observado_em: datetime,
+    total_caixa: int,
+    sem_responsavel: int | None = None,
+    lidos: int | None = None,
+    conn: Any | None = None,
+) -> str:
+    """Grava um ponto da série diária do passivo em ``caixa.caixa_resumo`` e devolve o ``resumo_id``.
+
+    Só ``INSERT``: nunca altera leituras anteriores. ``total_caixa`` é o total da caixa da unidade no SEI,
+    inclusive processos que a IA não triou.
+    """
+    if total_caixa < 0:
+        raise ValueError("total_caixa não pode ser negativo")
+    obs_em = observado_em if observado_em.tzinfo is not None else observado_em.replace(tzinfo=timezone.utc)
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "registrar_resumo_caixa",
+        tabela_caixa_resumo=TABELA_CAIXA_RESUMO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    try:
+        with active_conn.cursor() as cursor:
+            cursor.execute(query, (obs_em, int(total_caixa), sem_responsavel, lidos))
+            resumo_id = cursor.fetchone()[0]
+        active_conn.commit()
+        return str(resumo_id)
     except Exception:
         active_conn.rollback()
         raise
