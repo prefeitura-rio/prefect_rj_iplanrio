@@ -4,6 +4,7 @@ Functions for querying BigQuery, loading SQL queries, and refreshing
 external table metadata caches.
 """
 
+
 import calendar
 import os
 import re
