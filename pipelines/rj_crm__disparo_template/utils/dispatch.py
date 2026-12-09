@@ -855,7 +855,7 @@ def check_flow_status(
 
     query = load_query(
         QUERIES_ANCHOR,
-        "check_flow_status",
+        "controle/check_flow_status",
         campaign_name=campaign_name,
         flow_environment=flow_environment,
     )
