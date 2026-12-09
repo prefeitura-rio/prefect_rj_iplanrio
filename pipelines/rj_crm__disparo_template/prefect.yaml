@@ -1070,3 +1070,23 @@ deployments:
           batch_sleep_minutes: 5
           dispatch_interval_days: 7
           query_file: queries/sms/sms_confirmacao_lembrete_procedimento.sql
+
+      # SMPDA - Vacinação antirrábica e microchipagem (Praça Augusto Ruschi - Recreio) (one-shot)
+      # Tutores de animais microchipados a até 15 km do evento (SisBicho ou RMI); conteúdo da HSM fixo na query
+      - cron: "0 14 * * *"
+        timezone: America/Sao_Paulo
+        active: false
+        slug: oneshot-smpda-vacinacao-microchip
+        flow_run_name: smpda-vacinacao-microchip
+        parameters:
+          flow_environment: production
+          campaign_name: smpda_vacinacao_microchip_v15
+          data_extension_filename: whatsapp_smpda_vacinacao_microchip
+          de_columns: ["nome_sobrenome", "projeto", "descricao", "data", "horario", "local"]
+          csv_separator: ";"
+          dataset_id: brutos_salesforce
+          table_id: disparos_efetuados
+          filter_duplicated_cpfs: true
+          filter_duplicated_phones: true
+          filter_failed_phones: true
+          query_file: queries/smpda/smpda_vacinacao_microchip.sql
