@@ -39,6 +39,7 @@ from pipelines.rj_crm__disparo_template.utils.dispatch import (
     get_retry_destinations,
     monitor_dispatch_status,
     remove_contacts_from_whitelist,
+    replace_query_tables,
     save_csv_for_sftp,
     send_to_sftp,
 )
@@ -228,6 +229,9 @@ def rj_crm__disparo_template_sf(
     # return antecipado, erro ou conclusão.
     try:
         query = (Path(__file__).parent / query_file).read_text() if query_file else query or TemplateConstants.QUERY.value
+        # pessoa_fisica_hash e rj-crm-registry...pessoa_fisica -> rj-rmi.rmi_dados_mestres.pessoa_fisica
+        # (TemplateConstants.QUERY_TABLE_REPLACEMENTS)
+        query = replace_query_tables(query)
         query_processor_name = query_processor_name or TemplateConstants.QUERY_PROCESSOR_NAME.value
         billing_project_id = TemplateConstants.BILLING_PROJECT_ID.value
 

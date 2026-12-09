@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 from datetime import datetime
 from math import ceil
@@ -26,7 +27,7 @@ from prefect.runtime import flow_run as prefect_flow_run
 from prefect_rj_iplanrio.sql import load_query
 from pytz import timezone
 
-from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR  # pylint: disable=E0611, E0401
+from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR, TemplateConstants  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.discord import send_discord_notification  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.enrichers import DF_ENRICHERS, get_df_enricher  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.processors import get_query_processor  # pylint: disable=E0611, E0401
@@ -796,6 +797,33 @@ def format_query(raw_query: str, replacements: dict, query_processor_name: str =
         replacements = json.loads(replacements["value"])
         print(f"replacements modificado: {replacements}")
     return raw_query.format_map(replacements)
+
+
+def replace_query_tables(query: Optional[str], table_replacements: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """
+    Troca nomes de tabela na query antes de executá-la (só projeto.dataset.tabela; o
+    resto da query fica igual). Casa o nome exato da tabela: "...pessoa_fisica" não
+    casa dentro de "...pessoa_fisica_hash".
+
+    Args:
+        query: SQL da query. None ou vazio é devolvido sem alteração.
+        table_replacements: Mapa {tabela_origem: tabela_destino}. Por padrão usa
+            TemplateConstants.QUERY_TABLE_REPLACEMENTS.
+
+    Returns:
+        A query com as tabelas trocadas.
+    """
+    if not query:
+        return query
+    if table_replacements is None:
+        table_replacements = TemplateConstants.QUERY_TABLE_REPLACEMENTS.value
+
+    for origem, destino in table_replacements.items():
+        padrao = re.compile(re.escape(origem) + r"(?![A-Za-z0-9_])")
+        query, ocorrencias = padrao.subn(destino, query)
+        if ocorrencias:
+            log(f"replace_query_tables: {origem} -> {destino} ({ocorrencias} ocorrência(s)).")
+    return query
 
 
 @task

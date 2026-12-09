@@ -37,7 +37,7 @@ ELSE
         SELECT
             cpf,
             telefone
-        FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` AS rmi
+        FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica` AS rmi
         WHERE menor_idade IS FALSE AND obito.indicador IS FALSE
     ),
 

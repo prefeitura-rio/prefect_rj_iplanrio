@@ -7,7 +7,7 @@ WITH rmi AS (
       IFNULL(pf.telefone.principal.ddd, '21'),
       pf.telefone.principal.valor
     )) AS telefone_rmi
-  FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` pf
+  FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica` pf
   WHERE pf.menor_idade IS FALSE
     AND pf.obito.indicador IS FALSE
     AND pf.telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR')
@@ -37,7 +37,7 @@ concluiu_pesquisa AS (
 obitos AS (
   -- Responsáveis falecidos não recebem, mesmo com telefone vindo da SME
   SELECT DISTINCT LPAD(CAST(cpf AS STRING), 11, '0') AS cpf
-  FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica`
+  FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica`
   WHERE obito.indicador IS TRUE
 ),
 
