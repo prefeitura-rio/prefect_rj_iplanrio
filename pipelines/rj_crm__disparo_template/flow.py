@@ -17,6 +17,7 @@ from iplanrio.pipelines_utils.env import getenv_or_action, inject_bd_credentials
 from iplanrio.pipelines_utils.prefect import rename_current_flow_run_task  # pylint: disable=E0611, E0401
 from prefect import flow  # pylint: disable=E0611, E0401
 from prefect.client.schemas.objects import Flow, FlowRun, State  # pylint: disable=E0611, E0401
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 
 from pipelines.rj_crm__disparo_template.constants import TemplateConstants  # pylint: disable=E0611, E0401
 # pylint: disable=E0611, E0401
@@ -86,7 +87,7 @@ def send_discord_notification_on_failure(flow: Flow, flow_run: FlowRun, state: S
         return
 
     campaign_name = flow_run.parameters.get("campaign_name", "N/A")
-    run_url = flow_run.ui_url or "URL indisponível"
+    run_url = flow_run_url(str(flow_run.id)) or "URL indisponível"
 
     message = f"""
     <@821121576455634955> <@1458456241683824744> <@302518123066556426>
