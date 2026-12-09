@@ -129,6 +129,11 @@ def _deriva_sentimento(natureza):
 # ---------------------------------------------------------------------------
 
 
+class KeyInativaError(RuntimeError):
+    """O Bifrost recusou a chamada porque a BF_KEY está desativada ("virtual key is
+    inactive"). Repetir não resolve: quem recebe para de chamar a LLM e derruba o run."""
+
+
 class BifrostClient:
     """Cliente HTTP pro gateway Bifrost (Vertex/Gemini), com retry de backoff
     exponencial para falha transitória (rate limit 429, 5xx, timeout de rede)."""
@@ -164,6 +169,8 @@ class BifrostClient:
         for tentativa in range(1, max_tentativas + 1):
             try:
                 return self._chama(payload)
+            except KeyInativaError:
+                raise
             except RuntimeError as e:
                 ultimo_erro = e
                 if tentativa < max_tentativas:
@@ -188,9 +195,8 @@ class BifrostClient:
 
         if isinstance(parsed, dict) and "error" in parsed:
             erro = parsed["error"]
-            raise RuntimeError(
-                f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}"
-            )
+            classe = KeyInativaError if "virtual key is inactive" in str(erro.get("message")).lower() else RuntimeError
+            raise classe(f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}")
 
         resp.raise_for_status()
         return parsed
@@ -398,6 +404,10 @@ def classifica_sessoes(
     (nem a tmp: load_table_from_dataframe só roda no final). Com carga incremental, o
     prejuízo de um crash fica limitado a no máximo 1 lote incompleto, não o run inteiro.
 
+    BF_KEY desativada (KeyInativaError), na classificação ou no juiz: cancela o que falta e
+    derruba o run. O lote em memória não é gravado, porque ficaria sem o juiz de tema/motivo
+    (e o recálculo não rejulga item sem decisão); essas sessões voltam no próximo run.
+
     Retorna (n_classificadas_com_sucesso, n_falhas, linhas_carregadas)."""
     if df_prompts.empty:
         return 0, 0, 0
@@ -538,6 +548,8 @@ def classifica_sessoes(
                 **roteamento,
                 "erro": None,
             }
+        except KeyInativaError:
+            raise
         except Exception as e:  # qualquer falha aqui vira "não classificado ainda", ver docstring
             return {"id_sessao": id_sessao, "erro": f"{type(e).__name__}: {e}"}
 
@@ -553,25 +565,33 @@ def classifica_sessoes(
             for row in df_prompts.itertuples()
         }
         total = len(futures)
-        for i, future in enumerate(as_completed(futures), start=1):
-            resultado = future.result()
-            if resultado.get("erro"):
-                n_erro += 1
-                print(f"[CLASSIFY] FALHA id_sessao={resultado['id_sessao']}: {resultado['erro']}")
-            else:
-                resultado.pop("erro", None)
-                buffer.append(resultado)
-                n_sucesso += 1
+        try:
+            for i, future in enumerate(as_completed(futures), start=1):
+                resultado = future.result()
+                if resultado.get("erro"):
+                    n_erro += 1
+                    print(f"[CLASSIFY] FALHA id_sessao={resultado['id_sessao']}: {resultado['erro']}")
+                else:
+                    resultado.pop("erro", None)
+                    buffer.append(resultado)
+                    n_sucesso += 1
 
-            # flush por tamanho de lote OU no último resultado (garante que sobra de
-            # buffer menor que tamanho_lote também é carregada, não só descartada)
-            if len(buffer) >= tamanho_lote or (i == total and buffer):
-                linhas_carregadas += _finaliza_e_carrega(buffer)
-                print(f"[CLASSIFY] lote de {len(buffer)} carregado no BigQuery ({linhas_carregadas} linha(s) no total até agora).")
-                buffer = []
+                # flush por tamanho de lote OU no último resultado (garante que sobra de
+                # buffer menor que tamanho_lote também é carregada, não só descartada)
+                if len(buffer) >= tamanho_lote or (i == total and buffer):
+                    linhas_carregadas += _finaliza_e_carrega(buffer)
+                    print(f"[CLASSIFY] lote de {len(buffer)} carregado no BigQuery ({linhas_carregadas} linha(s) no total até agora).")
+                    buffer = []
 
-            if i % 50 == 0 or i == total:
-                print(f"[CLASSIFY] {i}/{total} processados ({n_erro} falha(s) até agora)")
+                if i % 50 == 0 or i == total:
+                    print(f"[CLASSIFY] {i}/{total} processados ({n_erro} falha(s) até agora)")
+        except KeyInativaError:
+            executor.shutdown(wait=False, cancel_futures=True)
+            print(
+                f"[CLASSIFY] BF_KEY desativada no Bifrost — parando: {linhas_carregadas} linha(s) já carregada(s), "
+                f"as outras sessões voltam no próximo run."
+            )
+            raise
 
     print(
         f"[CLASSIFY] Concluído: {n_sucesso} classificada(s) com sucesso, "
