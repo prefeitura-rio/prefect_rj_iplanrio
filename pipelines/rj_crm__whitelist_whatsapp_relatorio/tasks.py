@@ -16,6 +16,7 @@ from typing import TypedDict
 from iplanrio.pipelines_utils.env import getenv_or_action, inject_bd_credentials
 from prefect import task
 from prefect.runtime import deployment, flow_run
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 
 from pipelines.rj_crm__whitelist_whatsapp_relatorio.utils import bigquery, discord, mailman
 from pipelines.rj_crm__whitelist_whatsapp_relatorio.utils import janela as janela_utils
@@ -221,7 +222,7 @@ def enviar_email_task(janela: Janela, ocorrencias: list[Ocorrencia]) -> list[str
         destinatarios=destinatarios,
         janela=janela,
         ocorrencias=ocorrencias,
-        run_url=flow_run.ui_url or "",
+        run_url=flow_run_url() or "",
     )
     return destinatarios
 
@@ -250,7 +251,7 @@ def enviar_discord_task(
         janela=janela,
         ocorrencias=ocorrencias,
         destinatarios=destinatarios,
-        contexto=discord.Contexto(ambiente=ambiente, run_url=flow_run.ui_url or ""),
+        contexto=discord.Contexto(ambiente=ambiente, run_url=flow_run_url() or ""),
         ultima_ocorrencia=ultima_ocorrencia,
     )
     discord.enviar(webhook_url=str(getenv_or_action(ENV_DISCORD_WEBHOOK)), mensagem=mensagem)
