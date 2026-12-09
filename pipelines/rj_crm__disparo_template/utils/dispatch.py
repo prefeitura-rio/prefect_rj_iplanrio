@@ -826,6 +826,59 @@ def replace_query_tables(query: Optional[str], table_replacements: Optional[Dict
     return query
 
 
+# <prefixo>telefone.principal|alternativo.completo_validado, com prefixo = alias opcional (ex.: "pf.")
+_COLUNA_COMPLETO_VALIDADO = re.compile(
+    r"(?<![A-Za-z0-9_.`])(?P<prefixo>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)telefone\.(?P<tipo>principal|alternativo)\.completo_validado(?![A-Za-z0-9_])"
+)
+# UNNEST(<...>telefone.alternativo) [AS] <alias>: o alias aponta para cada telefone alternativo
+_UNNEST_ALTERNATIVO = re.compile(
+    r"UNNEST\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*telefone\.alternativo\s*\)\s*(?:AS\s+)?(?P<alias>[A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+
+def replace_query_columns(query: Optional[str], phone_expression: Optional[str] = None) -> Optional[str]:
+    """
+    Troca as colunas de telefone completo_validado (que só existem na pessoa_fisica_hash)
+    pela expressão que monta o telefone a partir de ddi, ddd e valor. Roda depois de
+    replace_query_tables, que já trocou a tabela pela pessoa_fisica do rj-rmi.
+
+    Casos trocados (prefixo = alias opcional, ex.: "pf."):
+        <prefixo>telefone.principal.completo_validado   -> expressão com <prefixo>telefone.principal.
+        <prefixo>telefone.alternativo.completo_validado -> expressão com <prefixo>telefone.alternativo.
+        <alias>.completo_validado, com <alias> vindo de UNNEST(<...>telefone.alternativo) AS <alias>
+                                                        -> expressão com <alias>.
+    telefone.alternativo é um ARRAY: na prática a coluna do alternativo aparece pelo alias do
+    UNNEST. A lógica de qual telefone usar (principal, alternativo) fica na query.
+
+    Args:
+        query: SQL da query. None ou vazio é devolvido sem alteração.
+        phone_expression: Modelo da expressão, com {campo} no lugar do caminho do telefone.
+            Por padrão usa TemplateConstants.QUERY_PHONE_EXPRESSION.
+
+    Returns:
+        A query com as colunas trocadas.
+    """
+    if not query:
+        return query
+    if phone_expression is None:
+        phone_expression = TemplateConstants.QUERY_PHONE_EXPRESSION.value
+
+    def _troca(match: re.Match) -> str:
+        return phone_expression.format(campo=f"{match.group('prefixo')}telefone.{match.group('tipo')}.")
+
+    query, ocorrencias = _COLUNA_COMPLETO_VALIDADO.subn(_troca, query)
+
+    for alias in dict.fromkeys(m.group("alias") for m in _UNNEST_ALTERNATIVO.finditer(query)):
+        padrao_alias = re.compile(rf"(?<![A-Za-z0-9_.`]){re.escape(alias)}\.completo_validado(?![A-Za-z0-9_])")
+        query, n = padrao_alias.subn(phone_expression.format(campo=f"{alias}."), query)
+        ocorrencias += n
+
+    if ocorrencias:
+        log(f"replace_query_columns: completo_validado -> VALIDATE_AND_FORMAT_PHONE ({ocorrencias} ocorrência(s)).")
+    return query
+
+
 @task
 def check_flow_status(
     flow_environment: str,
