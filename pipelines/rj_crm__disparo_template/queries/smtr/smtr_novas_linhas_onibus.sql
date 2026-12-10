@@ -89,7 +89,7 @@ WITH
           SAFE_CAST(endereco.principal.longitude AS FLOAT64),
           SAFE_CAST(endereco.principal.latitude AS FLOAT64)
         ) AS ponto_geo
-    FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica`
+    FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica`
     WHERE
       obito.indicador = FALSE
       AND menor_idade = FALSE

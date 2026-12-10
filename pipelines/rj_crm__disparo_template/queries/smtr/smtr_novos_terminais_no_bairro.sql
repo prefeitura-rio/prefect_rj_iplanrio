@@ -56,7 +56,7 @@ WITH
           telefone.principal.valor
         )
       ) AS telefone
-    FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica`
+    FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica`
     WHERE
       obito.indicador = FALSE
       AND menor_idade = FALSE
