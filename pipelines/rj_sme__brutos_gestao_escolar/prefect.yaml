@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-sme--brutos_gestao_escolar--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_sme__brutos_gestao_escolar/flow.py:rj_sme__brutos_gestao_escolar
     work_pool:
@@ -35,6 +39,10 @@ deployments:
         command: uv run --package rj_sme__brutos_gestao_escolar -- prefect flow-run execute
         image_pull_policy: Always
   - name: rj-sme--brutos_gestao_escolar--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_sme__brutos_gestao_escolar/flow.py:rj_sme__brutos_gestao_escolar
     work_pool:
