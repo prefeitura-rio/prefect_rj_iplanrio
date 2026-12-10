@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--betterstack-api--staging
+    tags:
+      - environment:staging
+      - severity:medium
+      - code_owner:phrmendes
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__betterstack_api/flow.py:rj_iplanrio__betterstack_api
     work_pool:
@@ -42,6 +46,10 @@ deployments:
       billing_project_id: rj-iplanrio
 
   - name: rj-iplanrio--betterstack-api--prod
+    tags:
+      - environment:prod
+      - severity:medium
+      - code_owner:phrmendes
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__betterstack_api/flow.py:rj_iplanrio__betterstack_api
     work_pool:
