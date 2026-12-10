@@ -18,23 +18,28 @@ para a criação do logger — do contrário sempre cairia no fallback.
 """
 
 from logging import INFO, Logger
+from typing import Any
 
 from prefect.exceptions import MissingContextError
 from prefect.logging import get_run_logger
 
-from prefect_rj_iplanrio.logging import get_logger as _get_shared_logger
+from prefect_rj_iplanrio.logging import get_logger as shared_get_logger
 
 
-class _VisibleLogger:
+class VisibleLogger:
     """Repassa cada chamada para o run logger do Prefect quando disponível."""
 
     def __init__(self, name: str) -> None:
-        self._fallback = _get_shared_logger(name)
-        # Garante INFO no fallback (PREFECT_LOGGING_EXTRA_LOGGERS copia handlers, não o nível).
-        if self._fallback.level == 0:
-            self._fallback.setLevel(INFO)
+        """Inicializa o logger com fallback compartilhado do workspace.
 
-    def _resolve(self) -> Logger:
+        :param name: Nome do módulo para registro no logger de fallback.
+        """
+        self.fallback = shared_get_logger(name)
+        # Garante INFO no fallback (PREFECT_LOGGING_EXTRA_LOGGERS copia handlers, não o nível).
+        if self.fallback.level == 0:
+            self.fallback.setLevel(INFO)
+
+    def resolve(self) -> Logger:
         """Escolhe o logger de destino no momento da chamada.
 
         :returns: O run logger do Prefect dentro de um flow/task; o logger
@@ -43,15 +48,15 @@ class _VisibleLogger:
         try:
             return get_run_logger()
         except MissingContextError:
-            return self._fallback
+            return self.fallback
 
-    def __getattr__(self, item: str):
+    def __getattr__(self, item: str) -> Any:
         """Encaminha qualquer atributo/método para o logger resolvido na hora.
 
         :param item: Nome do atributo (``info``, ``warning``, ``error`` etc.).
         :returns: O atributo correspondente do logger resolvido.
         """
-        return getattr(self._resolve(), item)
+        return getattr(self.resolve(), item)
 
 
 def get_logger(name: str) -> Logger:
@@ -61,4 +66,4 @@ def get_logger(name: str) -> Logger:
     :returns: Logger cujas chamadas aparecem na UI do Prefect durante um run,
         e caem no logger padrão do workspace fora de um run.
     """
-    return _VisibleLogger(name)  # type: ignore[return-value]
+    return VisibleLogger(name)  # type: ignore[return-value]

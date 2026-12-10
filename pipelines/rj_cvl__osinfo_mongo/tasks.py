@@ -3,7 +3,7 @@
 Task wrappers around utility functions.
 """
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from contextvars import copy_context
 
 import pandas as pd
@@ -18,7 +18,7 @@ logger = get_logger(__name__)
 
 @task
 def check_mongo_indexes_task(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
-    """Diagnostic task: connect to MongoDB and return index metadata.
+    """Connect to MongoDB and return index metadata.
 
     :param mongo_config: MongoDB connection configuration.
     :returns: Dictionary mapping collection name -> ``index_information()`` result.
@@ -46,14 +46,11 @@ def get_pendentes_task(
 def map_filenames_to_files_ids_task(
     pendentes: pd.DataFrame, mongo_config: MongoConnectionConfig
 ) -> dict[str, list[str]]:
-    """Map filenames to MongoDB files_id.
+    """Map filenames to MongoDB ``files_id`` values.
 
-    Args:
-        pendentes: DataFrame with pending files.
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        Dictionary mapping filename -> list of files_id.
+    :param pendentes: DataFrame with pending files.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Dictionary mapping filename -> list of ``files_id``.
     """
     filenames = pendentes["filename"].unique().tolist()
     return mongodb.map_filenames_to_files_ids(filenames, mongo_config)
@@ -362,16 +359,15 @@ def dump_files_to_gcs_task(
         logger.info(f"Processing {len(batches)} batches with up to {batch_workers} concurrent worker(s)")
         with ThreadPoolExecutor(max_workers=batch_workers) as executor:
             batch_iter = iter(enumerate(batches))
-            in_flight: dict = {}
+            in_flight: dict[Future[dict[str, int]], int] = {}
 
-            for _ in range(min(batch_workers, len(batches))):
-                batch_idx, batch_items = next(batch_iter)
-                # copy_context() preserves FlowRunContext/TaskRunContext so batch task logs stay linked.
-                fut = executor.submit(
+            def submit_batch(idx: int, items_chunk: list[dict]) -> Future[dict[str, int]]:
+                """Submit one batch preserving Prefect run context."""
+                return executor.submit(
                     copy_context().run,
                     process_batch_task,
-                    batch_idx,
-                    batch_items,
+                    idx,
+                    items_chunk,
                     mongo_config,
                     bucket_name,
                     base_path,
@@ -379,7 +375,10 @@ def dump_files_to_gcs_task(
                     save_chunks,
                     True,
                 )
-                in_flight[fut] = batch_idx
+
+            for _ in range(min(batch_workers, len(batches))):
+                batch_idx, batch_items = next(batch_iter)
+                in_flight[submit_batch(batch_idx, batch_items)] = batch_idx
 
             while in_flight:
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
@@ -389,19 +388,7 @@ def dump_files_to_gcs_task(
                     next_batch = next(batch_iter, None)
                     if next_batch is not None:
                         batch_idx, batch_items = next_batch
-                        new_fut = executor.submit(
-                            copy_context().run,
-                            process_batch_task,
-                            batch_idx,
-                            batch_items,
-                            mongo_config,
-                            bucket_name,
-                            base_path,
-                            upload_max_workers,
-                            save_chunks,
-                            True,
-                        )
-                        in_flight[new_fut] = batch_idx
+                        in_flight[submit_batch(batch_idx, batch_items)] = batch_idx
 
     # Log summary
     total_processed = sum(s.get("processed", 0) for s in all_stats)
@@ -419,10 +406,9 @@ def dump_files_to_gcs_task(
 def refresh_metadata_cache_task(project_id: str, dataset_id: str, table_id: str) -> None:
     """Refresh BigQuery external table metadata cache.
 
-    Args:
-        project_id: GCP project ID.
-        dataset_id: BigQuery dataset ID.
-        table_id: BigQuery table ID.
+    :param project_id: GCP project ID.
+    :param dataset_id: BigQuery dataset ID.
+    :param table_id: BigQuery table ID.
     """
     bigquery.refresh_metadata_cache(project_id, dataset_id, table_id)
 

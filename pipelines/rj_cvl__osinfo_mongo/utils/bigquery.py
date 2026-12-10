@@ -4,17 +4,16 @@ Functions for querying BigQuery, loading SQL queries, and refreshing
 external table metadata caches.
 """
 
-
 import calendar
-import os
 import re
 from datetime import date, datetime, timezone
-from string import Template
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
 from google.api_core.exceptions import GoogleAPIError
 from google.cloud import bigquery
+from prefect_rj_iplanrio.sql import load_query as render_query_template
 
 from .log import get_logger
 
@@ -29,36 +28,41 @@ DEFAULT_METADATA_TABLE_ID = "files_pdfs_metadata"
 DEFAULT_DOWNLOAD_TABLE_ID = "files_pdfs_download"
 
 
-def load_query(package_path: str, query_name: str) -> str:
-    """Load SQL query from file.
+def read_sql_file(query_name: str) -> str:
+    """Read a raw SQL file from the pipeline ``queries/`` directory without template substitution.
 
-    :param package_path: Path to the package (pass ``__file__``).
-    :param query_name: Query name (without ``.sql`` extension).
-    :returns: SQL query as string.
+    Use this helper for queries parameterized via BigQuery ``QueryJobConfig`` (``@param``)
+    that may contain literal ``$`` regex anchors (which would collide with ``string.Template``).
+
+    :param query_name: Query name without the ``.sql`` extension.
+    :returns: Raw SQL query string.
     :raises FileNotFoundError: If query file does not exist.
     :raises OSError: If query file cannot be read.
     """
-    # Go up one level from utils/ to pipeline root
-    pipeline_dir = os.path.dirname(os.path.dirname(package_path))
-    query_dir = os.path.join(pipeline_dir, "queries")
-    query_file = os.path.join(query_dir, f"{query_name}.sql")
+    query_file = Path(__file__).resolve().parent.parent / "queries" / f"{query_name}.sql"
 
-    if not os.path.exists(query_file):
+    if not query_file.exists():
         raise FileNotFoundError(
             f"Query file not found: {query_file}. "
-            f"Expected location: {query_dir}/{query_name}.sql"
+            f"Expected location: {query_file.parent}/{query_name}.sql"
         )
 
     try:
-        with open(query_file, encoding="utf-8") as f:
-            return f.read()
+        return query_file.read_text(encoding="utf-8")
     except OSError as e:
         logger.error(f"Failed to read query file {query_file}: {e}")
         raise
 
 
-def _parse_date_param(value: str | None, param_name: str) -> date | None:
-    """Validate and parse an optional ``YYYY-MM-DD`` date parameter."""
+def parse_date_param(value: str | None, param_name: str) -> date | None:
+    """Validate and parse an optional ``YYYY-MM-DD`` date parameter.
+
+    :param value: Date string in ``YYYY-MM-DD`` format, empty string, or ``None``.
+    :param param_name: Parameter name used in error messages.
+    :returns: Parsed ``date`` object, or ``None`` if empty or ``None``.
+    :raises TypeError: If ``value`` is neither ``None`` nor ``str``.
+    :raises ValueError: If ``value`` is not a valid calendar date in ``YYYY-MM-DD`` format.
+    """
     if value is None:
         return None
 
@@ -80,8 +84,14 @@ def _parse_date_param(value: str | None, param_name: str) -> date | None:
         ) from e
 
 
-def _validate_identifier(param_name: str, param_value: str) -> str:
-    """Validate a BigQuery project, dataset, or table identifier."""
+def validate_identifier(param_name: str, param_value: str) -> str:
+    """Validate a BigQuery project, dataset, or table identifier.
+
+    :param param_name: Parameter name used in error messages.
+    :param param_value: Identifier value to validate.
+    :returns: Validated identifier string.
+    :raises ValueError: If ``param_value`` is empty or contains invalid characters.
+    """
     if not param_value:
         raise ValueError(f"{param_name} cannot be empty")
 
@@ -103,7 +113,7 @@ def normalize_month_param(value: str | None, param_name: str) -> str | None:
     :raises TypeError: If ``value`` is neither ``None`` nor ``str``.
     :raises ValueError: If ``value`` does not match ``YYYY-MM-DD`` or is an invalid date.
     """
-    parsed = _parse_date_param(value, param_name)
+    parsed = parse_date_param(value, param_name)
     if parsed is None:
         return None
 
@@ -124,16 +134,23 @@ def resolve_despesas_date_range(
     """Resolve the inclusive ``data_envio`` range for ``files_pdfs_download``.
 
     When ``data_fim`` is ``None`` or empty, resolves to the last calendar day of ``mes_fim``.
+
+    :param mes_fim: End month in ``YYYY-MM-DD`` format.
+    :param data_inicio: Inclusive start date in ``YYYY-MM-DD`` format.
+    :param data_fim: Optional inclusive end date in ``YYYY-MM-DD`` format.
+    :returns: Tuple ``(data_inicio, data_fim)`` as normalized ``YYYY-MM-DD`` strings.
+    :raises TypeError: If any date parameter is not ``str | None``.
+    :raises ValueError: If required dates are missing, invalid, or ``data_inicio > data_fim``.
     """
-    parsed_mes_fim = _parse_date_param(mes_fim, "mes_fim")
+    parsed_mes_fim = parse_date_param(mes_fim, "mes_fim")
     if parsed_mes_fim is None:
         raise ValueError("mes_fim cannot be None or empty.")
 
-    parsed_inicio = _parse_date_param(data_inicio, "data_inicio_despesas")
+    parsed_inicio = parse_date_param(data_inicio, "data_inicio_despesas")
     if parsed_inicio is None:
         raise ValueError("data_inicio_despesas cannot be None or empty.")
 
-    parsed_fim = _parse_date_param(data_fim, "data_fim_despesas")
+    parsed_fim = parse_date_param(data_fim, "data_fim_despesas")
     if parsed_fim is None:
         last_day = calendar.monthrange(parsed_mes_fim.year, parsed_mes_fim.month)[1]
         parsed_fim = date(parsed_mes_fim.year, parsed_mes_fim.month, last_day)
@@ -218,23 +235,22 @@ def get_pendentes(
         if bq_files_limit <= 0:
             raise ValueError(f"bq_files_limit must be positive, got {bq_files_limit}")
 
-    try:
-        query_template = load_query(__file__, "get_meses_pendentes")
-    except FileNotFoundError as e:
-        logger.error(f"Cannot load query template: {e}")
-        raise
-
     # Format LIMIT clause if bq_files_limit is provided
     limit_clause = f"LIMIT {bq_files_limit}" if bq_files_limit else ""
 
-    # Use string.Template for substitution with error handling
-    template = Template(query_template)
+    # Use shared workspace loader (parent is utils/, whose parent is pipeline root)
+    pipeline_utils_dir = str(Path(__file__).resolve().parent)
     try:
-        query = template.substitute(
+        query = render_query_template(
+            pipeline_utils_dir,
+            "get_meses_pendentes",
             mes_inicio=inicio,
             mes_fim=fim,
             bq_files_limit_clause=limit_clause,
         )
+    except FileNotFoundError as e:
+        logger.error(f"Cannot load query template: {e}")
+        raise
     except KeyError as e:
         logger.error(f"Query template missing required variable: {e}")
         raise KeyError(
@@ -267,24 +283,21 @@ def get_pendentes(
 def refresh_metadata_cache(project_id: str, dataset_id: str, table_id: str) -> None:
     """Refresh BigQuery external table metadata cache.
 
-    Executes CALL BQ.REFRESH_EXTERNAL_METADATA_CACHE(...) to force refresh
+    Executes ``CALL BQ.REFRESH_EXTERNAL_METADATA_CACHE(...)`` to force refresh
     of external table metadata (for BigLake tables using GCS).
 
-    Args:
-        project_id: GCP project ID.
-        dataset_id: BigQuery dataset ID.
-        table_id: BigQuery table ID.
-
-    Raises:
-        ValueError: If any parameter is empty or contains invalid characters.
-        GoogleAPIError: If BigQuery procedure call fails.
+    :param project_id: GCP project ID.
+    :param dataset_id: BigQuery dataset ID.
+    :param table_id: BigQuery table ID.
+    :raises ValueError: If any parameter is empty or contains invalid characters.
+    :raises GoogleAPIError: If BigQuery procedure call fails.
     """
     for param_name, param_value in [
         ("project_id", project_id),
         ("dataset_id", dataset_id),
         ("table_id", table_id),
     ]:
-        _validate_identifier(param_name, param_value)
+        validate_identifier(param_name, param_value)
 
     table_ref = f"{project_id}.{dataset_id}.{table_id}"
     query = f"CALL BQ.REFRESH_EXTERNAL_METADATA_CACHE('{table_ref}')"
@@ -315,6 +328,19 @@ def refresh_files_pdfs_download(
 
     Executes ``queries/update_files_pdfs_download.sql`` using ``WRITE_TRUNCATE`` so each
     ``filename`` appears at most once and all rows share the same ``updated_at`` timestamp.
+
+    :param data_inicio: Inclusive start date for ``data_envio`` (``YYYY-MM-DD``).
+    :param data_fim: Inclusive end date for ``data_envio`` (``YYYY-MM-DD``).
+    :param project_id: GCP project ID.
+    :param dataset_id: BigQuery dataset ID.
+    :param table_id: Target BigQuery table ID.
+    :param metadata_table_id: Source GCS metadata table ID.
+    :param updated_at: Optional explicit timestamp for the execution. Defaults to current UTC time.
+    :returns: Summary dictionary with table, date range, ``updated_at``, and ``total_rows``.
+    :raises TypeError: If ``data_inicio`` or ``data_fim`` is not a string.
+    :raises ValueError: If identifiers are invalid, dates are missing/invalid, or ``data_inicio > data_fim``.
+    :raises FileNotFoundError: If ``queries/update_files_pdfs_download.sql`` is missing.
+    :raises GoogleAPIError: If BigQuery query execution fails.
     """
     for param_name, param_value in [
         ("project_id", project_id),
@@ -322,12 +348,12 @@ def refresh_files_pdfs_download(
         ("table_id", table_id),
         ("metadata_table_id", metadata_table_id),
     ]:
-        _validate_identifier(param_name, param_value)
+        validate_identifier(param_name, param_value)
 
-    parsed_inicio = _parse_date_param(data_inicio, "data_inicio")
+    parsed_inicio = parse_date_param(data_inicio, "data_inicio")
     if parsed_inicio is None:
         raise ValueError("data_inicio cannot be None or empty.")
-    parsed_fim = _parse_date_param(data_fim, "data_fim")
+    parsed_fim = parse_date_param(data_fim, "data_fim")
     if parsed_fim is None:
         raise ValueError("data_fim cannot be None or empty.")
     if parsed_inicio > parsed_fim:
@@ -345,7 +371,7 @@ def refresh_files_pdfs_download(
         f"{DEFAULT_DOWNLOAD_TABLE_PROJECT}.{DEFAULT_DOWNLOAD_TABLE_DATASET}.{DEFAULT_METADATA_TABLE_ID}"
     )
 
-    query = load_query(__file__, "update_files_pdfs_download")
+    query = read_sql_file("update_files_pdfs_download")
     if metadata_ref != default_metadata_ref:
         query = query.replace(f"`{default_metadata_ref}`", f"`{metadata_ref}`")
 

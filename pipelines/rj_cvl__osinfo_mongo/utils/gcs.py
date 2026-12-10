@@ -30,14 +30,11 @@ def save_chunks_to_gcs(
 ) -> str:
     """Save chunk data to GCS as Parquet.
 
-    Args:
-        chunks_df: DataFrame with chunk data.
-        files_id: The files_id (used for path).
-        bucket_name: GCS bucket name.
-        base_path: Base path in bucket.
-
-    Returns:
-        GCS path (blob name) of saved file.
+    :param chunks_df: DataFrame with chunk data.
+    :param files_id: File ID used for partitioning path.
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS bucket.
+    :returns: GCS blob path of saved Parquet file.
     """
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     blob_name = f"{base_path}/chunks/files_id={files_id}/{timestamp}.parquet"
@@ -59,15 +56,12 @@ def save_pdf_to_gcs(
 ) -> str:
     """Save reconstructed PDF to GCS.
 
-    Args:
-        pdf_bytes: PDF content as bytes.
-        filename: Filename (without extension).
-        mes_envio: Month of sending in YYYY-MM-DD format.
-        bucket_name: GCS bucket name.
-        base_path: Base path in bucket.
-
-    Returns:
-        GCS path (blob name) of saved file.
+    :param pdf_bytes: PDF content as bytes.
+    :param filename: Filename without extension.
+    :param mes_envio: Month of sending in ``YYYY-MM-DD`` format.
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS bucket.
+    :returns: GCS blob path of saved PDF file.
     """
     blob_name = f"{base_path}/files_pdfs/mes_envio={mes_envio}/{filename}"
 
@@ -84,16 +78,13 @@ def save_pdf_to_gcs(
 def pdf_exists_in_gcs(
     filename: str, mes_envio: str, bucket_name: str, base_path: str = "staging/brutos_osinfo_mongo"
 ) -> bool:
-    """Check if PDF already exists in GCS (skip-check to avoid reprocessing after crashes).
+    """Check if PDF already exists in GCS.
 
-    Args:
-        filename: Filename (without extension).
-        mes_envio: Month of sending in YYYY-MM-DD format.
-        bucket_name: GCS bucket name.
-        base_path: Base path in bucket.
-
-    Returns:
-        True if PDF exists in GCS, False otherwise.
+    :param filename: Filename without extension.
+    :param mes_envio: Month of sending in ``YYYY-MM-DD`` format.
+    :param bucket_name: GCS bucket name.
+    :param base_path: Base path in GCS bucket.
+    :returns: ``True`` if PDF exists in GCS, ``False`` otherwise.
     """
     blob_name = f"{base_path}/files_pdfs/mes_envio={mes_envio}/{filename}"
 

@@ -17,6 +17,7 @@ from pymongo.errors import AutoReconnect, NetworkTimeout
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from .log import get_logger
+from .pdf import chunk_list
 
 logger = get_logger(__name__)
 
@@ -25,13 +26,12 @@ logger = get_logger(__name__)
 class MongoConnectionConfig:
     """MongoDB connection configuration.
 
-    Attributes:
-        hostname: MongoDB server hostname/IP.
-        port: MongoDB server port.
-        user: MongoDB username.
-        password: MongoDB password.
-        database: MongoDB database name.
-        auth_source: Authentication source database (default: "OSINFO_FILES").
+    :param hostname: MongoDB server hostname/IP.
+    :param port: MongoDB server port.
+    :param user: MongoDB username.
+    :param password: MongoDB password.
+    :param database: MongoDB database name.
+    :param auth_source: Authentication source database (default: ``"OSINFO_FILES"``).
     """
 
     hostname: str
@@ -45,11 +45,8 @@ class MongoConnectionConfig:
 def get_mongo_connection(mongo_config: MongoConnectionConfig) -> MongoClient:
     """Open a MongoDB connection using pymongo directly.
 
-    Args:
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        A pymongo.MongoClient instance connected to the target database.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Connected ``pymongo.MongoClient`` instance.
     """
     connection_string = (
         f"mongodb://{mongo_config.user}:{mongo_config.password}@"
@@ -64,20 +61,16 @@ def get_mongo_connection(mongo_config: MongoConnectionConfig) -> MongoClient:
 def close_mongo_connection(client: MongoClient) -> None:
     """Close a MongoDB connection.
 
-    Args:
-        client: pymongo.MongoClient instance to close.
+    :param client: ``pymongo.MongoClient`` instance to close.
     """
     client.close()
 
 
 def check_mongo_indexes(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
-    """Connect to MongoDB and return index metadata for FILES.chunks and FILES.files.
+    """Connect to MongoDB and return index metadata for ``FILES.chunks`` and ``FILES.files``.
 
-    Args:
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        Dictionary mapping collection name -> index_information() result.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Dictionary mapping collection name -> ``index_information()`` result.
     """
     client = get_mongo_connection(mongo_config)
     try:
@@ -95,37 +88,21 @@ def check_mongo_indexes(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
     return indexes
 
 
-def _chunk_list(items: list, chunk_size: int) -> list[list]:
-    """Split a list into chunks of specified size.
-
-    Args:
-        items: List to chunk.
-        chunk_size: Size of each chunk.
-
-    Returns:
-        List of chunks.
-    """
-    return [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
-
-
 @retry(
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=2),
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
 )
 def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnectionConfig) -> dict[str, list[str]]:
-    """Map filenames to MongoDB files_id.
+    """Map filenames to MongoDB ``files_id`` values.
 
     Sequential lookup (no parallelism) to avoid overwhelming the MongoDB server.
-    Process in batches of 2000 filenames per $in query, using pymongo directly.
+    Processes in batches of 2000 filenames per ``$in`` query using pymongo directly.
 
-    Args:
-        filenames: List of filenames to look up.
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        Dictionary mapping filename -> list of files_id (may have multiple IDs per filename),
-        newest upload first (``uploadDate``, ties broken by ``_id``).
+    :param filenames: List of filenames to look up.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Dictionary mapping filename -> list of ``files_id`` (newest upload first
+        by ``uploadDate``, ties broken by ``_id``).
     """
     if not filenames:
         logger.warning("No filenames provided for lookup")
@@ -139,7 +116,7 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
     try:
         db = client[mongo_config.database]
         collection = db["FILES.files"]
-        batches = _chunk_list(filenames, 2000)
+        batches = chunk_list(filenames, 2000)
 
         for batch_idx, batch_filenames in enumerate(batches):
             logger.info(f"Processing filename batch {batch_idx + 1}/{len(batches)} ({len(batch_filenames)} files)")
@@ -175,16 +152,13 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
 )
 def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) -> dict[str, dict]:
-    """Fetch the size in bytes (GridFS ``length``) and ``md5`` of each file from FILES.files.
+    """Fetch the size in bytes (GridFS ``length``) and ``md5`` of each file from ``FILES.files``.
 
     Reads metadata only (no chunks), so it is cheap even for thousands of files.
 
-    Args:
-        files_ids: files_id values (as strings) to look up.
-        mongo_config: MongoDB connection configuration.
-
-    Returns:
-        Dictionary mapping files_id -> {"length": int | None, "md5": str | None}.
+    :param files_ids: ``files_id`` values (as strings) to look up.
+    :param mongo_config: MongoDB connection configuration.
+    :returns: Dictionary mapping ``files_id`` -> ``{"length": int | None, "md5": str | None}``.
     """
     if not files_ids:
         return {}
@@ -194,7 +168,7 @@ def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) 
 
     try:
         collection = client[mongo_config.database]["FILES.files"]
-        for batch in _chunk_list(files_ids, 2000):
+        for batch in chunk_list(files_ids, 2000):
             query = {"_id": {"$in": [ObjectId(files_id) for files_id in batch]}}
             for doc in collection.find(query, {"_id": 1, "length": 1, "md5": 1}):
                 length = doc.get("length")
@@ -209,18 +183,15 @@ def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) 
     return info
 
 
-def _decode_base64_data(value: Any) -> Any:
-    """Decode base64 string to bytes, if needed.
+def decode_base64_data(value: Any) -> Any:
+    """Decode a base64 string to bytes, if needed.
 
     pymongo returns BSON binary fields as native bytes, so this is mostly a
-    defensive no-op. Kept in case any chunk stores its "data" field as a
+    defensive no-op. Kept in case any chunk stores its ``"data"`` field as a
     base64-encoded string instead of native BSON binary.
 
-    Args:
-        value: Value from MongoDB chunk data column (may be str, bytes, or other).
-
-    Returns:
-        Decoded bytes if value was a base64 string, otherwise the original value.
+    :param value: Value from MongoDB chunk data column (may be ``str``, ``bytes``, or other).
+    :returns: Decoded bytes if ``value`` was a base64 string, otherwise the original value.
     """
     import base64
 
@@ -240,22 +211,17 @@ def _decode_base64_data(value: Any) -> Any:
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
 )
 def fetch_chunks_batch(client: MongoClient, database: str, files_ids: list[str], mongo_batch_size: int = 20000) -> pd.DataFrame:
-    """Fetch chunk documents for a batch of files_id from MongoDB with pagination.
+    """Fetch chunk documents for a batch of ``files_id`` values from MongoDB with pagination.
 
-    Uses a single $in query for the whole batch (validated production pattern),
+    Uses a single ``$in`` query for the whole batch (validated production pattern),
     with internal pagination to avoid memory exhaustion on large batches.
-    Fetches in chunks of mongo_batch_size to maintain streaming behavior.
     Automatically retries up to 2 times on transient MongoDB connection errors.
 
-    Args:
-        client: pymongo.MongoClient instance (already connected, reused across batch).
-        database: MongoDB database name.
-        files_ids: List of files_id (as strings) to fetch chunks for.
-        mongo_batch_size: Number of chunks to fetch per page (default: 20000).
-
-    Returns:
-        DataFrame with all chunk rows for the given files_ids (columns: n, data,
-        files_id). Empty DataFrame if no chunks found.
+    :param client: Connected ``pymongo.MongoClient`` instance reused across the batch.
+    :param database: MongoDB database name.
+    :param files_ids: List of ``files_id`` values (as strings) to fetch chunks for.
+    :param mongo_batch_size: Number of chunks to fetch per page (default: 20000).
+    :returns: DataFrame with columns ``n``, ``data``, ``files_id`` (empty if no chunks found).
     """
     if not files_ids:
         return pd.DataFrame(columns=["n", "data", "files_id"])
@@ -297,7 +263,7 @@ def fetch_chunks_batch(client: MongoClient, database: str, files_ids: list[str],
         return pd.DataFrame(columns=["n", "data", "files_id"])
 
     df = pd.DataFrame(rows)
-    df["data"] = df["data"].apply(_decode_base64_data)
+    df["data"] = df["data"].apply(decode_base64_data)
 
     logger.info(f"Fetched {len(df):,} total chunk rows for {len(files_ids)} files_id")
     return df

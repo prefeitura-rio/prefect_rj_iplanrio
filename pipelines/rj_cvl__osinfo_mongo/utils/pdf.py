@@ -13,12 +13,9 @@ logger = get_logger(__name__)
 def chunk_list(items: list, chunk_size: int) -> list[list]:
     """Split a list into chunks of specified size.
 
-    Args:
-        items: List to chunk.
-        chunk_size: Size of each chunk.
-
-    Returns:
-        List of chunks.
+    :param items: List to chunk.
+    :param chunk_size: Size of each chunk.
+    :returns: List of chunks.
     """
     return [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
 
@@ -30,14 +27,11 @@ def chunk_by_size(items: list[dict], max_items: int, max_bytes: int | None, defa
     exceed ``max_items`` or ``max_bytes``; an item bigger than ``max_bytes``
     still gets a batch of its own.
 
-    Args:
-        items: Dicts with an optional ``length`` (bytes).
-        max_items: Maximum number of items per batch.
-        max_bytes: Maximum total bytes per batch, or None/0 to disable.
-        default_bytes: Size assumed for items without a known length.
-
-    Returns:
-        List of batches.
+    :param items: Dicts with an optional ``length`` (bytes).
+    :param max_items: Maximum number of items per batch.
+    :param max_bytes: Maximum total bytes per batch, or ``None``/``0`` to disable.
+    :param default_bytes: Size assumed for items without a known length.
+    :returns: List of batches.
     """
     batches: list[list[dict]] = []
     current: list[dict] = []
@@ -55,13 +49,11 @@ def chunk_by_size(items: list[dict], max_items: int, max_bytes: int | None, defa
 
 
 def reconstruct_pdf_bytes(chunks_df: pd.DataFrame) -> bytes:
-    """Reconstruct PDF from chunks.
+    """Reconstruct PDF bytes from ordered GridFS chunks.
 
-    Args:
-        chunks_df: DataFrame with columns: n (int), data (bytes).
-
-    Returns:
-        Reconstructed PDF as bytes.
+    :param chunks_df: DataFrame with columns ``n`` (int) and ``data`` (bytes).
+    :returns: Reconstructed PDF content as bytes.
+    :raises ValueError: If ``chunks_df`` is empty.
     """
     if chunks_df.empty:
         logger.error("Cannot reconstruct PDF from empty chunks")
