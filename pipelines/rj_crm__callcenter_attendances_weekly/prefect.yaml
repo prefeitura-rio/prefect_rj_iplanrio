@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-crm--callcenter-attendances-weekly--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__callcenter_attendances_weekly/flow.py:rj_crm__callcenter_attendances_weekly
 #     work_pool:
@@ -47,6 +51,10 @@ deployments: []
 #       infisical_secret_path: /wetalkie
 
 #   - name: rj-crm--callcenter-attendances-weekly--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_crm__callcenter_attendances_weekly/flow.py:rj_crm__callcenter_attendances_weekly
 #     work_pool:
