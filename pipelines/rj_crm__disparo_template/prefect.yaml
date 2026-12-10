@@ -22,6 +22,10 @@ pull:
 deployments:
 
   - name: rj-crm--disparo-template-sf--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__disparo_template/flow.py:rj_crm__disparo_template_sf
     work_pool:
@@ -604,6 +608,10 @@ deployments:
           query_replacements: {"limite_linhas_placeholder": 5000}
 
   - name: rj-crm--disparo-template-sf--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ get-commit-hash.stdout }}'
     entrypoint: pipelines/rj_crm__disparo_template/flow.py:rj_crm__disparo_template_sf
     work_pool:

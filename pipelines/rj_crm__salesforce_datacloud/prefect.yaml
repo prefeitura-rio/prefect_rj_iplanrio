@@ -53,6 +53,10 @@ deployments:
   # Deployment de staging (QA)
   # -----------------------------------------------------------------------
   - name: rj-crm--salesforce-datacloud--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__salesforce_datacloud/flow.py:salesforce_datacloud
     work_pool:
@@ -83,6 +87,10 @@ deployments:
   # Deployment de producao
   # -----------------------------------------------------------------------
   - name: rj-crm--salesforce-datacloud--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: '{{ get-commit-hash.stdout }}'
     entrypoint: pipelines/rj_crm__salesforce_datacloud/flow.py:salesforce_datacloud
     work_pool:
