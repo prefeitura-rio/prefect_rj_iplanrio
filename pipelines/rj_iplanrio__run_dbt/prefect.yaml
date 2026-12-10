@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--run_dbt--staging
+    tags:
+      - environment:staging
+      - severity:critical
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__run_dbt/flow.py:rj_iplanrio__run_dbt
     work_pool:
@@ -36,6 +40,10 @@ deployments:
         secretName: prefect-jobs-secrets
         image_pull_policy: Always
   - name: rj-iplanrio--run_dbt--prod
+    tags:
+      - environment:prod
+      - severity:critical
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__run_dbt/flow.py:rj_iplanrio__run_dbt
     work_pool:
