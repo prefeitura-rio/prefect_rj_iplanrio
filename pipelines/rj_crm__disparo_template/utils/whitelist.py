@@ -81,7 +81,6 @@ class BetaGroupManager:
             "grant_type": "client_credentials",
             "scope": "profile email",
         }
-        print(f"Authenticating with URL {url} using payload {payload}") ## TODO: remover
         try:
             response = requests.post(url, data=payload, timeout=TIMEOUT_SECONDS)
             response.raise_for_status()
