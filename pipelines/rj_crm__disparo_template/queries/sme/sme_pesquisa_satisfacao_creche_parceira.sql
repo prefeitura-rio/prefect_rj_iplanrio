@@ -90,7 +90,7 @@ cadunico_base AS (
     LPAD(REGEXP_REPLACE(TRIM(CAST(cpf AS STRING)), r'\D', ''), 11, '0') AS cpf_aluno_limpo,
     LPAD(REGEXP_REPLACE(TRIM(CAST(cpf_responsavel AS STRING)), r'\D', ''), 11, '0') AS cpf_resp_cadunico,
     nome_responsavel AS nome_resp_cadunico
-  FROM `rj-crm-registry.intermediario_rmi_parentesco_cadunico.dim_parentesco`
+  FROM `rj-rmi.intermediario_rmi_parentesco_cadunico.dim_parentesco`
   WHERE cpf IS NOT NULL
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY LPAD(REGEXP_REPLACE(TRIM(CAST(cpf AS STRING)), r'\D', ''), 11, '0')
