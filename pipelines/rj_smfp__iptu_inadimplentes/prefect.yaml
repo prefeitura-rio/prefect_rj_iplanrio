@@ -26,6 +26,10 @@ pull:
 deployments:
   # Deployment de staging para testes
   - name: rj-smfp--iptu-inadimplentes--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smfp__iptu_inadimplentes/flow.py:rj_smfp__iptu_inadimplentes
     work_pool:

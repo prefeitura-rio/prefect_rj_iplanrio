@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--1746-ticket-capture--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:brunomesquitac
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__1746_ticket_capture/flow.py:rj_iplanrio__1746_ticket_capture
     work_pool:
