@@ -27,6 +27,10 @@ deployments:
   # Deployment de staging
   # -----------------------------------------------------------------------
   - name: rj-crm--salesforce-api--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__salesforce_api/flow.py:rj_crm__salesforce_api
     work_pool:
@@ -145,6 +149,10 @@ deployments:
   # Deployment de producao
   # -----------------------------------------------------------------------
   - name: rj-crm--salesforce-api--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ get-commit-hash.stdout }}'
     entrypoint: pipelines/rj_crm__salesforce_api/flow.py:rj_crm__salesforce_api
     work_pool:
