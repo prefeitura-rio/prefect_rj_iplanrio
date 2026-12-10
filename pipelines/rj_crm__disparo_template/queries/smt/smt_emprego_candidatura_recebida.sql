@@ -15,7 +15,7 @@ rmi AS (
       ),
       NULL
     ) AS telefone
-  FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica`
+  FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica`
 ),
 
 telefone_origem_extraido AS (
