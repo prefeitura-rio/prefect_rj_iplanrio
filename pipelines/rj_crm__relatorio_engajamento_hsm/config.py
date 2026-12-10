@@ -274,7 +274,13 @@ N_EXEMPLOS_RAG = 3
 EXEC_SOLICITACOES_SHEET_ID = "1NU_W0oCJMWs2EQu4e2D1W3C_YQoRegM6PpWQWgZ45cs"
 EXEC_SOLICITACOES_ABA = "Respostas ao formulário 1"
 # Cabeçalhos = títulos exatos das perguntas do Form. As 3 de status são criadas à mão.
-COL_EXEC_CAMPANHAS = "Campanha(s)"  # caixas de seleção: 1 a MAX_BASES_EXEC, separadas por vírgula
+# O Form pergunta primeiro o Órgão (area_responsavel da planilha disparos_ativos) e
+# desvia para uma seção por órgão, cada uma com a sua pergunta de campanhas (nome_campanha
+# da disparos_ativos) — no Sheet, uma coluna por órgão. O flow lê só a coluna do órgão
+# escolhido. Órgão novo na disparos_ativos = seção nova no Form (README.md).
+COL_EXEC_ORGAO = "Órgão"
+# caixas de seleção: 1 a MAX_BASES_EXEC, separadas por vírgula
+COL_EXEC_CAMPANHAS_ORGAO = "Campanha(s) — {orgao}"
 COL_EXEC_INICIO = "Data de início dos disparos"
 COL_EXEC_FIM = "Data de fim dos disparos"
 COL_EXEC_GERACAO = "Data de geração"
