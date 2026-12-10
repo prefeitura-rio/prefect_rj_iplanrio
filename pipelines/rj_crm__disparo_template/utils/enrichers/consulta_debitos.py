@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
-from prefect.runtime import flow_run as prefect_flow_run
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 
 from pipelines.rj_crm__disparo_template.utils.discord import send_discord_notification
 
@@ -211,7 +211,7 @@ def enrich_with_debitos_api(df: pd.DataFrame, params: dict = {}) -> pd.DataFrame
                 and falhas / consultados >= FAILURE_RATE_ALERT_THRESHOLD
             ):
                 taxa = falhas / consultados
-                run_url = prefect_flow_run.ui_url or "URL indisponível"
+                run_url = flow_run_url() or "URL indisponível"
                 webhook_url = os.getenv("DISCORD_WEBHOOK_URL_ERRORS")
                 message = (
                     f"⚠️ **consulta_debitos: alta taxa de falha na API de dívida ativa**\n"
