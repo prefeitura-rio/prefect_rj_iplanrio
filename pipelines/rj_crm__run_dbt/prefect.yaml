@@ -90,7 +90,7 @@ deployments:
             dev: "rj-crm-registry-dev_dbt"
       # Schedule 2: Daily build with daily and freshness tags
       - interval: 86400
-        anchor_date: "2023-01-01T10:15:00"
+        anchor_date: "2023-01-01T08:30:00"
         timezone: America/Sao_Paulo
         slug: dbt_daily_build
         parameters:
@@ -137,14 +137,21 @@ deployments:
             dev: "rj-crm-registry-dev_dbt"
       # Quarterly hour (900 seconds = 15 minutes) As execuções a cada 15 min passam a reescrever apenas os dois últimos dias e sem rodar os testes (passe quente)
       # Schedule 5: run each 15 minutes updating only last 2 days
-      - interval: 900
-        anchor_date: "2024-03-17T09:15:00"
+      # Roda 2 minutos depois da extração do Data Cloud (rj_crm__salesforce_datacloud,
+      # */15), que grava no BigQuery em cerca de 1,5 a 2 minutos. O dbt lê a raw cerca de
+      # 1:45 depois de começar: sem esses 2 minutos, ele lê quase junto com a carga
+      # (folga de 23 s medida em 06/11/2026) e, se ler antes, o dado perde um ciclo.
+      - cron: "2,17,32,47 * * * *"
         timezone: America/Sao_Paulo
         slug: dbt_quarter_hourly_build
         parameters:
-          command: "build"
-          select: >-
-            tag:quarter_hourly --vars '{passe: quente}'
+          # run, e não build: com build, os testes rodavam a cada 15 min e liam mais que
+          # os modelos (~293 GiB por rodada, 08/12/2026). Eles rodam na dbt_12h_build
+          command: "run"
+          select: "tag:quarter_hourly"
+          # --vars em parâmetro próprio: escrito dentro do select, o dbt lê "--vars"
+          # como seletor e ignora a variável, e a rodada vira passe profundo
+          dbt_vars: "{passe: quente}"
           send_discord_report: true
           github_repo: "https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-crm-registry.git"
           bigquery_project: "rj-crm-registry"

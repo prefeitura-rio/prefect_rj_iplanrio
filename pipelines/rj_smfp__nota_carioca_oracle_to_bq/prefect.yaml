@@ -36,6 +36,17 @@ deployments:
   concurrency_limit:
     limit: 4
     collision_strategy: ENQUEUE
+  # Staging se comporta como prod: mesmos parâmetros e recursos do deployment de prod, só muda o dataset de destino
+  # (brutos_nota_fiscal_staging) e o Oracle, que vem do secret de staging (homologação, bem menor que o de prod: estes
+  # recursos são folgados ali, mas mantê-los iguais exercita o mesmo caminho de código e de memória).
+  parameters:
+    dataset_id: brutos_nota_fiscal_staging
+    workers: 6
+    pod_memory_mb: 5888
+    upload_concurrency: 6
+    max_pending_files: 6
+    worker_max_tasks: 25
+    memory_pause_ratio: 0.85
   work_pool:
     name: onprem-pool
     work_queue_name: default
@@ -44,6 +55,78 @@ deployments:
       command: uv run --package rj_smfp__nota_carioca_oracle_to_bq -- prefect flow-run execute
       secretName: prefect-jobs-secrets-staging
       image_pull_policy: Always
+      cpu_request: "3"
+      cpu_limit: "6"
+      memory_request: 6Gi
+      memory_limit: 12Gi
+# StagingTeste (homteste): o mesmo Oracle e o mesmo usuário de staging, com as tabelas em DFEN_TESTE e a TAREFAS em
+# NFSE_TESTE. As tarefas de chunking têm prefixo próprio (O2BQT_), para a limpeza de um ambiente não apagar as do outro.
+- name: rj-smfp--nota-carioca-oracle-to-bq--stagingteste
+  tags:
+  - environment:stagingteste
+  - severity:low
+  - code_owner:fredzolio
+  version: "{{ build-image.tag }}"
+  entrypoint: pipelines/rj_smfp__nota_carioca_oracle_to_bq/flow.py:rj_smfp__nota_carioca_oracle_to_bq
+  concurrency_limit:
+    limit: 4
+    collision_strategy: ENQUEUE
+  parameters:
+    dataset_id: brutos_nota_fiscal_stagingteste
+    source_schema: DFEN_TESTE
+    tasks_owner: NFSE_TESTE
+    chunk_task_prefix: O2BQT_
+    workers: 6
+    pod_memory_mb: 5888
+    upload_concurrency: 6
+    max_pending_files: 6
+    worker_max_tasks: 25
+    memory_pause_ratio: 0.85
+  work_pool:
+    name: onprem-pool
+    work_queue_name: default
+    job_variables:
+      image: "{{ build-image.image_name }}:{{ build-image.tag }}"
+      command: uv run --package rj_smfp__nota_carioca_oracle_to_bq -- prefect flow-run execute
+      secretName: prefect-jobs-secrets-staging
+      image_pull_policy: Always
+      cpu_request: "3"
+      cpu_limit: "6"
+      memory_request: 6Gi
+      memory_limit: 12Gi
+# Dev: o Oracle de desenvolvimento (segredo de dev), com os mesmos owners de prod. O schema vem explícito porque o
+# DB_SCHEMA do segredo de dev não é o dono das tabelas.
+- name: rj-smfp--nota-carioca-oracle-to-bq--dev
+  tags:
+  - environment:dev
+  - severity:low
+  - code_owner:fredzolio
+  version: "{{ build-image.tag }}"
+  entrypoint: pipelines/rj_smfp__nota_carioca_oracle_to_bq/flow.py:rj_smfp__nota_carioca_oracle_to_bq
+  concurrency_limit:
+    limit: 4
+    collision_strategy: ENQUEUE
+  parameters:
+    dataset_id: brutos_nota_fiscal_dev
+    source_schema: DFEN
+    workers: 6
+    pod_memory_mb: 5888
+    upload_concurrency: 6
+    max_pending_files: 6
+    worker_max_tasks: 25
+    memory_pause_ratio: 0.85
+  work_pool:
+    name: onprem-pool
+    work_queue_name: default
+    job_variables:
+      image: "{{ build-image.image_name }}:{{ build-image.tag }}"
+      command: uv run --package rj_smfp__nota_carioca_oracle_to_bq -- prefect flow-run execute
+      secretName: prefect-jobs-secrets-dev
+      image_pull_policy: Always
+      cpu_request: "3"
+      cpu_limit: "6"
+      memory_request: 6Gi
+      memory_limit: 12Gi
 - name: rj-smfp--nota-carioca-oracle-to-bq--prod
   tags:
   - environment:prod
@@ -58,6 +141,20 @@ deployments:
     collision_strategy: ENQUEUE
   parameters:
     dataset_id: brutos_nota_fiscal
+    # 6 processos de leitura por pod (era 2) e 6 envios simultâneos ao GCS: mais envios contornam as conexões que a
+    # saída de rede prende em ~3 MB/s. Memória: 512 MiB do processo principal + 6 x 640 MiB = ~4,4 GiB, dentro do
+    # pod_memory_mb, que precisa ficar abaixo do memory_request dos job_variables menos folga (6 GiB - 256 MiB = 5888).
+    # No Oracle de prod são 3 x 6 sessões de leitura + 3 de contagem; para aliviar o banco, Custom run com workers=4.
+    workers: 6
+    pod_memory_mb: 5888
+    upload_concurrency: 6
+    max_pending_files: 6
+    # OOM de 14/10 (NOTAS_NACIONAIS, 66% em ~14 min, pod de 6 GiB): a estimativa era de ~4,4 GiB e as mesmas
+    # configurações tinham passado em 09/10 e 13/10, então o RSS dos workers cresce com o tempo. O worker é trocado a
+    # cada 25 faixas (volta a ~250 MB, conexão nova no mesmo SCN) e, com o pod em 85% do limite de memória, nenhuma
+    # faixa nova começa até o uso cair a 80%.
+    worker_max_tasks: 25
+    memory_pause_ratio: 0.85
   work_pool:
     name: onprem-pool
     work_queue_name: default
@@ -66,3 +163,11 @@ deployments:
       command: uv run --package rj_smfp__nota_carioca_oracle_to_bq -- prefect flow-run execute
       secretName: prefect-jobs-secrets
       image_pull_policy: Always
+      # Cada pod (pai e filhos) reserva o que os 6 workers usam: os nós não têm reserva de sistema e um pod acima do
+      # request já derrubou um nó. Os nós são de 8 vCPU / 15,5 GiB; a conversão para Parquet é limitada por CPU.
+      cpu_request: "3"
+      cpu_limit: "6"
+      # O limite passa do request em 6 GiB (como está em prod desde novembro): é a margem contra o crescimento de memória
+      # que matou o pod em 14/10, e o memory_pause_ratio é medido sobre ele (pausa a 10,2 GiB).
+      memory_request: 6Gi
+      memory_limit: 12Gi

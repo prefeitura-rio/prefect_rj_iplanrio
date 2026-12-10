@@ -1,7 +1,13 @@
+from dataclasses import replace
 from decimal import Decimal
 
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.columns import OracleColumn
-from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.structure import IndexDefinition, Partitioning, TablePartition
+from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.structure import (
+    IndexDefinition,
+    PartitionStorage,
+    Partitioning,
+    TablePartition,
+)
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle_validation.utils.report import (
     compare_columns,
     compare_grants,
@@ -93,11 +99,24 @@ def test_metric_specs_only_loaded_columns_and_convert_text_dates():
         ("valor", "maximo_num"),
     ]
     assert specs[1].bigquery_expression == (
-        "FORMAT_DATETIME('%Y-%m-%d %H:%M:%S', MIN(SAFE_CAST(REPLACE(SUBSTR(`data_competencia_municipio`, 1, 19), "
+        "FORMAT_DATETIME('%E4Y-%m-%d %H:%M:%S', MIN(SAFE_CAST(REPLACE(SUBSTR(`data_competencia_municipio`, 1, 19), "
         "'T', ' ') AS DATETIME)))"
     )
     assert specs[1].oracle_expression == "TO_CHAR(MIN(\"DATA_COMPETENCIA_MUNICIPIO\"), 'YYYY-MM-DD HH24:MI:SS')"
     assert specs[3].bigquery_expression == "COUNTIF(`nome` IS NOT NULL AND `nome` != '')"
+
+
+def test_metric_specs_decode_raw_stored_as_base64_and_compare_bytes():
+    specs = metric_specs([field("pessoa_emitente", "STRING")], {"PESSOA_EMITENTE": "RAW"})
+    assert [(spec.kind, spec.oracle_expression) for spec in specs] == [
+        ("nao_nulos", 'COUNT("PESSOA_EMITENTE")'),
+        ("comprimento_total", 'SUM(UTL_RAW.LENGTH("PESSOA_EMITENTE"))'),
+        ("minimo", 'RAWTOHEX(MIN("PESSOA_EMITENTE"))'),
+        ("maximo", 'RAWTOHEX(MAX("PESSOA_EMITENTE"))'),
+    ]
+    assert specs[1].bigquery_expression == "SUM(BYTE_LENGTH(FROM_BASE64(NULLIF(`pessoa_emitente`, ''))))"
+    assert specs[2].bigquery_expression == "UPPER(TO_HEX(MIN(FROM_BASE64(NULLIF(`pessoa_emitente`, '')))))"
+    assert describe_column(ora("PESSOA_EMITENTE", "RAW", 16)) == "RAW(16) NOT NULL"
 
 
 def test_normalize_metric_treats_equivalent_decimals_as_equal():
@@ -161,6 +180,19 @@ def test_compare_partitions_flags_unpartitioned_missing_and_extra_partitions():
     assert compare_partitions(None, None) == [["-", "(particionamento)", "sem partição", "sem partição", "OK"]]
 
 
+def test_compare_partitions_checks_only_the_storage_the_original_declares():
+    immediate = PartitionStorage(True, 8388608, 1048576, 1, 2147483645)
+    deferred = PartitionStorage(False)
+    first, second = MONTHLY.partitions
+    expected = replace(MONTHLY, partitions=(replace(first, storage=immediate), replace(second, storage=deferred)))
+    loaded = replace(MONTHLY, partitions=(replace(first, storage=deferred), replace(second, storage=immediate)))
+    rows = compare_partitions(expected, loaded)
+    assert [row[-1] for row in rows] == ["OK", "DIVERGE", "OK"]
+    assert rows[1][2].endswith(f"· {immediate.clause}")
+    assert rows[1][3].endswith("· SEGMENT CREATION DEFERRED")
+    assert "·" not in rows[2][2]
+
+
 def index(name, degree="1", status="N/A", columns=("A", "B")):
     return IndexDefinition(name, "NORMAL", False, columns, "LOCAL", "DFEN_BIG_IDX", degree=degree, status=status)
 
@@ -201,3 +233,23 @@ def test_compare_grants_accepts_extra_privileges_and_flags_missing_ones():
         ["NFSE_OWNER", "ALTER, DELETE, SELECT", "DELETE, SELECT", "DIVERGE"],
     ]
     assert compare_grants((("RL_NFSE", "SELECT"),), []) == [["RL_NFSE", "SELECT", "(nenhum)", "DIVERGE"]]
+
+
+def test_metric_specs_decode_raw_stored_as_hex_when_the_load_used_hex():
+    specs = metric_specs([field("pessoa_emitente", "STRING")], {"PESSOA_EMITENTE": "RAW"}, "hex")
+    assert [(spec.kind, spec.oracle_expression) for spec in specs] == [
+        ("nao_nulos", 'COUNT("PESSOA_EMITENTE")'),
+        ("comprimento_total", 'SUM(UTL_RAW.LENGTH("PESSOA_EMITENTE"))'),
+        ("minimo", 'RAWTOHEX(MIN("PESSOA_EMITENTE"))'),
+        ("maximo", 'RAWTOHEX(MAX("PESSOA_EMITENTE"))'),
+    ]
+    assert specs[1].bigquery_expression == "SUM(BYTE_LENGTH(FROM_HEX(NULLIF(`pessoa_emitente`, ''))))"
+    assert specs[2].bigquery_expression == "UPPER(TO_HEX(MIN(FROM_HEX(NULLIF(`pessoa_emitente`, '')))))"
+    assert specs[3].bigquery_expression == "UPPER(TO_HEX(MAX(FROM_HEX(NULLIF(`pessoa_emitente`, '')))))"
+
+
+def test_metric_specs_keep_base64_decoding_by_default_and_ignore_the_encoding_for_other_types():
+    raw = [field("pessoa_emitente", "STRING")]
+    assert metric_specs(raw, {"PESSOA_EMITENTE": "RAW"}) == metric_specs(raw, {"PESSOA_EMITENTE": "RAW"}, "base64")
+    text = [field("nome", "STRING")]
+    assert metric_specs(text, {"NOME": "VARCHAR2"}, "hex") == metric_specs(text, {"NOME": "VARCHAR2"}, "base64")

@@ -5,7 +5,9 @@ Flow diário — Classificação inicial por LLM das sessões do Agentforce (Wha
 Extrai sessões dos últimos LOOKBACK_DAYS dias ainda não classificadas (dois filtros: um
 pré-filtro barato por llm.classificacao_datahora na fonte, mais o anti-join de sempre
 contra a tabela destino como garantia final — ver queries/extract_sessoes.sql), classifica
-via Bifrost/Gemini (ou por regra, quando é resposta atrasada a botão), aplica o catálogo
+via Bifrost/Gemini (ou por regra, quando é resposta atrasada a botão) — prompt principal
+e, nas sessões relevantes, os prompts de macrotema e secretaria (taxonomias nas
+tabelas taxonomia_macrotemas e taxonomia_secretarias) —, aplica o catálogo
 de regras de tema e grava em rj-crm-registry.brutos_salesforce.ai_agent_session_classificacao
 via tmp + MERGE (idempotente, upsert por id_sessao).
 
@@ -15,11 +17,16 @@ e docstrings dos módulos em tasks/ para o detalhe de cada etapa.
 Consumo: outras pipelines/dashboards fazem LEFT JOIN nessa tabela filtrando o último mês
 (margem de segurança bem acima da janela de 14 dias desta extração).
 
+Tema e motivo: regras do catálogo propõem, o juiz (tasks/juiz.py) confirma cada candidato
+— ver tasks/taxonomia.py::aplica_taxonomia.
+
 Parâmetro recalcula_taxonomia=True: modo alternativo, não roda a classificação normal
-acima — reavalia só tema_nome/causa_nome contra o catálogo de regras atual (sem LLM,
-sem tocar em nenhuma outra coluna) e propaga via MERGE parcial pra tabela destino e pras
-tabelas mart do dbt (chatbot/v2_chatbot_conversas). Usar quando a taxonomia mudar e as
-sessões já classificadas precisarem refletir isso — ver tasks/taxonomia.py.
+acima — reavalia só tema/motivo contra o catálogo de regras atual (o juiz só julga os
+candidatos sem julgamento reaproveitável; nenhuma outra coluna é tocada) via MERGE
+parcial na tabela destino, e dispara o full
+refresh do ramo Salesforce da chatbot no dbt pra chegar ao struct `llm` de todas as
+sessões. Usar quando a taxonomia mudar e as sessões já classificadas precisarem refletir
+isso — ver tasks/taxonomia.py.
 """
 
 from __future__ import annotations
@@ -36,22 +43,21 @@ from pipelines.rj_crm__agentforce_classificacao_llm.tasks.classify import (
     monta_dataframe_final,
     monta_prompts,
 )
-from pipelines.rj_crm__agentforce_classificacao_llm.tasks.extract import (
-    enriquece_com_catalogo_hsm,
-    extrai_sessoes_nao_classificadas,
-)
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.extract import extrai_sessoes_nao_classificadas
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.juiz import ConfigJuiz
 from pipelines.rj_crm__agentforce_classificacao_llm.tasks.load import (
     carrega_classificacoes,
     ensure_destino_table,
 )
 from pipelines.rj_crm__agentforce_classificacao_llm.tasks.notify import notify_falha_flow, notify_resumo
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.roteamento import carrega_taxonomia_roteamento
 from pipelines.rj_crm__agentforce_classificacao_llm.tasks.taxonomia import (
-    aplica_regras_causa,
-    aplica_regras_tema,
-    atualiza_tema_causa,
+    COLUNA_SESSAO_POR_AGRUPAMENTO,
+    aplica_taxonomia,
+    atualiza_tema_motivo,
     carrega_catalogo_regras,
+    dispara_full_refresh_chatbot,
     extrai_sessoes_para_recalculo_taxonomia,
-    propaga_tema_causa_chatbot,
 )
 
 
@@ -62,29 +68,54 @@ def rj_crm__agentforce_classificacao_llm(
     dest_table_id: str = C.DEST_TABLE_ID.value,
     dest_tmp_table_id: str = C.DEST_TMP_TABLE_ID.value,
     taxonomia_regras_table_id: str = C.TAXONOMIA_REGRAS_TABLE_ID.value,
+    taxonomia_macrotemas_table_id: str = C.TAXONOMIA_MACROTEMAS_TABLE_ID.value,
+    taxonomia_secretarias_table_id: str = C.TAXONOMIA_SECRETARIAS_TABLE_ID.value,
+    taxonomia_agrupamento_tipo: str = C.TAXONOMIA_AGRUPAMENTO_TIPO.value,
     source_table: str = C.SOURCE_TABLE.value,
-    hsm_catalog_table: str = C.HSM_CATALOG_TABLE.value,
     lookback_days: int = C.LOOKBACK_DAYS.value,
-    hsm_max_dias_antes: int = C.HSM_MAX_DIAS_ANTES.value,
     bifrost_base_url: str = C.BIFROST_BASE_URL.value,
     bifrost_model: str = C.BIFROST_MODEL.value,
+    juiz_model: str = C.JUIZ_MODELO.value,
     max_workers: int = C.MAX_WORKERS.value,
+    juiz_max_workers: int = C.JUIZ_MAX_WORKERS.value,
     max_tentativas_llm: int = C.MAX_TENTATIVAS_LLM.value,
     espera_inicial_segundos: int = C.ESPERA_INICIAL_SEGUNDOS.value,
     tamanho_lote_carga: int = C.TAMANHO_LOTE_CARGA.value,
-    chatbot_dataset_id: str = C.CHATBOT_DATASET_ID.value,
-    chatbot_v1_table_id: str = C.CHATBOT_V1_TABLE_ID.value,
-    chatbot_v2_table_id: str = C.CHATBOT_V2_TABLE_ID.value,
+    dbt_deployment_name: str = C.DBT_DEPLOYMENT_NAME.value,
+    dbt_full_refresh_select: str = C.DBT_FULL_REFRESH_SELECT.value,
     recalcula_taxonomia: bool = False,
 ) -> None:
     destino_full_table_id = f"{project_id}.{dest_dataset_id}.{dest_table_id}"
 
+    # BF_KEY nos dois modos: a classificação e o juiz de tema/motivo (que também roda no
+    # recálculo) chamam o Bifrost.
+    bf_key = os.environ.get("BF_KEY")
+    if not bf_key:
+        raise ValueError(
+            "BF_KEY não encontrada nas variáveis de ambiente — adicionar ao secret do work pool "
+            "(mesmo secretName usado por rj_crm__salesforce_datacloud)."
+        )
+    cfg_juiz = ConfigJuiz(
+        bf_key=bf_key,
+        base_url=bifrost_base_url,
+        modelo=juiz_model,
+        prompt_versao=C.JUIZ_PROMPT_VERSAO.value,
+        tamanho_lote=C.JUIZ_TAMANHO_LOTE.value,
+        thinking_budget=C.JUIZ_THINKING_BUDGET.value,
+        max_output_tokens=C.JUIZ_MAX_OUTPUT_TOKENS.value,
+        tentativas_json=C.JUIZ_TENTATIVAS_JSON.value,
+        max_workers=juiz_max_workers,
+        max_tentativas=max_tentativas_llm,
+        espera_inicial=espera_inicial_segundos,
+        modelos_reaproveitaveis=C.JUIZ_MODELOS_REAPROVEITAVEIS.value,
+    )
+
     # Modo alternativo do flow: a taxonomia (catálogo de regras) mudou e as sessões já
-    # classificadas precisam refletir isso em tema_nome/causa_nome — sem rechamar a LLM
-    # (custo zero) e sem sobrescrever nenhuma outra coluna (classificacao, resumo, motivo
-    # etc. ficam intactos). Não usa BF_KEY, não faz extração/classificação — é só reler o
-    # que já está na tabela destino, reavaliar as regras, e propagar via MERGE parcial pra
-    # tabela destino e pras 2 tabelas mart do dbt (ver docstrings em tasks/taxonomia.py).
+    # classificadas precisam refletir isso em tema/motivo — sem rechamar a classificação
+    # principal e sem sobrescrever nenhuma outra coluna (classificacao, resumo, motivo
+    # etc. ficam intactos). Relê o que já está na tabela destino, reavalia as regras,
+    # julga só os candidatos sem julgamento reaproveitável, grava via MERGE parcial e
+    # dispara o full refresh do dbt (ver docstrings em tasks/taxonomia.py).
     if recalcula_taxonomia:
         rename_current_flow_run_task(new_name=f"recalcula_taxonomia_{dest_dataset_id}_{dest_table_id}")
 
@@ -96,43 +127,52 @@ def rj_crm__agentforce_classificacao_llm(
             dataset_id=dest_dataset_id,
             table_id=taxonomia_regras_table_id,
             etapa=C.TAXONOMIA_ETAPA_TEMA.value,
+            agrupamento_tipo=taxonomia_agrupamento_tipo,
         )
-        df_regras_causa = carrega_catalogo_regras(
+        df_regras_motivo = carrega_catalogo_regras(
             project_id=project_id,
             dataset_id=dest_dataset_id,
             table_id=taxonomia_regras_table_id,
             etapa=C.TAXONOMIA_ETAPA_MOTIVO.value,
+            agrupamento_tipo=taxonomia_agrupamento_tipo,
         )
-        df_tema = aplica_regras_tema(df_final=df_sessoes_relevantes, df_regras=df_regras_tema)
-        df_tema = aplica_regras_causa(df_final=df_tema, df_regras=df_regras_causa)
-        linhas_aux = atualiza_tema_causa(
-            df_tema=df_tema,
-            project_id=project_id,
-            dataset_id=dest_dataset_id,
-            table_id=dest_table_id,
-            tmp_table_id=dest_tmp_table_id,
-        )
-        linhas_chatbot = propaga_tema_causa_chatbot(
-            project_id=project_id,
-            aux_full_table_id=destino_full_table_id,
-            chatbot_dataset_id=chatbot_dataset_id,
-            chatbot_v1_table_id=chatbot_v1_table_id,
-            chatbot_v2_table_id=chatbot_v2_table_id,
+        # Um agrupamento (macrotema) por vez: julga e já grava (MERGE parcial) antes do
+        # próximo. Uma falha no meio perde só o agrupamento em andamento — os gravados são
+        # reaproveitados na próxima tentativa — e o andamento aparece no log e no BQ.
+        # Regras e motivos são sempre do agrupamento da sessão, então separar não muda o
+        # resultado. Sessão sem agrupamento (NULL) também é gravada: fica sem tema/motivo.
+        coluna_agrupamento = COLUNA_SESSAO_POR_AGRUPAMENTO[taxonomia_agrupamento_tipo]
+        grupos = list(df_sessoes_relevantes.groupby(coluna_agrupamento, dropna=False, sort=False))
+        linhas_aux = 0
+        for n_grupo, (agrupamento, df_grupo) in enumerate(grupos, start=1):
+            print(f"[FLOW] Recálculo {n_grupo}/{len(grupos)}: '{agrupamento}' ({len(df_grupo)} sessão(ões)).")
+            df_tema = aplica_taxonomia(
+                df_final=df_grupo.reset_index(drop=True),
+                df_regras_tema=df_regras_tema,
+                df_regras_motivo=df_regras_motivo,
+                cfg_juiz=cfg_juiz,
+                reaproveita_julgamentos=True,
+            )
+            linhas_aux += atualiza_tema_motivo(
+                df_tema=df_tema,
+                project_id=project_id,
+                dataset_id=dest_dataset_id,
+                table_id=dest_table_id,
+                tmp_table_id=dest_tmp_table_id,
+            )
+        dispara_full_refresh_chatbot(
+            deployment_name=dbt_deployment_name,
+            select=dbt_full_refresh_select,
+            github_repo=C.DBT_GITHUB_REPO.value,
+            bigquery_project=C.DBT_BIGQUERY_PROJECT.value,
         )
         print(
-            f"[FLOW] Recálculo de taxonomia concluído: {linhas_aux} linha(s) na tabela auxiliar, "
-            f"{linhas_chatbot} linha(s) propagada(s) pras tabelas mart (chatbot + v2_chatbot_conversas)."
+            f"[FLOW] Recálculo de taxonomia concluído: {linhas_aux} linha(s) na tabela de classificação, "
+            f"full refresh do dbt ('{dbt_full_refresh_select}') completo."
         )
         return
 
     rename_current_flow_run_task(new_name=f"classificacao_llm_{dest_dataset_id}_{dest_table_id}")
-
-    bf_key = os.environ.get("BF_KEY")
-    if not bf_key:
-        raise ValueError(
-            "BF_KEY não encontrada nas variáveis de ambiente — adicionar ao secret do work pool "
-            "(mesmo secretName usado por rj_crm__salesforce_datacloud)."
-        )
 
     # Não precisa de try/except aqui: on_failure=[notify_falha_flow] no decorator acima já
     # notifica o Discord em qualquer exceção não tratada, e o flow run continua marcado
@@ -147,14 +187,22 @@ def rj_crm__agentforce_classificacao_llm(
         tmp_table_id=dest_tmp_table_id,
     )
 
+    #    Taxonomias dos prompts de roteamento, lidas logo no começo: tabela vazia ou com
+    #    versões misturadas falha o flow antes de qualquer chamada paga à LLM.
+    taxonomia_roteamento = carrega_taxonomia_roteamento(
+        project_id=project_id,
+        dataset_id=dest_dataset_id,
+        macrotemas_table_id=taxonomia_macrotemas_table_id,
+        secretarias_table_id=taxonomia_secretarias_table_id,
+    )
+
     # 2. Extrai sessões pendentes (janela fixa + pré-filtro por llm.classificacao_datahora
-    #    + anti-join final contra o destino) e enriquece com HSM
+    #    + anti-join final contra o destino), já com o HSM ligado pelo dbt
     df_sessoes = extrai_sessoes_nao_classificadas(
         project_id=project_id,
         source_table=source_table,
         destino_full_table_id=destino_full_table_id,
         lookback_days=lookback_days,
-        hsm_max_dias_antes=hsm_max_dias_antes,
     )
     n_extraidas = len(df_sessoes)
 
@@ -163,29 +211,27 @@ def rj_crm__agentforce_classificacao_llm(
         notify_resumo(n_extraidas=0, n_pre_classificadas=0, n_classificadas_llm=0, n_falhas=0, linhas_carregadas=0)
         return
 
-    df_enriquecido = enriquece_com_catalogo_hsm(
-        df_sessoes=df_sessoes, project_id=project_id, hsm_catalog_table=hsm_catalog_table
-    )
-
     # 3. Monta os prompts (com_hsm / sem_hsm) e separa as pré-classificadas por regra
-    df_prompts, df_pre_classificadas = monta_prompts(df_enriquecido)
+    df_prompts, df_pre_classificadas = monta_prompts(df_sessoes)
 
     # 4. Catálogo de regras de tema/motivo — carregado antes da classificação porque
     #    tanto o passo 5 (pré-classificadas) quanto o passo 6 (LLM, lote a lote)
     #    precisam dele. Catálogo ausente ou sem regra pra secretaria/tema da sessão:
-    #    tema_nome/causa_nome ficam vazios, não bloqueia nada — ver aplica_regras_causa
+    #    tema_nome/tema_motivo ficam vazios, não bloqueia nada — ver aplica_taxonomia
     #    (motivo só é aplicado dentro do tema ao qual pertence, via categoria_pai).
     df_regras_tema = carrega_catalogo_regras(
         project_id=project_id,
         dataset_id=dest_dataset_id,
         table_id=taxonomia_regras_table_id,
         etapa=C.TAXONOMIA_ETAPA_TEMA.value,
+        agrupamento_tipo=taxonomia_agrupamento_tipo,
     )
-    df_regras_causa = carrega_catalogo_regras(
+    df_regras_motivo = carrega_catalogo_regras(
         project_id=project_id,
         dataset_id=dest_dataset_id,
         table_id=taxonomia_regras_table_id,
         etapa=C.TAXONOMIA_ETAPA_MOTIVO.value,
+        agrupamento_tipo=taxonomia_agrupamento_tipo,
     )
 
     # 5. Sessões decididas por regra (resposta_atrasada_btn) já são conhecidas sem
@@ -198,8 +244,9 @@ def rj_crm__agentforce_classificacao_llm(
         justificativa_resposta_atrasada=C.JUSTIFICATIVA_RESPOSTA_ATRASADA_BTN.value,
         prompt_versao=C.PROMPT_VERSAO.value,
     )
-    df_pre_final = aplica_regras_tema(df_final=df_pre_final, df_regras=df_regras_tema)
-    df_pre_final = aplica_regras_causa(df_final=df_pre_final, df_regras=df_regras_causa)
+    df_pre_final = aplica_taxonomia(
+        df_final=df_pre_final, df_regras_tema=df_regras_tema, df_regras_motivo=df_regras_motivo, cfg_juiz=cfg_juiz
+    )
     linhas_pre = carrega_classificacoes(
         df_final=df_pre_final,
         project_id=project_id,
@@ -222,10 +269,12 @@ def rj_crm__agentforce_classificacao_llm(
         espera_inicial=espera_inicial_segundos,
         classificacao_sem_hsm=C.CLASSIFICACAO_SEM_HSM_ASSOCIADO.value,
         df_regras_tema=df_regras_tema,
-        df_regras_causa=df_regras_causa,
+        df_regras_motivo=df_regras_motivo,
+        cfg_juiz=cfg_juiz,
         classificacao_resposta_atrasada=C.CLASSIFICACAO_RESPOSTA_ATRASADA_BTN.value,
         justificativa_resposta_atrasada=C.JUSTIFICATIVA_RESPOSTA_ATRASADA_BTN.value,
         prompt_versao=C.PROMPT_VERSAO.value,
+        taxonomia=taxonomia_roteamento,
         project_id=project_id,
         dataset_id=dest_dataset_id,
         table_id=dest_table_id,

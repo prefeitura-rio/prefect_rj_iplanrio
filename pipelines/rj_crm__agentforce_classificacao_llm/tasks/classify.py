@@ -27,8 +27,13 @@ import pandas as pd
 import requests
 from prefect import task
 
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.juiz import ConfigJuiz
 from pipelines.rj_crm__agentforce_classificacao_llm.tasks.load import carrega_classificacoes
-from pipelines.rj_crm__agentforce_classificacao_llm.tasks.taxonomia import aplica_regras_causa, aplica_regras_tema
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.roteamento import (
+    SECRETARIA_FORA_DA_LISTA,
+    TaxonomiaRoteamento,
+)
+from pipelines.rj_crm__agentforce_classificacao_llm.tasks.taxonomia import aplica_taxonomia
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
@@ -43,15 +48,22 @@ _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 # mensagens_usuario_concatenadas (só cidadão) NÃO está aqui — não persiste nem vai
 # pro prompt, é redundante com conversa_completa (cidadão + agente, rotulado), que a
 # substituiu como contexto pra LLM; mensagens_usuario_concatenadas continua existindo
-# só internamente em df_enriquecido, usada por _resposta_e_botao_atrasado e pelo
-# filtro tem_conversa em monta_prompts.
+# só internamente no dataframe da extração, usada pelo filtro tem_conversa em
+# monta_prompts. jornada_nome/id_jornada/hsm_envio_datahora vêm nulos desde que a
+# sessão passou a ser id_sessao_receptivo (o HSM fica em id_disparo_hsm), e hsm_texto
+# é o texto renderizado pelo dbt (receptivo_hsm_texto_renderizado).
 _COLUNAS_METADADO_SESSAO = [
-    "id_sessao", "telefone", "cpf", "nome_cidadao", "sessao_inicio_datahora",
+    "id_sessao", "telefone", "telefone_original", "cpf", "nome_cidadao", "sessao_inicio_datahora",
     "sessao_fim_datahora", "jornada_nome", "id_jornada", "id_disparo_hsm", "hsm_envio_datahora",
     "hsm_texto", "conversa_completa",
 ]
 _TEMPLATE_COM_HSM = (_PROMPTS_DIR / "classificacao_hsm.txt").read_text()
 _TEMPLATE_SEM_HSM = (_PROMPTS_DIR / "classificacao_sem_hsm.txt").read_text()
+
+# Texto que entra no lugar do HSM nos prompts de roteamento quando a sessão é sem_hsm —
+# eles são um template só pros dois casos (diferente do prompt principal, que tem
+# com_hsm/sem_hsm separados porque sem HSM não há relacao_hsm/telefone pra avaliar).
+_HSM_AUSENTE = "(Nenhum HSM identificado para esta sessão.)"
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +129,11 @@ def _deriva_sentimento(natureza):
 # ---------------------------------------------------------------------------
 
 
+class KeyInativaError(RuntimeError):
+    """O Bifrost recusou a chamada porque a BF_KEY está desativada ("virtual key is
+    inactive"). Repetir não resolve: quem recebe para de chamar a LLM e derruba o run."""
+
+
 class BifrostClient:
     """Cliente HTTP pro gateway Bifrost (Vertex/Gemini), com retry de backoff
     exponencial para falha transitória (rate limit 429, 5xx, timeout de rede)."""
@@ -152,6 +169,8 @@ class BifrostClient:
         for tentativa in range(1, max_tentativas + 1):
             try:
                 return self._chama(payload)
+            except KeyInativaError:
+                raise
             except RuntimeError as e:
                 ultimo_erro = e
                 if tentativa < max_tentativas:
@@ -176,9 +195,8 @@ class BifrostClient:
 
         if isinstance(parsed, dict) and "error" in parsed:
             erro = parsed["error"]
-            raise RuntimeError(
-                f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}"
-            )
+            classe = KeyInativaError if "virtual key is inactive" in str(erro.get("message")).lower() else RuntimeError
+            raise classe(f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}")
 
         resp.raise_for_status()
         return parsed
@@ -268,8 +286,7 @@ def monta_prompts(df_enriquecido: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFr
 # ---------------------------------------------------------------------------
 _RELACAO_HSM_VALIDAS = ["DENTRO_DO_ESCOPO", "FORA_DO_ESCOPO", "MISTO"]
 _NATUREZA_VALIDAS = ["Dúvida", "Problema", "Reclamação", "Elogio", "Solicitação", "Informação"]
-_SECRETARIAS_VALIDAS = ["SMTR", "Comlurb", "RioLuz", "Seconserva", "SMS", "SMAS", "SME"]
-# telefone_confirmacao_flag: item 8 do prompt com_hsm, ver docstring de monta_dataframe_final
+# telefone_confirmacao_flag: item 7 do prompt com_hsm, ver docstring de monta_dataframe_final
 # pro caso RESPOSTA_ATRASADA_BTN e pra como telefone_confirmacao_datahora é preenchida.
 _TELEFONE_CONFIRMACAO_VALIDAS = ["PERTENCE", "INDEFINIDO", "NAO_PERTENCE"]
 
@@ -311,6 +328,37 @@ def _valida_multi_rotulo(valor, rotulos_validos: list[str]):
     return ", ".join(validos) if validos else None
 
 
+def _valida_principal_e_relacionados(principal_bruto, relacionados_bruto, rotulos_validos: list[str]):
+    """Valida o par principal (rótulo único) + relacionados (multi-label) e garante o
+    contrato de que relacionados sempre inclui o principal — o prompt pede isso, mas a
+    LLM às vezes omite. Principal válido que faltar em relacionados entra na frente.
+    Retorna (principal, relacionados)."""
+    principal = _valida_rotulo_unico(principal_bruto, rotulos_validos)
+    relacionados = _valida_multi_rotulo(relacionados_bruto, rotulos_validos)
+    if principal is not None:
+        lista = relacionados.split(", ") if relacionados else []
+        if principal not in lista:
+            relacionados = ", ".join([principal, *lista])
+    return principal, relacionados
+
+
+# Colunas preenchidas pelos prompts de roteamento (ver _roteia em classifica_sessoes) —
+# null em sessão não relevante e nas RESPOSTA_ATRASADA_BTN.
+_COLUNAS_ROTEAMENTO = [
+    "macrotema_principal", "macrotemas_relacionados", "justificativa_macrotema",
+    "resposta_llm_bruta_macrotema", "prompt_versao_macrotema",
+    "secretaria_principal", "secretarias_relacionadas", "justificativa_secretaria",
+    "resposta_llm_bruta_secretaria", "prompt_versao_secretaria",
+]
+
+
+def _soma_tokens(usages: list[dict], chave: str):
+    """Soma um campo de usageMetadata entre as chamadas da sessão; None se nenhuma
+    resposta trouxe o campo (em vez de 0, que pareceria medido)."""
+    valores = [u[chave] for u in usages if u.get(chave) is not None]
+    return sum(valores) if valores else None
+
+
 @task(log_prints=True)
 def classifica_sessoes(
     df_prompts: pd.DataFrame,
@@ -322,10 +370,12 @@ def classifica_sessoes(
     espera_inicial: int,
     classificacao_sem_hsm: str,
     df_regras_tema: pd.DataFrame,
-    df_regras_causa: pd.DataFrame,
+    df_regras_motivo: pd.DataFrame,
+    cfg_juiz: ConfigJuiz,
     classificacao_resposta_atrasada: str,
     justificativa_resposta_atrasada: str,
     prompt_versao: str,
+    taxonomia: TaxonomiaRoteamento,
     project_id: str,
     dataset_id: str,
     table_id: str,
@@ -338,14 +388,25 @@ def classifica_sessoes(
     próxima execução (dentro da janela de LOOKBACK_DAYS), sem precisar de lógica de
     reprocessamento/DLQ separada.
 
+    Até 3 chamadas por sessão, em sequência dentro do mesmo worker: o prompt principal
+    (com_hsm/sem_hsm) e, só se ele devolver conteudo_relevante=true, os prompts de
+    macrotema e de secretaria (sessão não relevante não tem assunto pra rotear — e é
+    a maioria, então isso corta boa parte das chamadas extras). Tudo ou nada: falha em
+    qualquer uma das 3 descarta a sessão inteira (vai pro retry do próximo run, como
+    acima) — nunca grava linha com o roteamento pela metade.
+
     Carrega no BigQuery em lotes de `tamanho_lote` sessões, à medida que vão sendo
-    classificadas (monta_dataframe_final + aplica_regras_tema + aplica_regras_causa +
+    classificadas (monta_dataframe_final + aplica_taxonomia (regras + juiz) +
     carrega_classificacoes, por lote), em vez de esperar as ~6mil sessões todas
     terminarem pra escrever de uma vez. Um run desse tamanho pode levar 20-30min de
     chamadas pagas à LLM — sem isso, um crash no meio (pod reiniciado, OOM, cancelamento
     manual) perde TUDO que já foi classificado, porque nada tinha sido persistido ainda
     (nem a tmp: load_table_from_dataframe só roda no final). Com carga incremental, o
     prejuízo de um crash fica limitado a no máximo 1 lote incompleto, não o run inteiro.
+
+    BF_KEY desativada (KeyInativaError), na classificação ou no juiz: cancela o que falta e
+    derruba o run. O lote em memória não é gravado, porque ficaria sem o juiz de tema/motivo
+    (e o recálculo não rejulga item sem decisão); essas sessões voltam no próximo run.
 
     Retorna (n_classificadas_com_sucesso, n_falhas, linhas_carregadas)."""
     if df_prompts.empty:
@@ -365,8 +426,9 @@ def classifica_sessoes(
             justificativa_resposta_atrasada=justificativa_resposta_atrasada,
             prompt_versao=prompt_versao,
         )
-        df_chunk_final = aplica_regras_tema(df_final=df_chunk_final, df_regras=df_regras_tema)
-        df_chunk_final = aplica_regras_causa(df_final=df_chunk_final, df_regras=df_regras_causa)
+        df_chunk_final = aplica_taxonomia(
+            df_final=df_chunk_final, df_regras_tema=df_regras_tema, df_regras_motivo=df_regras_motivo, cfg_juiz=cfg_juiz
+        )
         return carrega_classificacoes(
             df_final=df_chunk_final,
             project_id=project_id,
@@ -375,17 +437,64 @@ def classifica_sessoes(
             tmp_table_id=tmp_table_id,
         )
 
-    def _processa(id_sessao, tipo_prompt, prompt):
-        try:
-            response = bifrost.ask(
-                prompt,
-                system_instruction="Responda em PT-BR.",
-                temperature=0,
-                max_tentativas=max_tentativas,
-                espera_inicial=espera_inicial,
+    def _pergunta(prompt):
+        """Uma chamada à LLM + parse do JSON. Retorna (parsed, texto_bruto, usage)."""
+        response = bifrost.ask(
+            prompt,
+            system_instruction="Responda em PT-BR.",
+            temperature=0,
+            max_tentativas=max_tentativas,
+            espera_inicial=espera_inicial,
+        )
+        texto_bruto = BifrostClient.extract_text(response)
+        # usageMetadata vem de graça na mesma resposta — sem chamada extra à API
+        return _parse_json_response(texto_bruto), texto_bruto, response.get("usageMetadata", {})
+
+    def _roteia(hsm_texto, conversa_completa) -> tuple[dict, list[dict]]:
+        """Prompts de macrotema e secretaria — mesma entrada (HSM + conversa) nos dois.
+        Retorna (campos pra linha destino, usages das chamadas)."""
+        hsm = hsm_texto if isinstance(hsm_texto, str) and hsm_texto.strip() else _HSM_AUSENTE
+        parsed_mt, bruto_mt, usage_mt = _pergunta(
+            _render(taxonomia.template_macrotema, hsm_texto=hsm, conversa_completa=conversa_completa)
+        )
+        macrotema_principal, macrotemas_relacionados = _valida_principal_e_relacionados(
+            parsed_mt.get("macrotema_principal"), parsed_mt.get("macrotemas_relacionados"), taxonomia.macrotemas_validos
+        )
+        # secretaria depende do macrotema: só as candidatas dele, com "OUTRA" refazendo
+        # com a lista completa (ver TaxonomiaRoteamento.template_secretaria)
+        candidatas = taxonomia.secretarias_candidatas(macrotemas_relacionados)
+        parsed_sec, bruto_sec, usage_sec = _pergunta(
+            _render(taxonomia.template_secretaria(candidatas), hsm_texto=hsm, conversa_completa=conversa_completa)
+        )
+        usages = [usage_mt, usage_sec]
+        if candidatas is not None and _normaliza_rotulo(
+            parsed_sec.get("secretaria_principal") or ""
+        ) == _normaliza_rotulo(SECRETARIA_FORA_DA_LISTA):
+            parsed_sec, bruto_completa, usage_completa = _pergunta(
+                _render(taxonomia.template_secretaria(None), hsm_texto=hsm, conversa_completa=conversa_completa)
             )
-            texto_bruto = BifrostClient.extract_text(response)
-            parsed = _parse_json_response(texto_bruto)
+            bruto_sec = f"{bruto_sec}\n--- lista completa ---\n{bruto_completa}"
+            usages.append(usage_completa)
+        secretaria_principal, secretarias_relacionadas = _valida_principal_e_relacionados(
+            parsed_sec.get("secretaria_principal"), parsed_sec.get("secretarias_relacionadas"), taxonomia.secretarias_validas
+        )
+        campos = {
+            "macrotema_principal": macrotema_principal,
+            "macrotemas_relacionados": macrotemas_relacionados,
+            "justificativa_macrotema": parsed_mt.get("justificativa_macrotema"),
+            "resposta_llm_bruta_macrotema": bruto_mt,
+            "prompt_versao_macrotema": taxonomia.prompt_versao_macrotema,
+            "secretaria_principal": secretaria_principal,
+            "secretarias_relacionadas": secretarias_relacionadas,
+            "justificativa_secretaria": parsed_sec.get("justificativa_secretaria"),
+            "resposta_llm_bruta_secretaria": bruto_sec,
+            "prompt_versao_secretaria": taxonomia.prompt_versao_secretaria,
+        }
+        return campos, usages
+
+    def _processa(id_sessao, tipo_prompt, prompt, hsm_texto, conversa_completa):
+        try:
+            parsed, texto_bruto, usage = _pergunta(prompt)
             # o prompt sem_hsm não pergunta "relacao_hsm" pra LLM (não há HSM pra
             # comparar escopo) — mas a coluna cobre toda sessão, então forçamos o
             # rótulo explícito aqui em vez de deixar null (null viraria "não
@@ -397,7 +506,7 @@ def classifica_sessoes(
                 if tipo_prompt == "sem_hsm"
                 else _valida_rotulo_unico(parsed.get("relacao_hsm"), _RELACAO_HSM_VALIDAS)
             )
-            # telefone_confirmacao_flag (item 8 do prompt) só existe no com_hsm — sem HSM
+            # telefone_confirmacao_flag (item 7 do prompt) só existe no com_hsm — sem HSM
             # não há "assunto guiado pela HSM" pra avaliar se o cidadão confirmou o
             # número (mesmo raciocínio que exclui SEM_HSM_ASSOCIADO no reprocessamento
             # retroativo, ver quick/telefone_confirmacao_retroativo). Fica null no sem_hsm,
@@ -407,8 +516,17 @@ def classifica_sessoes(
                 if tipo_prompt == "com_hsm"
                 else None
             )
-            # usageMetadata vem de graça na mesma resposta — sem chamada extra à API
-            usage = response.get("usageMetadata", {})
+            # Roteamento (macrotema + secretaria) só pra sessão relevante — `is True`
+            # e não truthiness: só o booleano JSON true conta (a coluna é BOOL). Fora
+            # disso as colunas de roteamento ficam null, incluindo as versões: null
+            # aqui = "não avaliado", igual ao resto da tabela.
+            usages = [usage]
+            roteamento = dict.fromkeys(_COLUNAS_ROTEAMENTO)
+            if parsed.get("conteudo_relevante") is True:
+                roteamento, usages_roteamento = _roteia(hsm_texto, conversa_completa)
+                usages += usages_roteamento
+            # prompt_enviado/resposta_llm_bruta continuam sendo só do prompt principal
+            # (os de roteamento têm coluna de resposta própria); tokens_* somam as 3.
             return {
                 "id_sessao": id_sessao,
                 "tipo_prompt": tipo_prompt,
@@ -416,23 +534,22 @@ def classifica_sessoes(
                 "telefone_confirmacao_flag": telefone_confirmacao_flag,
                 "conteudo_relevante": parsed.get("conteudo_relevante"),
                 "resumo": parsed.get("resumo"),
-                "secretarias_relacionadas": _valida_multi_rotulo(
-                    parsed.get("secretarias_relacionadas"), _SECRETARIAS_VALIDAS
-                ),
-                "secretaria_principal": _valida_rotulo_unico(
-                    parsed.get("secretaria_principal"), _SECRETARIAS_VALIDAS
-                ),
                 "natureza": _valida_multi_rotulo(parsed.get("natureza"), _NATUREZA_VALIDAS),
                 "motivo": parsed.get("motivo"),
                 "justificativa": parsed.get("justificativa"),
                 "resposta_llm_bruta": texto_bruto,
                 "modelo": model,
                 "prompt_enviado": prompt,
-                "tokens_entrada": usage.get("promptTokenCount"),
-                "tokens_saida": usage.get("candidatesTokenCount"),
-                "tokens_total": usage.get("totalTokenCount"),
+                "tokens_entrada": _soma_tokens(usages, "promptTokenCount"),
+                "tokens_saida": _soma_tokens(usages, "candidatesTokenCount"),
+                "tokens_total": _soma_tokens(usages, "totalTokenCount"),
+                # parte da entrada que veio do cache implícito do Gemini (cobrada com desconto)
+                "tokens_cache": _soma_tokens(usages, "cachedContentTokenCount"),
+                **roteamento,
                 "erro": None,
             }
+        except KeyInativaError:
+            raise
         except Exception as e:  # qualquer falha aqui vira "não classificado ainda", ver docstring
             return {"id_sessao": id_sessao, "erro": f"{type(e).__name__}: {e}"}
 
@@ -442,29 +559,39 @@ def classifica_sessoes(
     linhas_carregadas = 0
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
-            executor.submit(_processa, row.id_sessao, row.tipo_prompt, row.prompt): row.id_sessao
+            executor.submit(
+                _processa, row.id_sessao, row.tipo_prompt, row.prompt, row.hsm_texto, row.conversa_completa
+            ): row.id_sessao
             for row in df_prompts.itertuples()
         }
         total = len(futures)
-        for i, future in enumerate(as_completed(futures), start=1):
-            resultado = future.result()
-            if resultado.get("erro"):
-                n_erro += 1
-                print(f"[CLASSIFY] FALHA id_sessao={resultado['id_sessao']}: {resultado['erro']}")
-            else:
-                resultado.pop("erro", None)
-                buffer.append(resultado)
-                n_sucesso += 1
+        try:
+            for i, future in enumerate(as_completed(futures), start=1):
+                resultado = future.result()
+                if resultado.get("erro"):
+                    n_erro += 1
+                    print(f"[CLASSIFY] FALHA id_sessao={resultado['id_sessao']}: {resultado['erro']}")
+                else:
+                    resultado.pop("erro", None)
+                    buffer.append(resultado)
+                    n_sucesso += 1
 
-            # flush por tamanho de lote OU no último resultado (garante que sobra de
-            # buffer menor que tamanho_lote também é carregada, não só descartada)
-            if len(buffer) >= tamanho_lote or (i == total and buffer):
-                linhas_carregadas += _finaliza_e_carrega(buffer)
-                print(f"[CLASSIFY] lote de {len(buffer)} carregado no BigQuery ({linhas_carregadas} linha(s) no total até agora).")
-                buffer = []
+                # flush por tamanho de lote OU no último resultado (garante que sobra de
+                # buffer menor que tamanho_lote também é carregada, não só descartada)
+                if len(buffer) >= tamanho_lote or (i == total and buffer):
+                    linhas_carregadas += _finaliza_e_carrega(buffer)
+                    print(f"[CLASSIFY] lote de {len(buffer)} carregado no BigQuery ({linhas_carregadas} linha(s) no total até agora).")
+                    buffer = []
 
-            if i % 50 == 0 or i == total:
-                print(f"[CLASSIFY] {i}/{total} processados ({n_erro} falha(s) até agora)")
+                if i % 50 == 0 or i == total:
+                    print(f"[CLASSIFY] {i}/{total} processados ({n_erro} falha(s) até agora)")
+        except KeyInativaError:
+            executor.shutdown(wait=False, cancel_futures=True)
+            print(
+                f"[CLASSIFY] BF_KEY desativada no Bifrost — parando: {linhas_carregadas} linha(s) já carregada(s), "
+                f"as outras sessões voltam no próximo run."
+            )
+            raise
 
     print(
         f"[CLASSIFY] Concluído: {n_sucesso} classificada(s) com sucesso, "
@@ -496,8 +623,8 @@ def monta_dataframe_final(
         df_pre_classificadas["telefone_confirmacao_flag"] = "PERTENCE"
         df_pre_classificadas["conteudo_relevante"] = None
         df_pre_classificadas["resumo"] = None
-        df_pre_classificadas["secretarias_relacionadas"] = None
-        df_pre_classificadas["secretaria_principal"] = None
+        for coluna in _COLUNAS_ROTEAMENTO:
+            df_pre_classificadas[coluna] = None
         df_pre_classificadas["natureza"] = None
         df_pre_classificadas["motivo"] = None
         df_pre_classificadas["resposta_llm_bruta"] = None
@@ -510,6 +637,7 @@ def monta_dataframe_final(
         df_pre_classificadas["tokens_entrada"] = None
         df_pre_classificadas["tokens_saida"] = None
         df_pre_classificadas["tokens_total"] = None
+        df_pre_classificadas["tokens_cache"] = None
         # null, não "resposta_atrasada_btn": tipo_prompt identifica qual PROMPT gerou a
         # classificação (com_hsm/sem_hsm) — resposta atrasada não passou por prompt
         # nenhum, foi decidida por regra.
@@ -535,12 +663,16 @@ def monta_dataframe_final(
         df_final["telefone_confirmacao_flag"].notna()
     )
 
-    # Etapas 2/3 (tema, causa sistêmica) — reservadas, array vazio: esta pipeline só
-    # faz a etapa 1. Quando a pipeline de tema/motivo existir, ela faz MERGE nesta
-    # mesma linha (por id_sessao) e preenche de verdade — "já passou pela etapa" a
-    # partir daí é só ARRAY_LENGTH(coluna) > 0, sem precisar de flag own separada.
+    # Tema e motivo da taxonomia e julgamentos do juiz — vazios aqui; aplica_taxonomia
+    # (tasks/taxonomia.py) preenche depois.
     df_final["tema_nome"] = [[] for _ in range(len(df_final))]
-    df_final["causa_nome"] = [[] for _ in range(len(df_final))]
+    df_final["tema_motivo"] = [[] for _ in range(len(df_final))]
+    df_final["tema_julgamento"] = [[] for _ in range(len(df_final))]
+    df_final["tema_motivo_julgamento"] = [[] for _ in range(len(df_final))]
+    df_final["motivo_nome"] = [[] for _ in range(len(df_final))]
+    df_final["motivo_julgamento"] = [[] for _ in range(len(df_final))]
+    df_final["modelo_juiz"] = None
+    df_final["prompt_versao_juiz"] = None
 
     # sentimento (positivo/negativo/neutro) — derivado por regra a partir de
     # natureza, não pela LLM (ver docstring de _deriva_sentimento)

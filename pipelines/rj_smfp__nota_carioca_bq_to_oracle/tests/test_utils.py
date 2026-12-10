@@ -21,8 +21,10 @@ from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.oracle import (
     validate_identifier,
 )
 import io
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from pipelines.rj_smfp__nota_carioca_bq_to_oracle import tasks as tasks_module
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils import bigquery, slots
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.bigquery import changed_tables, quiet_wait_seconds
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.inmemory import InMemoryStatus
@@ -38,10 +40,13 @@ from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.slots import (
 )
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.structure import (
     IndexDefinition,
+    IndexExpression,
+    PartitionStorage,
     Partitioning,
     TableLayout,
     TablePartition,
     index_from_dictionary,
+    index_key,
     index_statement_parts,
     inmemory_from_dictionary,
     layout_differences,
@@ -123,15 +128,11 @@ def test_build_load_plan_follows_original_and_ignores_extra_bigquery_columns():
     assert plan.ignored == ["_BIGQUERY_UID", "_BIGQUERY_PARTICAO_DATA"]
     assert [(f.name, f.spec) for f in plan.fields] == [
         ("_BIGQUERY_UID", "FILLER CHAR(4000)"),
-        ("CPF_CNPJ_RESPONSAVEL", "CHAR(4000)"),
-        (
-            "DATA_COMPETENCIA_MUNICIPIO",
-            "CHAR(64) \"TO_DATE(SUBSTR(REPLACE(:DATA_COMPETENCIA_MUNICIPIO, 'T', ' '), 1, 19), "
-            "'YYYY-MM-DD HH24:MI:SS')\"",
-        ),
+        ("CPF_CNPJ_RESPONSAVEL", "CHAR(56)"),
+        ("DATA_COMPETENCIA_MUNICIPIO", 'DATE "YYYY-MM-DD\\"T\\"HH24:MI:SS"'),
         ("NOTA_FISCAL", "CHAR(64)"),
         ("VALOR", "CHAR(64)"),
-        ("NOME", "CHAR(4000)"),
+        ("NOME", "CHAR(1200)"),
         ("_BIGQUERY_PARTICAO_DATA", "FILLER CHAR(4000)"),
     ]
 
@@ -167,7 +168,6 @@ def test_build_load_plan_excludes_requested_columns_and_ignores_them_if_in_bigqu
         (ora("DATA", "DATE", 7), "INTEGER"),
         (ora("VALOR", "NUMBER", 22), "STRING"),
         (ora("TEXTO", "CLOB", 4000), "STRING"),
-        (ora("_DATA", "DATE", 7), "STRING"),
     ],
 )
 def test_loader_spec_rejects_unsupported_combinations(column, bq_type):
@@ -489,6 +489,93 @@ def test_partitioning_from_dictionary_keeps_only_declared_partitions():
     assert composite.kind == "RANGE-HASH"
 
 
+IMMEDIATE_8M = PartitionStorage(True, 8388608, 1048576, 1, 2147483645)
+DEFERRED_EMPTY = PartitionStorage(False)
+
+
+def storage_row(name, high_value, segment_created, extents=(None, None, None, None)):
+    initial, next_extent, min_extent, max_extent = extents
+    return {
+        "partition_name": name,
+        "high_value": high_value,
+        "tablespace_name": "DFEN_BIG_DATA",
+        "interval": "NO",
+        "segment_created": segment_created,
+        "initial_extent": initial,
+        "next_extent": next_extent,
+        "min_extent": min_extent,
+        "max_extent": max_extent,
+        "pct_increase": None,
+    }
+
+
+def test_partitioning_from_dictionary_reads_segment_creation_and_storage():
+    partitioning = partitioning_from_dictionary(
+        {"partitioning_type": "RANGE", "subpartitioning_type": "NONE", "interval": None},
+        ["DATA_COMPETENCIA_MUNICIPIO"],
+        [
+            storage_row("P_INITIAL", JAN, "YES", (8388608, 1048576, 1, 2147483645)),
+            storage_row("P_202601", FEB, "NO"),
+        ],
+    )
+    assert [partition.storage for partition in partitioning.partitions] == [IMMEDIATE_8M, DEFERRED_EMPTY]
+
+
+def test_partition_storage_clause_replicates_the_original_ddl():
+    assert IMMEDIATE_8M.clause == (
+        "SEGMENT CREATION IMMEDIATE STORAGE (INITIAL 8388608 NEXT 1048576 MINEXTENTS 1 MAXEXTENTS UNLIMITED)"
+    )
+    assert DEFERRED_EMPTY.clause == "SEGMENT CREATION DEFERRED"
+    assert PartitionStorage(False, 65536, None, 1, 100, 0).clause == (
+        "SEGMENT CREATION DEFERRED STORAGE (INITIAL 65536 MINEXTENTS 1 MAXEXTENTS 100 PCTINCREASE 0)"
+    )
+
+
+def test_storage_clause_puts_partition_storage_before_tablespace():
+    partitioning = Partitioning(
+        "RANGE",
+        ("D",),
+        None,
+        (
+            TablePartition("P_INITIAL", JAN, "DFEN_BIG_DATA", IMMEDIATE_8M),
+            TablePartition("P_202601", FEB, "DFEN_BIG_DATA", DEFERRED_EMPTY),
+        ),
+    )
+    assert storage_clause(TableLayout("DFEN_BIG_DATA", partitioning)).splitlines()[3:5] == [
+        f'  PARTITION "P_INITIAL" VALUES LESS THAN ({JAN}) {IMMEDIATE_8M.clause} TABLESPACE "DFEN_BIG_DATA",',
+        f'  PARTITION "P_202601" VALUES LESS THAN ({FEB}) SEGMENT CREATION DEFERRED TABLESPACE "DFEN_BIG_DATA"',
+    ]
+
+
+def with_storage(*storages):
+    partitions = tuple(
+        replace(partition, storage=storage)
+        for partition, storage in zip(RANGE_BY_MONTH.partitions, storages, strict=True)
+    )
+    return TableLayout("DFEN_BIG_DATA", replace(RANGE_BY_MONTH, partitions=partitions))
+
+
+def test_layout_differences_detect_partition_without_the_declared_storage():
+    expected = with_storage(IMMEDIATE_8M, IMMEDIATE_8M)
+    assert layout_differences(with_storage(IMMEDIATE_8M, IMMEDIATE_8M), expected) == []
+    assert layout_differences(with_storage(IMMEDIATE_8M, DEFERRED_EMPTY), expected) == [
+        f"storage da partição P_202601: SEGMENT CREATION DEFERRED → {IMMEDIATE_8M.clause}"
+    ]
+    smaller = PartitionStorage(True, 65536, 1048576, 1, 2147483645)
+    assert len(layout_differences(with_storage(smaller, IMMEDIATE_8M), expected)) == 1
+    unread = layout_differences(TableLayout("DFEN_BIG_DATA", RANGE_BY_MONTH), expected)
+    assert len(unread) == len(expected.partitioning.partitions)
+
+
+def test_layout_differences_ignore_segments_that_depend_only_on_data():
+    expected = with_storage(DEFERRED_EMPTY, PartitionStorage(False, 8388608, 1048576, 1, 2147483645))
+    loaded = with_storage(IMMEDIATE_8M, IMMEDIATE_8M)
+    assert layout_differences(loaded, expected) == []
+    deferred = with_storage(DEFERRED_EMPTY, DEFERRED_EMPTY)
+    assert layout_differences(deferred, deferred) == []
+    assert layout_differences(loaded, TableLayout("DFEN_BIG_DATA", RANGE_BY_MONTH)) == []
+
+
 def test_index_from_dictionary_ignores_degree_and_status_in_comparison():
     row = {
         "owner": "DFEN",
@@ -520,7 +607,7 @@ def test_plan_structure_renames_indexes_and_skips_materialized_view_snapshot_ind
         "DFEN_BIG_DATA",
         RANGE_BY_MONTH,
         (index("BQLOAD_IX_MVT_NNEX_DET_CPFR_DCM_NN", ["CPF_CNPJ_RESPONSAVEL", "DATA_COMPETENCIA_MUNICIPIO"]),),
-        inmemory=INMEMORY_HIGH,
+        inmemory=None,
     )
 
 
@@ -617,9 +704,9 @@ def test_inmemory_from_dictionary_rejects_unknown_values(row):
         pytest.param("INMEMORY PRIORITY LOW MEMCOMPRESS FOR DML", id="original_with_other_options"),
     ],
 )
-def test_plan_structure_puts_every_loaded_table_in_memory(original_inmemory):
+def test_plan_structure_creates_every_loaded_table_out_of_memory(original_inmemory):
     template = TableLayout("DFEN_BIG_DATA", RANGE_BY_MONTH, inmemory=original_inmemory)
-    assert plan_structure(template, ["DATA_COMPETENCIA_MUNICIPIO"], "BQLOAD_").layout.inmemory == INMEMORY_HIGH
+    assert plan_structure(template, ["DATA_COMPETENCIA_MUNICIPIO"], "BQLOAD_").layout.inmemory is None
 
 
 def test_storage_clause_uses_inmemory_of_original():
@@ -829,3 +916,391 @@ def test_refresh_synonyms_changes_nothing_without_an_active_a_b_table(monkeypatc
     with pytest.raises(error):
         slots.refresh_synonyms(slots_config(), "BQLOAD_X")
     assert cursor.ddl == []
+
+
+NN_DETALHES_TEMPLATE = [
+    ora("CHAVE_ACESSO", "VARCHAR2", 50, "B"),
+    ora("PESSOA_EMITENTE", "RAW", 16),
+    ora("PESSOA_PRESTADOR", "RAW", 16),
+    ora("PESSOA_TOMADOR", "RAW", 16),
+    ora("PESSOA_INTERMEDIARIO", "RAW", 16),
+    ora("CPF_CNPJ_INTERMEDIARIO", "VARCHAR2", 14, "B", nullable=True),
+    ora("DATA_VALIDACAO", "DATE", 7),
+    ora("DATA_COMPETENCIA_MUNICIPIO", "DATE", 7),
+    ora("STATUS_NOTA", "NUMBER", 22, precision=1, scale=0),
+    ora("NOTA_NACIONAL", "NUMBER", 22, precision=15, scale=0),
+    ora("NN_ROWID", "ROWID", 10, nullable=True),
+    ora("DPS_ROWID", "ROWID", 10, nullable=True),
+    ora("PE_ROWID", "ROWID", 10, nullable=True),
+]
+NN_DETALHES_BQ = [
+    field("_bigquery_uid", "STRING"),
+    field("chave_acesso", "STRING"),
+    field("pessoa_emitente", "STRING"),
+    field("pessoa_prestador", "STRING"),
+    field("pessoa_tomador", "STRING"),
+    field("pessoa_intermediario", "STRING"),
+    field("cpf_cnpj_intermediario", "STRING"),
+    field("data_validacao", "STRING"),
+    field("data_competencia_municipio", "STRING"),
+    field("status_nota", "NUMERIC"),
+    field("nota_nacional", "NUMERIC"),
+    field("_bigquery_particao_data", "DATE"),
+    field("_bigquery_updated_at", "DATETIME"),
+]
+STATUS_EXPRESSIONS = (
+    IndexExpression('CASE  WHEN "STATUS_NOTA"<>0 THEN "DATA_COMPETENCIA_MUNICIPIO" END '),
+    IndexExpression('CASE  WHEN "STATUS_NOTA"<>0 THEN "NOTA_NACIONAL" END '),
+)
+
+
+def function_based_index(columns=STATUS_EXPRESSIONS, **extra):
+    return index("IX_MVT_NN_CANC_COMP_NN", columns, index_type="FUNCTION-BASED NORMAL", tablespace=None, **extra)
+
+
+def test_raw_ddl_type_and_definition():
+    assert ora("PESSOA_EMITENTE", "RAW", 16).ddl_type == "RAW(16)"
+    assert ora("PESSOA_EMITENTE", "RAW", 16).definition == '"PESSOA_EMITENTE" RAW(16) NOT NULL'
+    assert ora("PESSOA_OPCIONAL", "RAW", 8, nullable=True).definition == '"PESSOA_OPCIONAL" RAW(8)'
+
+
+def test_raw_loader_spec_decodes_base64_text():
+    assert loader_spec(ora("PESSOA_EMITENTE", "RAW", 16), "STRING") == (
+        'CHAR(64) "CASE WHEN :PESSOA_EMITENTE IS NOT NULL THEN '
+        'UTL_ENCODE.BASE64_DECODE(UTL_RAW.CAST_TO_RAW(:PESSOA_EMITENTE)) END"'
+    )
+    assert loader_spec(ora("BLOB_GRANDE", "RAW", 2000), "STRING").startswith("CHAR(2668) ")
+
+
+@pytest.mark.parametrize(
+    ("column", "bq_type"),
+    [(ora("PESSOA", "RAW", 16), "BYTES"), (ora("PESSOA", "RAW", 16), "INTEGER"), (ora("_PESSOA", "RAW", 16), "STRING")],
+)
+def test_raw_loader_spec_rejects_other_sources_and_quoted_names(column, bq_type):
+    with pytest.raises(NotImplementedError):
+        loader_spec(column, bq_type)
+
+
+def test_build_load_plan_for_notas_nacionais_detalhes_excludes_rowids_and_decodes_raw():
+    plan = build_load_plan(NN_DETALHES_BQ, NN_DETALHES_TEMPLATE)
+    assert plan.excluded == ["NN_ROWID", "DPS_ROWID", "PE_ROWID"]
+    assert plan.ignored == ["_BIGQUERY_UID", "_BIGQUERY_PARTICAO_DATA", "_BIGQUERY_UPDATED_AT"]
+    specs = {loader.name: loader.spec for loader in plan.fields}
+    assert specs["PESSOA_INTERMEDIARIO"] == (
+        'CHAR(64) "CASE WHEN :PESSOA_INTERMEDIARIO IS NOT NULL THEN '
+        'UTL_ENCODE.BASE64_DECODE(UTL_RAW.CAST_TO_RAW(:PESSOA_INTERMEDIARIO)) END"'
+    )
+    assert specs["DATA_VALIDACAO"] == 'DATE "YYYY-MM-DD\\"T\\"HH24:MI:SS"'
+    assert specs["STATUS_NOTA"] == "CHAR(64)"
+    assert specs["_BIGQUERY_UPDATED_AT"] == "FILLER CHAR(4000)"
+    assert [column.definition for column in plan.columns][1] == '"PESSOA_EMITENTE" RAW(16) NOT NULL'
+    control = build_control_file("DFEN", "BQLOAD_X_A", plan.fields)
+    assert '  "PESSOA_TOMADOR" CHAR(64) "CASE WHEN :PESSOA_TOMADOR IS NOT NULL THEN ' in control
+    assert '  "_BIGQUERY_PARTICAO_DATA" FILLER CHAR(4000),' in control
+
+
+def test_index_key_reads_column_expression_and_descending_columns():
+    assert index_key({"column_name": "A", "descend": "ASC", "column_expression": None}) == "A"
+    row = {"column_name": "SYS_NC1$", "descend": "ASC", "column_expression": ' CASE WHEN "A"=1 THEN 1 END'}
+    expression = index_key(row)
+    assert isinstance(expression, IndexExpression)
+    assert expression == 'CASE WHEN "A"=1 THEN 1 END'
+    descending = index_key({"column_name": "SYS_NC2$", "descend": "DESC", "column_expression": '"B"'})
+    assert isinstance(descending, IndexExpression)
+    assert descending == '"B" DESC'
+
+
+def test_index_from_dictionary_keeps_expressions_of_function_based_index():
+    row = {
+        "owner": "DFEN",
+        "index_name": "IX_MVT_NN_CANC_COMP_NN",
+        "index_type": "FUNCTION-BASED NORMAL",
+        "uniqueness": "NONUNIQUE",
+        "locality": "LOCAL",
+        "tablespace_name": None,
+        "degree": "1",
+        "status": "N/A",
+    }
+    parsed = index_from_dictionary(row, list(STATUS_EXPRESSIONS))
+    assert parsed == function_based_index()
+    assert all(isinstance(key, IndexExpression) for key in parsed.columns)
+
+
+LOADED = ["STATUS_NOTA", "DATA_COMPETENCIA_MUNICIPIO", "NOTA_NACIONAL", "CHAVE_ACESSO"]
+
+
+def test_plan_structure_accepts_local_function_based_index_and_renames_it():
+    template = TableLayout("DFEN_BIG_DATA", RANGE_BY_MONTH, (function_based_index(),))
+    plan = plan_structure(template, LOADED, "BQLOAD_")
+    assert plan.layout.indexes == (replace(function_based_index(), name="BQLOAD_IX_MVT_NN_CANC_COMP_NN"),)
+    (renamed,) = slot_indexes(plan.layout.indexes, "A")
+    assert renamed.name == "BQLOAD_IX_MVT_NN_CANC_COMP_NN_A"
+    assert all(isinstance(key, IndexExpression) for key in renamed.columns)
+    long_name = "IX_MVTNND_RESPONSAVEL_DV_CA"
+    long_template = TableLayout(None, None, (index(long_name, ["CHAVE_ACESSO"]),))
+    (long_index,) = slot_indexes(plan_structure(long_template, LOADED, "BQLOAD_").layout.indexes, "B")
+    assert long_index.name == "BQLOAD_IX_MVTNND_RESPONSAVEL_DV_CA_B"
+
+
+def test_plan_structure_rejects_function_based_index_on_column_that_is_not_loaded():
+    template = TableLayout("DFEN_BIG_DATA", RANGE_BY_MONTH, (function_based_index(),))
+    with pytest.raises(ValueError, match="STATUS_NOTA"):
+        plan_structure(template, ["DATA_COMPETENCIA_MUNICIPIO", "NOTA_NACIONAL"], "BQLOAD_")
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        function_based_index(locality="GLOBAL"),
+        index("IX_BM", STATUS_EXPRESSIONS, index_type="FUNCTION-BASED BITMAP"),
+        index("IX_DOM", ["A"], index_type="DOMAIN"),
+        function_based_index(columns=("SYS_NC00001$",)),
+    ],
+)
+def test_plan_structure_still_rejects_other_function_based_and_unknown_indexes(unsupported):
+    with pytest.raises(NotImplementedError):
+        plan_structure(TableLayout(None, None, (unsupported,)), LOADED, "BQLOAD_")
+
+
+def test_index_statement_emits_expressions_verbatim_with_local_and_parallel():
+    parts = index_statement_parts(function_based_index(), 4)
+    assert parts == {
+        "kind": "",
+        "columns": 'CASE  WHEN "STATUS_NOTA"<>0 THEN "DATA_COMPETENCIA_MUNICIPIO" END , '
+        'CASE  WHEN "STATUS_NOTA"<>0 THEN "NOTA_NACIONAL" END ',
+        "options": "LOCAL PARALLEL 4",
+    }
+    statement = load_query(
+        QUERIES_ANCHOR,
+        "create_index",
+        schema="DFEN",
+        table="BQLOAD_MVT_NOTAS_NACIONAIS_DETALHES_A",
+        index="BQLOAD_IX_MVT_NN_CANC_COMP_NN_A",
+        **parts,
+    )
+    assert statement.startswith(
+        'CREATE  INDEX "DFEN"."BQLOAD_IX_MVT_NN_CANC_COMP_NN_A" ON "DFEN"."BQLOAD_MVT_NOTAS_NACIONAIS_DETALHES_A" '
+        '(CASE  WHEN "STATUS_NOTA"<>0 THEN "DATA_COMPETENCIA_MUNICIPIO" END , '
+        'CASE  WHEN "STATUS_NOTA"<>0 THEN "NOTA_NACIONAL" END )'
+    )
+    assert statement.rstrip().endswith("LOCAL PARALLEL 4")
+
+
+def test_function_based_index_description_shows_expressions():
+    assert function_based_index().description.startswith('LOCAL FUNCTION-BASED NORMAL (CASE  WHEN "STATUS_NOTA"<>0')
+
+
+@pytest.mark.parametrize(
+    ("column", "expected"),
+    [
+        (ora("CPF", "VARCHAR2", 14, "B"), "CHAR(56)"),
+        (ora("NOME", "VARCHAR2", 300, "C"), "CHAR(1200)"),
+        (ora("GRANDE", "VARCHAR2", 1500, "B"), "CHAR(4000)"),
+        (ora("MAXIMO", "VARCHAR2", 4000, "B"), "CHAR(4000)"),
+        (ora("FIXO", "CHAR", 1, "B"), "CHAR(4)"),
+        (ora("NACIONAL", "NVARCHAR2", 20, "C"), "CHAR(80)"),
+    ],
+)
+def test_text_loader_spec_is_sized_from_the_column_with_utf8_headroom(column, expected):
+    assert loader_spec(column, "STRING") == expected
+    assert loader_spec(column, "JSON") == expected
+
+
+def test_text_loader_spec_holds_a_max_length_multibyte_value_in_a_char_semantics_column():
+    column = ora("NOME", "VARCHAR2", 1200, "C")  # VARCHAR2(300 CHAR) num banco AL32UTF8: 1200 bytes
+    declared = int(loader_spec(column, "STRING").removeprefix("CHAR(").removesuffix(")"))
+    assert declared >= len(("😀" * 300).encode()) == 1200
+
+
+def test_date_loader_spec_is_native_without_sql_expression():
+    assert loader_spec(ora("DATA", "DATE", 7), "STRING") == 'DATE "YYYY-MM-DD\\"T\\"HH24:MI:SS"'
+    assert loader_spec(ora("_DATA", "DATE", 7), "STRING") == 'DATE "YYYY-MM-DD\\"T\\"HH24:MI:SS"'
+
+
+@pytest.mark.parametrize(("length", "chars"), [(16, 32), (8, 16), (2000, 4000)])
+def test_raw_hex_loader_spec_is_a_plain_char_field_sized_by_two_chars_per_byte(length, chars):
+    spec = loader_spec(ora("PESSOA", "RAW", length), "STRING", "hex")
+    assert spec == f"CHAR({chars})"
+
+
+def test_raw_hex_loader_spec_does_not_need_an_unquoted_name_and_base64_stays_the_default():
+    assert loader_spec(ora("_PESSOA", "RAW", 16), "STRING", "hex") == "CHAR(32)"
+    assert loader_spec(ora("PESSOA", "RAW", 16), "STRING", "base64") == loader_spec(ora("PESSOA", "RAW", 16), "STRING")
+
+
+def test_build_load_plan_propagates_raw_text_encoding_to_pessoa_columns_only():
+    hex_plan = build_load_plan(NN_DETALHES_BQ, NN_DETALHES_TEMPLATE, raw_text_encoding="hex")
+    specs = {loader.name: loader.spec for loader in hex_plan.fields}
+    assert [specs[name] for name in ("PESSOA_EMITENTE", "PESSOA_PRESTADOR", "PESSOA_TOMADOR")] == ["CHAR(32)"] * 3
+    assert specs["PESSOA_INTERMEDIARIO"] == "CHAR(32)"
+    assert specs["STATUS_NOTA"] == "CHAR(64)"
+    control = build_control_file("DFEN", "BQLOAD_X_A", hex_plan.fields)
+    assert "UTL_ENCODE" not in control
+    assert '  "PESSOA_TOMADOR" CHAR(32),' in control
+
+
+def test_count_rows_query_runs_parallel_with_the_requested_degree():
+    sql = load_query(QUERIES_ANCHOR, "count_rows", schema="DFEN", table="BQLOAD_X_A", degree=4)
+    assert sql == 'SELECT /*+ PARALLEL(4) */ COUNT(*)\nFROM "DFEN"."BQLOAD_X_A"\n'
+
+
+@pytest.mark.parametrize(("requested", "hinted"), [(4, 4), (1, 1), (0, 1), (-3, 1)])
+def test_count_rows_sends_the_parallel_hint_to_oracle(monkeypatch, requested, hinted):
+    from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils import oracle
+
+    executed = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql):
+            executed.append(sql)
+
+        def fetchone(self):
+            return (7,)
+
+    class Connection(Cursor):
+        def cursor(self):
+            return Cursor()
+
+    config = oracle.OracleConfig("DFEN", "p", "h", "1", "s", "DFEN")
+    monkeypatch.setattr(oracle, "connect", lambda _config: Connection())
+    assert oracle.count_rows(config, "BQLOAD_X_A", parallel_degree=requested) == 7
+    assert executed == [f'SELECT /*+ PARALLEL({hinted}) */ COUNT(*)\nFROM "DFEN"."BQLOAD_X_A"\n']
+
+
+class FakeBatch:
+    def __init__(self, log):
+        self.log = log
+
+    def __enter__(self):
+        self.log.append("batch-open")
+        return self
+
+    def __exit__(self, *exc):
+        self.log.append("batch-close")
+        return False
+
+
+class FakeStorageClient:
+    def __init__(self, log):
+        self.log = log
+
+    def batch(self, raise_exception=True):
+        assert raise_exception is True
+        return FakeBatch(self.log)
+
+    def bucket(self, name):
+        log = self.log
+
+        class Bucket:
+            def blob(self, blob_name):
+                return type("Blob", (), {"delete": staticmethod(lambda: log.append(blob_name))})()
+
+        return Bucket()
+
+
+def test_delete_blobs_removes_every_object_in_batches_of_at_most_100(monkeypatch):
+    log = []
+    monkeypatch.setattr(bigquery.storage, "Client", lambda project: FakeStorageClient(log))
+    names = [f"p/part-{n}.csv.gz" for n in range(250)]
+    bigquery.delete_blobs("proj", "bucket", names)
+    batches, current = [], None
+    for item in log:
+        if item == "batch-open":
+            current = []
+        elif item == "batch-close":
+            batches.append(current)
+        else:
+            current.append(item)
+    assert [len(batch) for batch in batches] == [100, 100, 50]
+    assert [name for batch in batches for name in batch] == names
+
+
+def test_delete_blobs_with_no_objects_makes_no_request(monkeypatch):
+    log = []
+    monkeypatch.setattr(bigquery.storage, "Client", lambda project: FakeStorageClient(log))
+    bigquery.delete_blobs("proj", "bucket", [])
+    assert log == []
+
+
+HOMTESTE = slots.OracleTarget(
+    "/db-oracle-nota-fiscal",
+    "dfen_teste",
+    ("NFSE_SIGA_TESTE", "NFSE_USER_TESTE", "nfse_teste"),
+    (
+        ("RL_NFSE_TESTE", "SELECT"),
+        ("RL_NFSE_SIGA_TESTE", "SELECT"),
+        ("RL_NFSE_OWNER_DRL", "SELECT"),
+        ("NFSE_TESTE", "select, alter, delete"),
+    ),
+)
+
+
+def homteste_config():
+    return replace(slots_config(), schema="DFEN_TESTE")
+
+
+def test_the_target_normalizes_names_and_privileges_and_defaults_to_the_homologation_consumers():
+    assert HOMTESTE.schema == "DFEN_TESTE"
+    assert HOMTESTE.synonym_owners == ("NFSE_SIGA_TESTE", "NFSE_USER_TESTE", "NFSE_TESTE")
+    assert HOMTESTE.grants[-1] == ("NFSE_TESTE", "SELECT, ALTER, DELETE")
+    default = slots.OracleTarget("/db-oracle-nota-fiscal")
+    assert (default.schema, default.synonym_owners, default.grants) == (
+        None,
+        slots.CONSUMER_SYNONYM_OWNERS,
+        CONSUMER_GRANTS,
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"grants": (("RL_NFSE_TESTE", "DROP"),)}, "Privilégios inválidos"),
+        ({"grants": (("RL_NFSE_TESTE", " , "),)}, "Privilégios inválidos"),
+        ({"grants": (("RL NFSE", "SELECT"),)}, "Identificador inválido"),
+        ({"synonym_owners": ('NFSE_SIGA"."X',)}, "Identificador inválido"),
+        ({"schema": "DFEN; DROP"}, "Identificador inválido"),
+    ],
+)
+def test_the_target_refuses_names_and_privileges_that_would_change_the_statements(changes, message):
+    with pytest.raises(ValueError, match=message):
+        slots.OracleTarget("/db-oracle-nota-fiscal", **changes)
+
+
+def test_the_target_schema_replaces_only_the_schema_of_the_secret(monkeypatch):
+    monkeypatch.setattr(tasks_module.oracle, "read_oracle_config", lambda _path: slots_config())
+    assert tasks_module.target_config(HOMTESTE) == homteste_config()
+    assert tasks_module.target_config(slots.OracleTarget("/db-oracle-nota-fiscal")) == slots_config()
+
+
+def test_the_homteste_ignores_the_synonyms_of_the_homologation_in_the_same_database():
+    # Given the synonyms of the homologation, on DFEN and its consumers
+    homologation = [syn("DFEN", "BQLOAD_X_A"), syn("NFSE_SIGA", "BQLOAD_X_A"), syn("NFSE_OWNER", "BQLOAD_X_A")]
+    # When the homteste chooses its slots, Then it sees none of them: first load, into A, nothing refused
+    plan = choose_slots("BQLOAD_X", "DFEN_TESTE", homologation, HOMTESTE.synonym_owners)
+    assert plan == SlotPlan("BQLOAD_X", None, "BQLOAD_X_A")
+
+
+def test_the_homteste_swap_repoints_only_its_own_consumers(monkeypatch):
+    cursor = fake_database(monkeypatch, objects={"BQLOAD_X": ["SYNONYM"]}, comments={"BQLOAD_X_B": MARKED})
+    slots.swap_synonyms(homteste_config(), SlotPlan("BQLOAD_X", "BQLOAD_X_A", "BQLOAD_X_B"), HOMTESTE.synonym_owners)
+    assert cursor.ddl == [
+        f'CREATE OR REPLACE SYNONYM "{owner}"."BQLOAD_X" FOR "DFEN_TESTE"."BQLOAD_X_B"'
+        for owner in ("NFSE_SIGA_TESTE", "NFSE_USER_TESTE", "NFSE_TESTE", "DFEN_TESTE")
+    ]
+
+
+def test_the_homteste_grants_go_only_to_its_own_roles(monkeypatch):
+    cursor = fake_database(monkeypatch, objects={}, comments={"BQLOAD_X_B": MARKED})
+    slots.grant_access(homteste_config(), "BQLOAD_X_B", HOMTESTE.grants)
+    assert cursor.ddl == [
+        'GRANT SELECT ON "DFEN_TESTE"."BQLOAD_X_B" TO "RL_NFSE_TESTE"',
+        'GRANT SELECT ON "DFEN_TESTE"."BQLOAD_X_B" TO "RL_NFSE_SIGA_TESTE"',
+        'GRANT SELECT ON "DFEN_TESTE"."BQLOAD_X_B" TO "RL_NFSE_OWNER_DRL"',
+        'GRANT SELECT, ALTER, DELETE ON "DFEN_TESTE"."BQLOAD_X_B" TO "NFSE_TESTE"',
+    ]

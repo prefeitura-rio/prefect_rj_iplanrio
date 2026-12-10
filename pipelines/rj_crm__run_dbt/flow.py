@@ -115,6 +115,7 @@ def execute_dbt(
     exclude: str = "",
     state: str = "",
     flag: str = "",
+    dbt_vars: str = "",
 ):
     """
     Executes a dbt command using PrefectDbtRunner from prefect-dbt.
@@ -126,6 +127,9 @@ def execute_dbt(
         exclude (str): DBT exclude argument for filtering models
         state (str): DBT state argument for incremental processing
         flag (str): Additional DBT flags
+        dbt_vars (str): Value of dbt's --vars, as YAML, e.g. "{passe: quente}". It is
+            passed as its own argument: written inside `select`, dbt reads "--vars" as a
+            selector and ignores the variable
 
     Returns:
         PrefectDbtResult: Result of the DBT command execution
@@ -149,6 +153,8 @@ def execute_dbt(
             command_args.extend(["--state", state])
         if flag:
             command_args.extend([flag])
+        if dbt_vars:
+            command_args.extend(["--vars", dbt_vars])
 
     log(f"Executing dbt command: {' '.join(command_args)}", level="info")
 
@@ -275,6 +281,8 @@ def create_dbt_report(
             param_report.append(f"- Exclude: `{parameters.get('exclude')}`")
         if parameters.get("flag"):
             param_report.append(f"- Flag: `{parameters.get('flag')}`")
+        if parameters.get("dbt_vars"):
+            param_report.append(f"- Vars: `{parameters.get('dbt_vars')}`")
 
         param_report.append(
             f"- GitHub Repo: `{parameters.get('github_repo').rsplit('/', 1)[-1].removesuffix('.git')}`"
@@ -531,11 +539,12 @@ def rj_crm__run_dbt(
     select: str = "",
     exclude: str = "",
     flag: str = "",
+    dbt_vars: str = "",
     github_repo: str = None,
     bigquery_project: str = "rj-crm",
     target: str = "dev",
     # GCP parameters
-    gcs_buckets: GcsBucket = None,
+    gcs_buckets: Optional[GcsBucket] = None,
 ) -> None:
     """
     Main DBT Transform Flow migrated from Prefect 1.4 to 3.0
@@ -546,6 +555,7 @@ def rj_crm__run_dbt(
         select (str): DBT select argument
         exclude (str): DBT exclude argument
         flag (str): Additional DBT flags
+        dbt_vars (str): dbt --vars, as YAML, e.g. "{passe: quente}"
         github_repo (str): GitHub repository URL
         bigquery_project (str): BigQuery project name
         target (str): DBT target environment
@@ -585,6 +595,7 @@ def rj_crm__run_dbt(
         select=select,
         exclude=exclude,
         flag=flag,
+        dbt_vars=dbt_vars,
         # state=download_dbt_artifacts_task,
     )
 

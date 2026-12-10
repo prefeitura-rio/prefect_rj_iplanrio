@@ -4,11 +4,15 @@ import time
 
 from prefect import task
 from prefect.cache_policies import NO_CACHE
-from prefect.runtime import deployment, flow_run
+from prefect.runtime import deployment, flow_run, task_run
 from prefect.settings import PREFECT_UI_URL
 
 from iplanrio.pipelines_utils.logging import log
-from pipelines.rj_smfp__nota_carioca_oracle_to_bq.constants import GCS_PREFIX
+from pipelines.rj_smfp__nota_carioca_oracle_to_bq.constants import (
+    GCS_PREFIX,
+    LAUNCH_RETRIES,
+    LAUNCH_RETRY_DELAYS_SECONDS,
+)
 from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils import (
     chunks,
     extract,
@@ -22,8 +26,10 @@ from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils import (
 )
 from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.checksum import format_checksums
 from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.gcs import blob_prefix
+from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.notify import active_parent
 from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.progress import format_duration, format_size
 from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.supervise import Supervision, supervise
+from pipelines.rj_smfp__nota_carioca_oracle_to_bq.utils.table_progress import ProgressStore, active_reporter
 
 POLL_SECONDS = 30.0
 
@@ -45,9 +51,9 @@ def ensure_exclusive_task() -> None:
 
 
 @task(cache_policy=NO_CACHE)
-def drop_leftover_chunk_tasks_task(infisical_secret_path: str) -> None:
-    """Apaga as tarefas ``DBMS_PARALLEL_EXECUTE`` deixadas por execuções interrompidas (pods mortos)."""
-    dropped = chunks.drop_leftover_chunk_tasks(oracle.read_oracle_config(infisical_secret_path))
+def drop_leftover_chunk_tasks_task(infisical_secret_path: str, prefix: str = chunks.TASK_PREFIX) -> None:
+    """Apaga as tarefas ``DBMS_PARALLEL_EXECUTE`` deixadas por execuções interrompidas (pods mortos) no ambiente."""
+    dropped = chunks.drop_leftover_chunk_tasks(oracle.read_oracle_config(infisical_secret_path), prefix)
     log(f"{len(dropped)} tarefas de chunking deixadas por execuções anteriores apagadas: {dropped}")
 
 
@@ -127,7 +133,8 @@ def extract_table_task(  # noqa: PLR0913
         run_id=run_id,
         options=options,
     )
-    result = extract.extract_table(request, report=log)
+    # O repórter da tabela (do filho ou do pai sequencial) vem do ponteiro de módulo; sem ele, não faz nada.
+    result = extract.extract_table(request, report=log, on_progress=active_reporter(table_plan.table_id).extraction)
     log(
         f"{result.table}: extração concluída em {format_duration(result.seconds)}: {result.rows:,} linhas, "
         f"{format_size(result.bytes_written)} em {result.files} arquivos enviados ({result.chunks} faixas); "
@@ -188,18 +195,27 @@ def stamp_validated_task(  # noqa: PLR0913
     log(f"{table_plan.table_id}: tabela temporária marcada como validada (execução {run_id}, SCN {snapshot.scn})")
 
 
-@task(cache_policy=NO_CACHE)
+@task(cache_policy=NO_CACHE, retries=LAUNCH_RETRIES, retry_delay_seconds=list(LAUNCH_RETRY_DELAYS_SECONDS))
 def launch_children_task(
     table_ids: list[str], snapshot: oracle.Snapshot, passthrough: dict[str, object]
 ) -> dict[str, str]:
-    """Lança um flow run filho por tabela neste mesmo deployment, em paralelo, cada um no seu pod."""
+    """Lança um flow run filho por tabela neste mesmo deployment, em paralelo, cada um no seu pod.
+
+    Repete se a API do Prefect falhar: a chave de idempotência de cada filho faz a nova tentativa reaproveitar os já
+    criados, e só a última tentativa que falha os cancela.
+    """
     if deployment.name is None or flow_run.flow_name is None:
         raise parallel.ParallelRunError("parallel_tables exige execução por um deployment; use parallel_tables=False.")
     run_id = str(flow_run.id)
     parameters = {
         table_id: parallel.build_child_parameters(table_id, snapshot, run_id, passthrough) for table_id in table_ids
     }
-    children = runs.launch_children(f"{flow_run.flow_name}/{deployment.name}", parameters)
+    request = runs.ChildLaunch(
+        f"{flow_run.flow_name}/{deployment.name}", parallel.launch_key(run_id, snapshot), parameters
+    )
+    children = runs.launch_children(
+        request, parallel.is_final_attempt(task_run.run_count, LAUNCH_RETRIES), lambda message: log(message, "warning")
+    )
     ui_url = PREFECT_UI_URL.value()
     for table_id, child_id in children.items():
         link = f" {ui_url}/runs/flow-run/{child_id}" if ui_url else ""
@@ -210,8 +226,16 @@ def launch_children_task(
 @task(cache_policy=NO_CACHE)
 def wait_children_task(children: dict[str, str]) -> None:
     """Acompanha os filhos a cada 30 s; se algum falhar, cancela os irmãos e falha sem publicar."""
+    notifier = active_parent()
     supervise(
-        children, Supervision(read=runs.read_runs, cancel=runs.cancel_runs, report=log, poll_seconds=POLL_SECONDS)
+        children,
+        Supervision(
+            read=runs.read_runs,
+            cancel=runs.cancel_runs,
+            report=log,
+            on_poll=notifier.observe if notifier is not None else None,
+            poll_seconds=POLL_SECONDS,
+        ),
     )
 
 
@@ -229,10 +253,24 @@ def publish_tables_task(
 
 @task(cache_policy=NO_CACHE)
 def cleanup_task(  # noqa: PLR0913
-    project: str, dataset_id: str, bucket: str, plans: list[plan.TablePlan], run_id: str, drop_temp: bool = True
+    project: str,
+    dataset_id: str,
+    bucket: str,
+    plans: list[plan.TablePlan],
+    run_id: str,
+    drop_temp: bool = True,
+    drop_progress: bool = True,
 ) -> None:
-    """Apaga os arquivos do GCS de ``run_id`` e, com ``drop_temp``, as tabelas temporárias; com sucesso ou falha."""
+    """Apaga os arquivos do GCS de ``run_id`` e, com ``drop_temp``, as tabelas temporárias; com sucesso ou falha.
+
+    Com ``drop_progress`` apaga também os JSONs de progresso do Discord (``oracle_to_bq_progress/<run_id>/``), mesmo
+    que a limpeza do resto falhe. Só o pai os apaga: o filho passa ``False``, porque o pai ainda precisa lê-los.
+    """
     prefixes = [blob_prefix(GCS_PREFIX, table_plan.table_id, run_id) for table_plan in plans]
-    load.cleanup(load.Destination(project, dataset_id, bucket), plans, prefixes, drop_temp)
+    try:
+        load.cleanup(load.Destination(project, dataset_id, bucket), plans, prefixes, drop_temp)
+    finally:
+        if drop_progress:
+            ProgressStore(project, bucket, run_id).delete()
     names = [table_plan.table_id for table_plan in plans]
     log(f"Arquivos do GCS apagados{' e tabelas temporárias' if drop_temp else ''} ({names})")
