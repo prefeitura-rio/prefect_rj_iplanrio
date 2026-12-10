@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 from datetime import datetime
 from math import ceil
@@ -22,11 +23,11 @@ from iplanrio.pipelines_utils.env import getenv_or_action
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 from prefect import task  # pylint: disable=E0611, E0401
 from prefect.exceptions import PrefectException  # pylint: disable=E0611, E0401
-from prefect.runtime import flow_run as prefect_flow_run
 from prefect_rj_iplanrio.sql import load_query
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 from pytz import timezone
 
-from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR  # pylint: disable=E0611, E0401
+from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR, TemplateConstants  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.discord import send_discord_notification  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.enrichers import DF_ENRICHERS, get_df_enricher  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.processors import get_query_processor  # pylint: disable=E0611, E0401
@@ -814,6 +815,86 @@ def format_query(raw_query: str, replacements: dict, query_processor_name: str =
     return raw_query.format_map(replacements)
 
 
+def replace_query_tables(query: Optional[str], table_replacements: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """
+    Troca nomes de tabela na query antes de executá-la (só projeto.dataset.tabela; o
+    resto da query fica igual). Casa o nome exato da tabela: "...pessoa_fisica" não
+    casa dentro de "...pessoa_fisica_hash".
+
+    Args:
+        query: SQL da query. None ou vazio é devolvido sem alteração.
+        table_replacements: Mapa {tabela_origem: tabela_destino}. Por padrão usa
+            TemplateConstants.QUERY_TABLE_REPLACEMENTS.
+
+    Returns:
+        A query com as tabelas trocadas.
+    """
+    if not query:
+        return query
+    if table_replacements is None:
+        table_replacements = TemplateConstants.QUERY_TABLE_REPLACEMENTS.value
+
+    for origem, destino in table_replacements.items():
+        padrao = re.compile(re.escape(origem) + r"(?![A-Za-z0-9_])")
+        query, ocorrencias = padrao.subn(destino, query)
+        if ocorrencias:
+            log(f"replace_query_tables: {origem} -> {destino} ({ocorrencias} ocorrência(s)).")
+    return query
+
+
+# <prefixo>telefone.principal|alternativo.completo_validado, com prefixo = alias opcional (ex.: "pf.")
+_COLUNA_COMPLETO_VALIDADO = re.compile(
+    r"(?<![A-Za-z0-9_.`])(?P<prefixo>(?:[A-Za-z_][A-Za-z0-9_]*\.)*)telefone\.(?P<tipo>principal|alternativo)\.completo_validado(?![A-Za-z0-9_])"
+)
+# UNNEST(<...>telefone.alternativo) [AS] <alias>: o alias aponta para cada telefone alternativo
+_UNNEST_ALTERNATIVO = re.compile(
+    r"UNNEST\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*telefone\.alternativo\s*\)\s*(?:AS\s+)?(?P<alias>[A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+
+
+def replace_query_columns(query: Optional[str], phone_expression: Optional[str] = None) -> Optional[str]:
+    """
+    Troca as colunas de telefone completo_validado (que só existem na pessoa_fisica_hash)
+    pela expressão que monta o telefone a partir de ddi, ddd e valor. Roda depois de
+    replace_query_tables, que já trocou a tabela pela pessoa_fisica do rj-rmi.
+
+    Casos trocados (prefixo = alias opcional, ex.: "pf."):
+        <prefixo>telefone.principal.completo_validado   -> expressão com <prefixo>telefone.principal.
+        <prefixo>telefone.alternativo.completo_validado -> expressão com <prefixo>telefone.alternativo.
+        <alias>.completo_validado, com <alias> vindo de UNNEST(<...>telefone.alternativo) AS <alias>
+                                                        -> expressão com <alias>.
+    telefone.alternativo é um ARRAY: na prática a coluna do alternativo aparece pelo alias do
+    UNNEST. A lógica de qual telefone usar (principal, alternativo) fica na query.
+
+    Args:
+        query: SQL da query. None ou vazio é devolvido sem alteração.
+        phone_expression: Modelo da expressão, com {campo} no lugar do caminho do telefone.
+            Por padrão usa TemplateConstants.QUERY_PHONE_EXPRESSION.
+
+    Returns:
+        A query com as colunas trocadas.
+    """
+    if not query:
+        return query
+    if phone_expression is None:
+        phone_expression = TemplateConstants.QUERY_PHONE_EXPRESSION.value
+
+    def _troca(match: re.Match) -> str:
+        return phone_expression.format(campo=f"{match.group('prefixo')}telefone.{match.group('tipo')}.")
+
+    query, ocorrencias = _COLUNA_COMPLETO_VALIDADO.subn(_troca, query)
+
+    for alias in dict.fromkeys(m.group("alias") for m in _UNNEST_ALTERNATIVO.finditer(query)):
+        padrao_alias = re.compile(rf"(?<![A-Za-z0-9_.`]){re.escape(alias)}\.completo_validado(?![A-Za-z0-9_])")
+        query, n = padrao_alias.subn(phone_expression.format(campo=f"{alias}."), query)
+        ocorrencias += n
+
+    if ocorrencias:
+        log(f"replace_query_columns: completo_validado -> VALIDATE_AND_FORMAT_PHONE ({ocorrencias} ocorrência(s)).")
+    return query
+
+
 @task
 def check_flow_status(
     flow_environment: str,
@@ -843,7 +924,7 @@ def check_flow_status(
 
     query = load_query(
         QUERIES_ANCHOR,
-        "check_flow_status",
+        "controle/check_flow_status",
         campaign_name=campaign_name,
         flow_environment=flow_environment,
     )
@@ -872,7 +953,7 @@ def check_flow_status(
     Prefect flow run desativado em https://docs.google.com/spreadsheets/d/1O-noD696ZjIr9X_Vl4ZKyFDyg0q9KHe9jacExdAp4ck/!
     📋 **Campanha:** {row.get("nome_campanha")} (`{row.get("nome_hsm")}`)
     💻 **Ambiente:** {flow_environment}
-    🔗 **Link:** {prefect_flow_run.ui_url or "URL indisponível"}
+    🔗 **Link:** {flow_run_url() or "URL indisponível"}
 
     Desligue o scheduler no prefect ou mude o status para ativo para reativar o fluxo.
     """
@@ -900,7 +981,7 @@ def check_flow_status(
     📋 **Campanha:** {row.get("nome_campanha")} (`{row.get("nome_hsm")}`)
     💻 **Ambiente:** {flow_environment}
     📆 **Data limite do disparo:** {expiration_date}
-    🔗 **Link:** {prefect_flow_run.ui_url or "URL indisponível"}
+    🔗 **Link:** {flow_run_url() or "URL indisponível"}
 
     Desligue o scheduler no prefect ou altere a data limite.
     """
@@ -1139,7 +1220,7 @@ def monitor_dispatch_status(
 🚨 **Nenhum webhook de sucesso recebido!**
 📋 **Campanha:** {campaign_name}
 ⏱️ **Prazo monitorado:** {max_wait_minutes} minutos após o envio via SFTP.
-🔗 **Link:** {prefect_flow_run.ui_url or "URL indisponível"}
+🔗 **Link:** {flow_run_url() or "URL indisponível"}
 """
         if webhook_url:
             send_discord_notification(webhook_url, message)
