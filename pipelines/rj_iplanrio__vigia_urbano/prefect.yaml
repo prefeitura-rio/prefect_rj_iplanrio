@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--vigia_urbano--staging
+    tags:
+      - environment:staging
+      - severity:critical
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__vigia_urbano/flow.py:rj_iplanrio__vigia_urbano
     work_pool:
@@ -38,6 +42,10 @@ deployments:
 
 
   - name: rj-iplanrio--vigia_urbano--prod
+    tags:
+      - environment:prod
+      - severity:critical
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__vigia_urbano/flow.py:rj_iplanrio__vigia_urbano
     work_pool:
