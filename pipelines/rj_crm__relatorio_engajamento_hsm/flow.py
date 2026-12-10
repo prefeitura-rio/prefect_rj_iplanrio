@@ -84,6 +84,11 @@ Cada solicitação é processada isolada: erro numa não impede as outras. Erro 
 (Catálogo ausente/não validado) só vai pro status. Erro inesperado (LLM/Drive/BQ fora
 do ar, bug) vai pro status com o id do run E faz o flow terminar como Failed, depois de
 processar todas — pra disparar o alerta de falha.
+LLM indisponível é erro inesperado: BF_KEY desativada no Bifrost ("virtual key is inactive",
+KeyInativaError) para na primeira recusa, sem repetir por conversa nem por lote, e nenhuma
+conversa classificada (Bifrost fora do ar) também derruba a solicitação — o relatório não é
+publicado e o status não vira "concluido". Falha de só parte das conversas segue gerando o
+relatório, com as falhas listadas nele.
 """
 
 from __future__ import annotations
