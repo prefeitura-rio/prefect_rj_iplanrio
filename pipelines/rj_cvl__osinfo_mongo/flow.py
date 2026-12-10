@@ -4,7 +4,6 @@ Downloads and reconstructs PDFs from OSINFO MongoDB, partitioned by mes_envio,
 into GCS bucket rj-agent-cgm-triagem-nf/staging/brutos_osinfo_mongo/.
 """
 
-
 from iplanrio.pipelines_templates.dump_db.tasks import (
     get_database_username_and_password_from_secret_task,
 )
@@ -48,7 +47,7 @@ def rj_cvl__osinfo_mongo(
     gcs_bucket_name: str = "rj-agent-cgm-triagem-nf",
     gcs_base_path: str = "staging/brutos_osinfo_mongo",
     files_id_batch_size: int = 100,
-    batch_workers: int = 6,
+    batch_workers: int = 4,
     upload_max_workers: int = 20,
     check_indexes_only: bool = False,
     bq_files_limit: int | None = 10000,
