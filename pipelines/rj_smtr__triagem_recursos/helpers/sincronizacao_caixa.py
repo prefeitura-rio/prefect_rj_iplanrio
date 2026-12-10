@@ -33,9 +33,11 @@ from pipelines.rj_smtr__triagem_recursos.constants import (
 )
 from pipelines.rj_smtr__triagem_recursos.helpers.db_repository import (
     AtualizacaoAssinaturaEspelho,
+    AtualizacaoAtribuicaoEspelho,
     ItemNaCaixaEspelho,
     ItemPendenteAssinatura,
     atualizar_assinaturas_espelho,
+    atualizar_atribuicoes_espelho,
     listar_na_caixa_espelho,
     listar_pendentes_assinatura_espelho,
     marcar_saidas_caixa_espelho,
@@ -103,6 +105,7 @@ class ResultadoSincronizacaoCaixa:
     ainda_na_caixa: int = 0
     saidas_detectadas: int = 0
     saidas_gravadas: int = 0
+    atribuicoes_gravadas: int = 0
     erros_saida: int = 0
     # Série do passivo
     resumo_gravado: bool = False
@@ -143,6 +146,7 @@ class ResultadoSincronizacaoCaixa:
             "ainda_na_caixa": self.ainda_na_caixa,
             "saidas_detectadas": self.saidas_detectadas,
             "saidas_gravadas": self.saidas_gravadas,
+            "atribuicoes_gravadas": self.atribuicoes_gravadas,
             "erros_saida": self.erros_saida,
             "resumo_gravado": self.resumo_gravado,
             "erros_resumo": self.erros_resumo,
@@ -421,31 +425,49 @@ def _sincronizar_saidas(  # noqa: PLR0912, PLR0913, PLR0915
 
     saidas_confirmadas: list[str] = []
 
-    def _conferir_um_proc(item: ItemNaCaixaEspelho) -> tuple[str, bool | None, str | None]:
+    atribuicoes: list[AtualizacaoAtribuicaoEspelho] = []
+
+    def _conferir_um_proc(item: ItemNaCaixaEspelho) -> tuple[str, bool | None, str | None, Any]:
         try:
             proc = cliente_sei.consultar_procedimento_soap(
                 item.numero_processo_sei,
                 id_procedimento=item.id_procedimento_sei or None,
             )
-            return item.processo_id, bool(proc.aberto_na_unidade), None
+            aberto_na_unidade = bool(proc.aberto_na_unidade)
+            atrib = None
+            # A atribuição vem de graça na mesma consulta; só vale com o processo ainda na caixa e um atribuído informado.
+            if aberto_na_unidade and (getattr(proc, "atribuido_id", None) or getattr(proc, "atribuido_sigla", None)):
+                atrib = AtualizacaoAtribuicaoEspelho(
+                    processo_id=item.processo_id,
+                    responsavel_id=getattr(proc, "atribuido_id", None),
+                    responsavel_login=getattr(proc, "atribuido_sigla", None),
+                    responsavel_nome=getattr(proc, "atribuido_nome", None),
+                    observado_em=agora_fn(),
+                )
+            return item.processo_id, aberto_na_unidade, None, atrib
         except Exception as exc:
-            return item.processo_id, None, type(exc).__name__
+            return item.processo_id, None, type(exc).__name__, None
 
     max_workers = max(1, min(int(config.max_workers_soap), len(candidatos)))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = [pool.submit(_conferir_um_proc, item) for item in candidatos]
         for fut in as_completed(futuros):
-            processo_id, aberto, erro_tipo = fut.result()
+            processo_id, aberto, erro_tipo, atrib = fut.result()
             if erro_tipo is not None or aberto is None:
                 resultado.erros_saida += 1
                 erros_counter[f"soap_proc:{erro_tipo or 'Desconhecido'}"] += 1
                 continue
             resultado.saidas_conferidas += 1
+            if atrib is not None:
+                atribuicoes.append(atrib)
             if aberto:
                 resultado.ainda_na_caixa += 1
             else:
                 resultado.saidas_detectadas += 1
                 saidas_confirmadas.append(processo_id)
+
+    if atribuicoes and not config.dry_run:
+        resultado.atribuicoes_gravadas = atualizar_atribuicoes_espelho(db_url, atribuicoes)
 
     if saidas_confirmadas and not config.dry_run:
         resultado.saidas_gravadas = marcar_saidas_caixa_espelho(

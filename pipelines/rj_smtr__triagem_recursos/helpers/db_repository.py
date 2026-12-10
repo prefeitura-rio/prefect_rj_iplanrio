@@ -2512,3 +2512,55 @@ def registrar_resumo_caixa(
     finally:
         if conexao_propria:
             active_conn.close()
+
+
+@dataclass(frozen=True)
+class AtualizacaoAtribuicaoEspelho:
+    """Atribuição atual de um processo ainda na caixa, lida do SEI (``consultarProcedimento``)."""
+
+    processo_id: str
+    responsavel_id: str | None
+    responsavel_login: str | None
+    responsavel_nome: str | None
+    observado_em: datetime
+
+
+def atualizar_atribuicoes_espelho(
+    db_url: str,
+    atualizacoes: list[AtualizacaoAtribuicaoEspelho],
+    *,
+    conn: Any | None = None,
+) -> int:
+    """Grava a atribuição atual só onde mudou e o processo ainda está na caixa; devolve quantas linhas mudaram.
+
+    Nunca apaga o responsável: itens sem ``responsavel_id`` e sem ``responsavel_login`` são ignorados.
+    """
+    itens = [a for a in atualizacoes if a.processo_id and (a.responsavel_id or a.responsavel_login)]
+    if not itens:
+        return 0
+    query = load_query(
+        str(PIPELINE_DIR / "flow.py"),
+        "atualizar_atribuicao_espelho",
+        tabela_caixa_espelho=TABELA_CAIXA_ESPELHO,
+    )
+    conexao_propria = conn is None
+    active_conn = psycopg2.connect(db_url) if conexao_propria else conn
+    gravadas = 0
+    try:
+        with active_conn.cursor() as cursor:
+            for a in itens:
+                login = (a.responsavel_login or "").strip().lower() or None
+                rid = (a.responsavel_id or "").strip() or None
+                obs = a.observado_em if a.observado_em.tzinfo else a.observado_em.replace(tzinfo=timezone.utc)
+                cursor.execute(query, (rid, login, a.responsavel_nome, obs, a.processo_id, rid, login))
+                if cursor.fetchone() is not None:
+                    gravadas += 1
+        active_conn.commit()
+        return gravadas
+    except Exception:
+        active_conn.rollback()
+        raise
+    finally:
+        if conexao_propria:
+            active_conn.close()
+
