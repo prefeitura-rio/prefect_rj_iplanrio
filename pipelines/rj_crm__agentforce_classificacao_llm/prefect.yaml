@@ -49,7 +49,11 @@ deployments:
   # staging só pra alimentar uma tabela que ninguém lê não testa nada de verdade.
   # -----------------------------------------------------------------------
   - name: rj-crm--agentforce-classificacao-llm--staging
-    tags: [staging]
+    tags:
+      - environment:staging
+      - staging
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_crm__agentforce_classificacao_llm/flow.py:rj_crm__agentforce_classificacao_llm
     work_pool:
@@ -65,7 +69,11 @@ deployments:
   # Deployment de produção — cron de hora em hora (America/Sao_Paulo)
   # -----------------------------------------------------------------------
   - name: rj-crm--agentforce-classificacao-llm--prod
-    tags: [prod]
+    tags:
+      - environment:prod
+      - prod
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_crm__agentforce_classificacao_llm/flow.py:rj_crm__agentforce_classificacao_llm
     # Uma execução por vez: a classificação horária e o recalcula_taxonomia usam a mesma

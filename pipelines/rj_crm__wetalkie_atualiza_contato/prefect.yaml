@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-crm--wetalkie-atualiza-contato--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__wetalkie_atualiza_contato/flow.py:rj_crm__wetalkie_atualiza_contato
 #     work_pool:
@@ -44,6 +48,10 @@ deployments: []
 #       materialize_after_dump: false
 #       infisical_secret_path: /wetalkie
 #   - name: rj-crm--wetalkie-atualiza-contato--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_crm__wetalkie_atualiza_contato/flow.py:rj_crm__wetalkie_atualiza_contato
 #     work_pool:

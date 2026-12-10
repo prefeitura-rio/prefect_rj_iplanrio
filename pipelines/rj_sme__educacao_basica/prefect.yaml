@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-sme--educacao_basica--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_sme__educacao_basica/flow.py:rj_sme__educacao_basica
     work_pool:
@@ -37,6 +41,10 @@ deployments:
         image_pull_policy: Always
 
   - name: rj-sme--educacao_basica--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_sme__educacao_basica/flow.py:rj_sme__educacao_basica
     work_pool:
