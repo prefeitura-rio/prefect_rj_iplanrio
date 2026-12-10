@@ -2,48 +2,46 @@ WITH segmentacao_original AS (
     SELECT
         lpad(cast(cpf as string) , 11, '0') as cpf,
         nome,
-        nome_maternidade_agendada AS maternidade,
-        data_hora_agendamento_visita_maternidade,
-
+        nome_maternidade_alta AS maternidade,
+        data_alta_internacao,
+        telefones_gestante,
+    FROM `rj-sms.projeto_whatsapp.alta_maternidade`
+    WHERE cpf is not null
+        and cpf != '00000000000'
+    AND DATE(data_alta_internacao) between
+            DATE_SUB(CURRENT_DATE('America/Sao_Paulo'), INTERVAL 2 DAY) and CURRENT_DATE('America/Sao_Paulo')
+            and nome_maternidade_alta in ('HOSPITAL MATERNIDADE HERCULANO PINHEIRO', 'HOSPITAL MATERNIDADE MARIA AMELIA B DE HOLLANDA')
+    ),
+    telefones as (
+    select
+        lpad(cast(cpf as string) , 11, '0') as cpf,
+        nome,
+        MAX(maternidade) as maternidade,
+        MAX(data_alta_internacao) as data_alta_internacao,
         MAX(IF(telefone.prioridade = '1', telefone.telefone_valido_whatsapp, NULL)) AS celular_disparo_1,
         MAX(IF(telefone.prioridade = '2', telefone.telefone_valido_whatsapp, NULL)) AS celular_disparo_2,
         MAX(IF(telefone.prioridade = '3', telefone.telefone_valido_whatsapp, NULL)) AS celular_disparo_3
-
-    FROM `rj-sms.projeto_whatsapp.siscegonha_agendamento_maternidade`,
-    -- FROM `rj-crm-registry-dev.brutos_sms.siscegonha_agendamento_maternidade_teste`,
+    FROM segmentacao_original,
     UNNEST(telefones_gestante) AS telefone
-
-    WHERE cpf is not null
-        and cpf != '00000000000'
-        AND time(data_hora_agendamento_visita_maternidade) != '00:00:00'
-        AND DATE(data_hora_criacao_agendamento) =
-            DATE_SUB(CURRENT_DATE('America/Sao_Paulo'), INTERVAL 1 DAY)
-            and nome_maternidade_agendada in ('HOSPITAL MATERNIDADE HERCULANO PINHEIRO', 'HOSPITAL MATERNIDADE MARIA AMELIA B DE HOLLANDA')
-    GROUP BY
-        cpf,
-        nome,
-        maternidade,
-        data_hora_agendamento_visita_maternidade
+    group by cpf, nome
     ),
     dados_rmi as (
     -- os dados do rmi serão usados apenas caso a puérpera não tenha nenhum telefone atribuido
             SELECT
                 cpf,
                 `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(CONCAT(ifnull(telefone.principal.ddi, '55'), telefone.principal.ddd, telefone.principal.valor)) AS celular_disparo_rmi,
-            FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` AS rmi
+            FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica` AS rmi
             WHERE menor_idade is False
             and obito.indicador is False
             and telefone.principal.estrategia_envio in ('ENVIAR', 'TESTAR')
-            ),
-    enriquece_rmi as 
-    (
-    select
-    segmentacao_original.*,
-    dados_rmi.celular_disparo_rmi
-    from segmentacao_original
-    left join dados_rmi using(cpf)
     ),
-
+    enriquece_rmi as (
+        select
+            telefones.*,
+            dados_rmi.celular_disparo_rmi
+            from telefones
+        left join dados_rmi using(cpf)
+    ),
     status_final_telefone AS (
     -- verifica se telefones já tiveram falha, passo necessário já que o telefone principal não vem do RMI. Caso contrário, seria só necessário filtrar pela estratégia de envio
     -- qualquer falha conta (não só o código 131026 de "número sem WhatsApp")
@@ -91,13 +89,13 @@ WITH segmentacao_original AS (
     filtra_disparados as (
     -- verifica se esse cpf já recebeu essa mesma mensagem (nome_hsm_placeholder) nos últimos x dias,
     -- tanto via status_disparo quanto via wetalkie (histórico legado pré-migração;
-    -- templateId 573 = HSM de confirmação de agendamento da puérpera)
+    -- templateId 610 = HSM D0 explica pesquisa)
         select filtra_falhas.*
         FROM filtra_falhas
         left join `rj-crm-registry.brutos_salesforce.status_disparo` sd
                 on sd.cpf = filtra_falhas.cpf
                 and sd.nome_hsm = '{nome_hsm_placeholder}'
-                and sd.processado_datahora >= DATETIME_SUB(CURRENT_DATETIME('America/Sao_Paulo'), INTERVAL {intervalo_filtro_disparados} DAY)
+                and sd.processado_datahora >= DATETIME_SUB(CURRENT_DATETIME('America/Sao_Paulo'), INTERVAL {intervalo_filtro_disparados} DAY) -- pessoa só recebe essa mensagem cerca de uma vez por ano podendo pegar mais de uma gravidez
                 and sd.data_particao >= DATE_SUB(CURRENT_DATE(), INTERVAL {intervalo_filtro_disparados} DAY)
                 and sd.indicador_quarentena = FALSE
         left join `rj-crm-registry.brutos_wetalkie_staging.fluxo_atendimento_*` fl
@@ -108,9 +106,7 @@ WITH segmentacao_original AS (
             where sd.cpf is null and fl.flattarget is null
     ),
     final as (
-        select
-        filtra_disparados.*,
-        from filtra_disparados
+        select filtra_disparados.* from filtra_disparados
     )
     -- Tabela simples (sem TO_JSON_STRING). 'externalId' (dedup por CPF) e 'others'
     -- (retentativas) são controle interno, descartados do CSV pelo de_columns.
@@ -126,8 +122,6 @@ WITH segmentacao_original AS (
             )
         ) AS nome,
         maternidade,
-        date(data_hora_agendamento_visita_maternidade) as data,
-        time(data_hora_agendamento_visita_maternidade) as hora,
         ARRAY(SELECT x FROM UNNEST([celular_disparo_2, celular_disparo_3]) AS x WHERE x IS NOT NULL AND x != celular_disparo) AS others
     from final
     where celular_disparo is not null
