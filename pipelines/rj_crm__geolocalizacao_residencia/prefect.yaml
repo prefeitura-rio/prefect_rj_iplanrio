@@ -26,6 +26,10 @@ pull:
 deployments:
   # Nominatim-only strategy (fast, basic accuracy)
   - name: rj-crm--geolocalizacao-residencia--nominatim--staging
+    tags:
+      - environment:staging
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
@@ -53,6 +57,10 @@ deployments:
       infisical_secret_path: "/geocoding"
 
   - name: rj-crm--geolocalizacao-residencia--nominatim--prod
+    tags:
+      - environment:prod
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
@@ -86,6 +94,10 @@ deployments:
 
   # Fallback strategy (slower, higher accuracy)
   - name: rj-crm--geolocalizacao-residencia--fallback--staging
+    tags:
+      - environment:staging
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
@@ -113,6 +125,10 @@ deployments:
       infisical_secret_path: "/geocoding"
 
   - name: rj-crm--geolocalizacao-residencia--fallback--prod
+    tags:
+      - environment:prod
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
@@ -146,6 +162,10 @@ deployments:
 
   # Geoapify batch strategy (medium speed, good accuracy)
   - name: rj-crm--geolocalizacao-residencia--geoapify--staging
+    tags:
+      - environment:staging
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
@@ -173,6 +193,10 @@ deployments:
       infisical_secret_path: "/geocoding"
 
   - name: rj-crm--geolocalizacao-residencia--geoapify--prod
+    tags:
+      - environment:prod
+      - severity:medium
+      - code_owner:patriciacatandi
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_crm__geolocalizacao_residencia/flow.py:rj_crm__geolocalizacao_residencia
     work_pool:
