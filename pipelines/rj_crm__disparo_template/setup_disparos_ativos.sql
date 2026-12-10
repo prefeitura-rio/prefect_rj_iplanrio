@@ -3,7 +3,7 @@
 -- Espelha o schema de rj-crm-registry.brutos_wetalkie.disparos_ativos,
 -- mas no dataset novo do Salesforce.
 --
--- Como funciona a checagem (check_flow_status, query em queries/check_flow_status.sql,
+-- Como funciona a checagem (check_flow_status, query em queries/controle/check_flow_status.sql,
 -- hoje sobre brutos_salesforce_staging.disparos_ativos):
 --   SELECT ativo, data_limite_disparo, nome_hsm, nome_campanha
 --   FROM disparos_ativos
