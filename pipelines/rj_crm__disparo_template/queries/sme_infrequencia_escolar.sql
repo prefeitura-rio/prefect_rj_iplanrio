@@ -9,7 +9,7 @@ with
                     pf.telefone.principal.valor
                 )
             ) as telefone_rmi
-        from `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` pf
+        from `rj-rmi.rmi_dados_mestres.pessoa_fisica` pf
         where
             1 = 1
             -- filtros obrigatórios de disparo
@@ -71,7 +71,7 @@ with
         select
             conv.contato.cpf as subscriberkey,
             json_value(conv.hsm.dados_disparo, '$.nome_aluno') as nome_aluno
-        from `rj-crm-registry.rmi_conversas.v2_chatbot_conversas` conv
+        from `rj-crm-registry.rmi_conversas.chatbot` conv
         where
             conv.hsm.indicador is true
             and conv.contato.cpf is not null
