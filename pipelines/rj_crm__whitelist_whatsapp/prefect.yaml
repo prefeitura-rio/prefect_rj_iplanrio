@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-crm--whitelist_whatsapp--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:jmaurodev
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__whitelist_whatsapp/flow.py:rj_crm__whitelist_whatsapp
 #     work_pool:
@@ -40,6 +44,10 @@ deployments: []
 #         environment: "prod"
 #         backfill: false
 #   - name: rj-crm--whitelist-whatsapp--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:jmaurodev
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__whitelist_whatsapp/flow.py:rj_crm__whitelist_whatsapp
 #     work_pool:

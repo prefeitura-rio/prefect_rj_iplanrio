@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--1746-seconverva-salesforce-poc--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:brunomesquitac
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__1746_seconverva_salesforce_poc/flow.py:rj_iplanrio__1746_seconverva_salesforce_poc
     work_pool:
