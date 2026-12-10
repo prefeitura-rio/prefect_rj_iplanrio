@@ -49,12 +49,12 @@ filtra_celulares_sem_whats AS (
     SELECT
         DISTINCT s.*
     FROM filtra_disparados AS s
-    LEFT JOIN `rj-crm-registry.intermediario_rmi_telefones.int_telefone` AS tel
-        ON s.celular_disparo = tel.telefone_numero_completo
-    LEFT JOIN UNNEST(tel.consentimento) AS c
-    WHERE
-        (c.indicador_quarentena = FALSE AND tel.telefone_qualidade != "INVALIDO")
-        OR tel.telefone_numero_completo IS NULL
+    -- LEFT JOIN `rj-crm-registry.intermediario_rmi_telefones.int_telefone` AS tel
+    --     ON s.celular_disparo = tel.telefone_numero_completo
+    -- LEFT JOIN UNNEST(tel.consentimento) AS c
+    -- WHERE
+    --     (c.indicador_quarentena = FALSE AND tel.telefone_qualidade != "INVALIDO")
+    --     OR tel.telefone_numero_completo IS NULL
 )
 
 -- Tabela simples (sem TO_JSON_STRING). 'externalId' é controle interno (dedup por
