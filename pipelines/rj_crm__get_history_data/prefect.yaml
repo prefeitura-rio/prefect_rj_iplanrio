@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-crm--get-history-data--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_crm__get_history_data/flow.py:rj_crm__get_history_data
     work_pool:
@@ -44,6 +48,10 @@ deployments:
             memory: 12Gi
 
   - name: rj-crm--get-history-data--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:MariaLuizaCw
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_crm__get_history_data/flow.py:rj_crm__get_history_data
     concurrency_limit:
