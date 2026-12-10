@@ -7,7 +7,7 @@ WITH rmi AS (
       IFNULL(pf.telefone.principal.ddd, '21'),
       pf.telefone.principal.valor
     )) AS telefone_rmi
-  FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` pf
+  FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica` pf
   WHERE pf.menor_idade IS FALSE
     AND pf.obito.indicador IS FALSE
     AND pf.telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR')
@@ -34,10 +34,27 @@ concluiu_pesquisa AS (
         LIKE '%gostaria de deixar algum coment%'
 ),
 
+comecou_pesquisa AS (
+  -- Quem já clicou no botão de começar a pesquisa não recebe de novo:
+  --   "Sim, vamos começar" no disparo original (sme_pesquisa_satisfacao_creche_parceira)
+  --   "Responder agora" no lembrete (sme_pesquisa_satisfacao_creche_parceira_lembrete)
+  -- "Agora não" fica de fora de propósito: quem recusou continua recebendo o lembrete.
+  -- A linha da HSM no chatbot guarda o clique em hsm.resposta_texto; o clique solto
+  -- (fonte CUSTOMER) não traz o nome da HSM.
+  SELECT DISTINCT
+    c.contato.contato_telefone AS telefone,
+    c.contato.cpf AS cpf
+  FROM `rj-crm-registry.rmi_conversas.chatbot` c
+  WHERE c.data_particao >= '2026-11-01'  -- início da campanha da pesquisa
+    AND c.fonte = 'HSM'
+    AND c.hsm.nome_hsm LIKE 'sme_pesquisa_satisfacao_creche_parceira%'
+    AND LOWER(TRIM(c.hsm.resposta_texto)) IN ('sim, vamos começar', 'responder agora')
+),
+
 obitos AS (
   -- Responsáveis falecidos não recebem, mesmo com telefone vindo da SME
   SELECT DISTINCT LPAD(CAST(cpf AS STRING), 11, '0') AS cpf
-  FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica`
+  FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica`
   WHERE obito.indicador IS TRUE
 ),
 
@@ -159,6 +176,9 @@ WHERE telefone IS NOT NULL
   -- não dispara de novo. Quem não respondeu ou parou no meio recebe.
   AND cpf NOT IN (SELECT cpf FROM concluiu_pesquisa WHERE cpf IS NOT NULL)
   AND telefone NOT IN (SELECT telefone FROM concluiu_pesquisa WHERE telefone IS NOT NULL)
+  -- Já começou a pesquisa (clicou em "Sim, vamos começar" ou "Responder agora"), por CPF ou telefone
+  AND cpf NOT IN (SELECT cpf FROM comecou_pesquisa WHERE cpf IS NOT NULL)
+  AND telefone NOT IN (SELECT telefone FROM comecou_pesquisa WHERE telefone IS NOT NULL)
   AND nome_aluno != "173.561.157-35"
 -- Um disparo por responsável, mesmo com mais de um filho
 QUALIFY ROW_NUMBER() OVER (PARTITION BY cpf ORDER BY cpf_aluno) = 1;
