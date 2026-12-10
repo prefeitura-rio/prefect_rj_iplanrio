@@ -7,8 +7,8 @@ DECLARE target_date DATE DEFAULT (
     SELECT DATE(DATA_ENTREGA)
     FROM `rj-smas-dev.pic.raw_cartao_primeira_infancia_carioca_bairros_entrega`
     WHERE
-        LOWER(TRIM(APROVACAO_DISPARO_LEMBRETE)) = 'aprovado'
-        AND DATE(DATA_DISPARO_LEMBRETE) = CURRENT_DATE('America/Sao_Paulo')
+        LOWER(TRIM(APROVACAO_DISPARO_AVISO)) = 'aprovado'
+        AND DATE(DATA_DISPARO_AVISO) = CURRENT_DATE('America/Sao_Paulo')
         AND TIPO_ENTREGA != 'CRAS'
     LIMIT 1
 );
@@ -17,6 +17,7 @@ IF target_date IS NULL THEN
     SELECT
         CAST(NULL AS STRING) AS telefone,
         CAST(NULL AS STRING) AS SubscriberKey,
+        CAST(NULL AS STRING) AS externalId,
         CAST(NULL AS STRING) AS nome_sobrenome,
         CAST(NULL AS STRING) AS endereco,
         CAST(NULL AS STRING) AS data,
@@ -37,7 +38,7 @@ ELSE
         SELECT
             cpf,
             telefone
-        FROM `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` AS rmi
+        FROM `rj-rmi.rmi_dados_mestres.pessoa_fisica` AS rmi
         WHERE menor_idade IS FALSE AND obito.indicador IS FALSE
     ),
 
@@ -97,12 +98,12 @@ ELSE
     filtra_disparados AS (
         -- verifica se esse cpf já recebeu essa mesma mensagem (nome_hsm_placeholder) nos últimos x dias,
         -- tanto via status_disparo quanto via wetalkie (histórico legado pré-migração;
-        -- templateId 185 = HSM de lembrete do PIC)
+        -- templateId 184 = HSM de evento do PIC)
         SELECT joined_status_cpi.*
         FROM joined_status_cpi
         LEFT JOIN `rj-crm-registry.brutos_salesforce.status_disparo` sd
             ON sd.cpf = joined_status_cpi.cpf
-            AND sd.nome_hsm = '{nome_hsm_placeholder}'
+            AND sd.nome_hsm IN ({nome_hsm_placeholder})
             AND sd.processado_datahora >= DATETIME_SUB(CURRENT_DATETIME('America/Sao_Paulo'), INTERVAL {intervalo_filtro_disparados} DAY)
             AND sd.data_particao >= DATE_SUB(CURRENT_DATE(), INTERVAL {intervalo_filtro_disparados} DAY)
             AND sd.indicador_quarentena = FALSE
@@ -116,12 +117,12 @@ ELSE
         -- remove telefones em quarentena ou com qualidade inválida
         SELECT DISTINCT f.*
         FROM filtra_disparados AS f
-        LEFT JOIN `rj-crm-registry.intermediario_rmi_telefones.int_telefone` AS tel
-            ON f.celular_disparo = tel.telefone_numero_completo
-        LEFT JOIN UNNEST(tel.consentimento) AS c
-        WHERE
-            (c.indicador_quarentena = FALSE AND tel.telefone_qualidade != "INVALIDO")
-            OR tel.telefone_numero_completo IS NULL
+    --     LEFT JOIN `rj-crm-registry.intermediario_rmi_telefones.int_telefone` AS tel
+    --         ON f.celular_disparo = tel.telefone_numero_completo
+    --     LEFT JOIN UNNEST(tel.consentimento) AS c
+    --     WHERE
+    --         (c.indicador_quarentena = FALSE AND tel.telefone_qualidade != "INVALIDO")
+    --         OR tel.telefone_numero_completo IS NULL
     ),
 
     formatted AS (
@@ -146,12 +147,17 @@ ELSE
         WHERE celular_disparo IS NOT NULL AND data_evento_date IS NOT NULL
     )
 
+    -- Tabela simples (sem TO_JSON_STRING). 'externalId' é controle interno (dedup por
+    -- CPF) e é descartado do CSV pelo de_columns antes do envio à Data Extension.
+    -- telefone, SubscriberKey e LOCALE já são tratados por padrão pelo flow (LOCALE é
+    -- preenchido automaticamente como 'BR' em save_csv_for_sftp).
     SELECT
         celular_disparo AS telefone,
         cpf AS SubscriberKey,
+        cpf AS externalId,
         nome_sobrenome,
         endereco_evento AS endereco,
-        data_formatada AS dia,
+        data_formatada AS data,
         horario_evento AS horario
     FROM formatted
     WHERE celular_disparo IS NOT NULL;

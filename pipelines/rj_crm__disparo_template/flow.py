@@ -17,6 +17,7 @@ from iplanrio.pipelines_utils.env import getenv_or_action, inject_bd_credentials
 from iplanrio.pipelines_utils.prefect import rename_current_flow_run_task  # pylint: disable=E0611, E0401
 from prefect import flow  # pylint: disable=E0611, E0401
 from prefect.client.schemas.objects import Flow, FlowRun, State  # pylint: disable=E0611, E0401
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 
 from pipelines.rj_crm__disparo_template.constants import TemplateConstants  # pylint: disable=E0611, E0401
 # pylint: disable=E0611, E0401
@@ -39,6 +40,8 @@ from pipelines.rj_crm__disparo_template.utils.dispatch import (
     get_retry_destinations,
     monitor_dispatch_status,
     remove_contacts_from_whitelist,
+    replace_query_columns,
+    replace_query_tables,
     save_csv_for_sftp,
     send_to_sftp,
 )
@@ -85,7 +88,7 @@ def send_discord_notification_on_failure(flow: Flow, flow_run: FlowRun, state: S
         return
 
     campaign_name = flow_run.parameters.get("campaign_name", "N/A")
-    run_url = flow_run.ui_url or "URL indisponível"
+    run_url = flow_run_url(str(flow_run.id)) or "URL indisponível"
 
     message = f"""
     <@821121576455634955> <@1458456241683824744> <@302518123066556426>
@@ -228,6 +231,12 @@ def rj_crm__disparo_template_sf(
     # return antecipado, erro ou conclusão.
     try:
         query = (Path(__file__).parent / query_file).read_text() if query_file else query or TemplateConstants.QUERY.value
+        # pessoa_fisica_hash e rj-crm-registry...pessoa_fisica -> rj-rmi.rmi_dados_mestres.pessoa_fisica
+        # (TemplateConstants.QUERY_TABLE_REPLACEMENTS)
+        query = replace_query_tables(query)
+        # telefone.*.completo_validado (só existe na pessoa_fisica_hash) -> VALIDATE_AND_FORMAT_PHONE
+        # sobre ddi/ddd/valor (TemplateConstants.QUERY_PHONE_EXPRESSION)
+        query = replace_query_columns(query)
         query_processor_name = query_processor_name or TemplateConstants.QUERY_PROCESSOR_NAME.value
         billing_project_id = TemplateConstants.BILLING_PROJECT_ID.value
 
@@ -295,6 +304,7 @@ def rj_crm__disparo_template_sf(
 
         if "LOCALE" not in df.columns:
             df["LOCALE"] = "BR"
+            df["locale"] = "BR"
 
         print(f"[DEBUG] Colunas antes do rename: {list(df.columns)}")
 

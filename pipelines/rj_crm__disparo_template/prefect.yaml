@@ -22,6 +22,10 @@ pull:
 deployments:
 
   - name: rj-crm--disparo-template-sf--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__disparo_template/flow.py:rj_crm__disparo_template_sf
     work_pool:
@@ -57,7 +61,7 @@ deployments:
           filter_duplicated_phones: false
           filter_duplicated_cpfs: false
           filter_failed_phones: true
-          query_file: queries/sme_infrequencia_escolar.sql
+          query_file: queries/sme/sme_infrequencia_escolar.sql
 
       # Disparo emergencial (ex: ventos fortes)
       - cron: "0 11 * * *"
@@ -74,7 +78,7 @@ deployments:
           table_id: disparos_efetuados
           filter_duplicated_phones: true
           filter_duplicated_cpfs: true
-          query_file: queries/cvl_disparo_em_massa.sql
+          query_file: queries/cvl/cvl_disparo_em_massa.sql
           batch_size: 10000
           batch_sleep_minutes: 5
 
@@ -92,7 +96,7 @@ deployments:
           dataset_id: brutos_salesforce
           table_id: disparos_efetuados
           filter_duplicated_cpfs: false
-          query_file: queries/smas_cadunico_desatualizado_pic.sql
+          query_file: queries/smas/smas_cadunico_desatualizado_pic.sql
           batch_size: 10000
           batch_sleep_minutes: 5
 
@@ -116,7 +120,7 @@ deployments:
           table_id: disparos_efetuados
           filter_duplicated_phones: true
           filter_duplicated_cpfs: true
-          query_file: queries/cvl_pesquisa_1746.sql
+          query_file: queries/cvl/cvl_pesquisa_1746.sql
 
       # Divida ativa cobrança
       - cron: "00 13 * * *"
@@ -142,7 +146,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: true
-          query_file: queries/pgm_divida_ativa_cobranca.sql
+          query_file: queries/pgm/pgm_divida_ativa_cobranca.sql
 
       # Divida ativa lembrete
       - cron: "0 13 * * *"
@@ -163,7 +167,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: false
-          query_file: queries/pgm_divida_ativa_lembrete.sql
+          query_file: queries/pgm/pgm_divida_ativa_lembrete.sql
 
       # Divida ativa agradecimento
       - cron: "0 13 * * *"
@@ -185,7 +189,7 @@ deployments:
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_phones: true
           filter_duplicated_cpfs: true
-          query_file: queries/pgm_divida_ativa_agradecimento.sql
+          query_file: queries/pgm/pgm_divida_ativa_agradecimento.sql
 
       # Puérpera confirma agendamento
       - cron: "0 10 * * *"
@@ -212,7 +216,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerpera_confirma_agendamento.sql
+          query_file: queries/sms/sms_puerpera_confirma_agendamento.sql
 
       # Puérpera D0 - Explicação pesquisa
       - cron: "0 14 * * *"
@@ -239,7 +243,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_d0_explica_pesquisa.sql
+          query_file: queries/sms/sms_puerperas_d0_explica_pesquisa.sql
 
       # Puérpera D1/D3/D5/D10/D13/D16/D19 - Pesquisa 1
       - cron: "0 10 * * *"
@@ -280,7 +284,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # Puérpera D7/D22 - Pesquisa 4
       - cron: "0 10 * * *"
@@ -313,7 +317,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # Puérpera D25/D28/D34 - Pesquisa 5
       - cron: "0 10 * * *"
@@ -348,7 +352,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # Puérpera D40 - Pesquisa 7
       - cron: "0 10 * * *"
@@ -379,7 +383,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # Confirmação de agendamento do CadÚnico
       - cron: "0 13 * * *"
@@ -398,7 +402,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: true
-          query_file: queries/smas_cadunico_confirma_agendamento.sql
+          query_file: queries/smas/smas_cadunico_confirma_agendamento.sql
 
       # SMAS - Carta PIC - Evento
       - cron: "30 17 * * *"
@@ -418,7 +422,7 @@ deployments:
           filter_dispatched_phones_or_cpfs: false
           filter_duplicated_cpfs: true
           filter_failed_phones: false
-          query_file: queries/smas_cartaopic_evento.sql
+          query_file: queries/smas/smas_cartaopic_evento.sql
 
       # Lembrete evento Cartao PIC
       - cron: "20 12 * * *"
@@ -434,7 +438,7 @@ deployments:
           data_extension_filename: whatsapp_smas_cartaopic_lembrete
           de_columns: ["nome_sobrenome", "endereco", "dia", "horario"]
           filter_duplicated_cpfs: true
-          query_file: queries/smas_cartaopic_lembrete.sql
+          query_file: queries/smas/smas_cartaopic_lembrete.sql
 
       - cron: "30 11 * * *"
         timezone: America/Sao_Paulo
@@ -597,6 +601,10 @@ deployments:
           query_file: queries/smtr/smtr_terminais_conexoes.sql
 
   - name: rj-crm--disparo-template-sf--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ get-commit-hash.stdout }}'
     entrypoint: pipelines/rj_crm__disparo_template/flow.py:rj_crm__disparo_template_sf
     work_pool:
@@ -638,7 +646,7 @@ deployments:
           table_id: disparos_efetuados
           filter_duplicated_phones: true
           filter_duplicated_cpfs: true
-          query_file: queries/cvl_pesquisa_1746.sql
+          query_file: queries/cvl/cvl_pesquisa_1746.sql
 
       # PGM Dívida Ativa
       - cron: "30 9 * * 1-5"
@@ -664,7 +672,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: true
-          query_file: queries/pgm_divida_ativa_cobranca.sql
+          query_file: queries/pgm/pgm_divida_ativa_cobranca.sql
 
       # PGM Dívida Ativa - Lembrete
       - cron: "0 13 * * *"
@@ -685,7 +693,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: false
-          query_file: queries/pgm_divida_ativa_lembrete.sql
+          query_file: queries/pgm/pgm_divida_ativa_lembrete.sql
 
       # PGM Dívida Ativa - Confirmação de pagamento
       - cron: "0 13 * * *"
@@ -707,7 +715,7 @@ deployments:
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_phones: true
           filter_duplicated_cpfs: true
-          query_file: queries/pgm_divida_ativa_agradecimento.sql
+          query_file: queries/pgm/pgm_divida_ativa_agradecimento.sql
 
       # SMS Puérpera - Confirmação de agendamento
       - cron: "0 10 * * *"
@@ -734,7 +742,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerpera_confirma_agendamento.sql
+          query_file: queries/sms/sms_puerpera_confirma_agendamento.sql
 
       # SMS Puérpera - D0
       - cron: "0 14 * * *"
@@ -761,7 +769,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_d0_explica_pesquisa.sql
+          query_file: queries/sms/sms_puerperas_d0_explica_pesquisa.sql
 
       # SMS Puérpera - D1, D3, D5, D10, D13, D16, D19 - Pesquisa 1
       - cron: "0 10 * * *"
@@ -802,7 +810,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # SMS Puérpera - D7, D22 - Pesquisa 4
       - cron: "0 10 * * *"
@@ -835,7 +843,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # SMS Puérpera - D25, D28, D34 - Pesquisa 5
       - cron: "0 10 * * *"
@@ -870,7 +878,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # SMS Puérpera - D40 - Pesquisa 7
       - cron: "0 10 * * *"
@@ -901,7 +909,7 @@ deployments:
           filter_failed_phones: false
           force_add_on_whitelist_group: true
           whitelist_replace_contacts: true
-          query_file: queries/sms_puerperas_pesquisa_template.sql
+          query_file: queries/sms/sms_puerperas_pesquisa_template.sql
 
       # Confirmação de agendamento do CadÚnico
       - cron: "0 13 * * *"
@@ -920,7 +928,7 @@ deployments:
           table_id: disparos_efetuados
           filter_dispatched_phones_or_cpfs:
           filter_duplicated_cpfs: true
-          query_file: queries/cadunico_confirma_agendamento.sql          
+          query_file: queries/smas/smas_cadunico_confirma_agendamento.sql
 
       # SMAS - Carta PIC - Evento
       - cron: "10 09 * * *"
@@ -940,7 +948,7 @@ deployments:
           filter_dispatched_phones_or_cpfs: false
           filter_duplicated_cpfs: true
           filter_failed_phones: false
-          query_file: queries/smas_cartaopic_evento.sql
+          query_file: queries/smas/smas_cartaopic_evento.sql
 
       # SMAS - Cartao PIC - Lembrete
       - cron: "0 12 * * *"
@@ -958,7 +966,7 @@ deployments:
           dataset_id: brutos_salesforce
           table_id: disparos_efetuados
           filter_duplicated_cpfs: true
-          query_file: queries/smas_cartaopic_lembrete.sql
+          query_file: queries/smas/smas_cartaopic_lembrete.sql
 
       # Multas de transito (SMTR): holdout diario com cota em rampa
       - cron: "0 10 * * 1-5"
@@ -1070,3 +1078,23 @@ deployments:
           batch_sleep_minutes: 5
           dispatch_interval_days: 7
           query_file: queries/sms/sms_confirmacao_lembrete_procedimento.sql
+
+      # SMPDA - Vacinação antirrábica e microchipagem (Praça Augusto Ruschi - Recreio) (one-shot)
+      # Tutores de animais microchipados a até 15 km do evento (SisBicho ou RMI); conteúdo da HSM fixo na query
+      - cron: "0 14 * * *"
+        timezone: America/Sao_Paulo
+        active: false
+        slug: oneshot-smpda-vacinacao-microchip
+        flow_run_name: smpda-vacinacao-microchip
+        parameters:
+          flow_environment: production
+          campaign_name: smpda_vacinacao_microchip_v15
+          data_extension_filename: whatsapp_smpda_vacinacao_microchip
+          de_columns: ["nome_sobrenome", "projeto", "descricao", "data", "horario", "local"]
+          csv_separator: ";"
+          dataset_id: brutos_salesforce
+          table_id: disparos_efetuados
+          filter_duplicated_cpfs: true
+          filter_duplicated_phones: true
+          filter_failed_phones: true
+          query_file: queries/smpda/smpda_vacinacao_microchip.sql
