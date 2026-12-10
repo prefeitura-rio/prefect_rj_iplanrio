@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj_segur--forca_municipal--staging
+    tags:
+      - environment:staging
+      - severity:critical
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_segur__forca_municipal/flow.py:rj_segur__forca_municipal
     work_pool:
@@ -37,6 +41,10 @@ deployments:
         image_pull_policy: Always
 
   - name: rj_segur--forca_municipal--prod
+    tags:
+      - environment:prod
+      - severity:critical
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_segur__forca_municipal/flow.py:rj_segur__forca_municipal
     work_pool:
