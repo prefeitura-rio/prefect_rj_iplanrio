@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-crm--api-wetalkie--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__api_wetalkie/flow.py:rj_crm__api_wetalkie
 #     work_pool:
@@ -44,6 +48,10 @@ deployments: []
 #       materialize_after_dump: true
 #       infisical_secret_path: /wetalkie
 #   - name: rj-crm--api-wetalkie--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_crm__api_wetalkie/flow.py:rj_crm__api_wetalkie
 #     work_pool:
