@@ -75,7 +75,7 @@
                 ) AS telefone_responsavel_familiar,
                 r.telefone.principal.estrategia_envio AS estrategia_envio
             FROM `rj-crm-registry.projeto_pequenos_cariocas.participantes` AS p
-            INNER JOIN `rj-crm-registry.rmi_dados_mestres.pessoa_fisica` AS r
+            INNER JOIN `rj-rmi.rmi_dados_mestres.pessoa_fisica` AS r
                 ON LPAD(
                     CAST(p.assistencia_social.cadunico.responsavel_familiar.cpf AS STRING),
                     11,

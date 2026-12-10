@@ -22,6 +22,7 @@ import pandas as pd
 from iplanrio.pipelines_utils.bd import create_table_and_upload_to_gcs_task  # pylint: disable=E0611, E0401
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 from prefect.runtime import flow_run  # pylint: disable=E0611, E0401
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 from pytz import timezone
 
 from pipelines.rj_crm__disparo_template.utils.tasks import create_date_partitions  # pylint: disable=E0611, E0401
@@ -175,9 +176,10 @@ class DispatchMetrics:
         """O JSON de `resumo_execucao`."""
         fim = datetime.now(FUSO)
         try:
-            flow_run_id, flow_run_url = flow_run.id, flow_run.ui_url
+            flow_run_id = flow_run.id
+            link_flow_run = flow_run_url(flow_run_id)
         except Exception:  # pylint: disable=broad-except
-            flow_run_id, flow_run_url = None, None
+            flow_run_id, link_flow_run = None, None
         resumo = {
             "status": self.status,
             "erro": self.erro,
@@ -185,7 +187,7 @@ class DispatchMetrics:
             "fim": fim.strftime("%Y-%m-%d %H:%M:%S"),
             "duracao_minutos": round((fim - self.inicio).total_seconds() / 60, 1),
             "flow_run_id": flow_run_id,
-            "flow_run_url": flow_run_url,
+            "flow_run_url": link_flow_run,
             "linhas_iniciais": self.linhas_query,
             "etapas": self.etapas,
             "attempts": self.attempts,
