@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-smas--cadunico--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     work_pool:
@@ -36,6 +40,10 @@ deployments:
         secretName: prefect-jobs-secrets-staging
         image_pull_policy: Always
   - name: rj-smas--cadunico--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     work_pool:
