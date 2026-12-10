@@ -24,7 +24,7 @@ with
     select
       a.id_solicitacao,
       a.cns_paciente,
-      a.procedimento,
+      a.procedimento_whatsapp,
       a.data_agendamento,
       a.hora_agendamento,
       a.data_autorizacao,
@@ -163,10 +163,8 @@ with
     select
       cpf,
       nome as nome_sobrenome,
-      case
-        when regexp_contains(upper(procedimento), r'CONSULTA') then 'consulta'
-        else 'procedimento'
-      end as tipo_atendimento,
+      -- Nome do procedimento para o paciente (de-para da SMS, não expõe o diagnóstico)
+      procedimento_whatsapp as tipo_atendimento,
       format_date('%d/%m/%Y', data_agendamento) as data,
       format_time('%H:%M', hora_agendamento) as horario,
       concat(local, " - ", endereco) as unidade,
