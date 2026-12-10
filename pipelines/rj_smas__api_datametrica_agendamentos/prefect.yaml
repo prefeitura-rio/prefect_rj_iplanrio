@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-smas--api-datametrica-agendamentos--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:patriciacatandi
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smas__api_datametrica_agendamentos/flow.py:rj_smas__api_datametrica_agendamentos
     work_pool:
@@ -43,6 +47,10 @@ deployments:
       date: null
       infisical_secret_path: /api-datametrica
   - name: rj-smas--api-datametrica-agendamentos--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:patriciacatandi
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_smas__api_datametrica_agendamentos/flow.py:rj_smas__api_datametrica_agendamentos
     work_pool:
