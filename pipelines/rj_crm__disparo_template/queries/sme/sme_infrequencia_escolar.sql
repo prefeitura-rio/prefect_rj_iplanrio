@@ -71,7 +71,7 @@ with
         select
             conv.contato.cpf as subscriberkey,
             json_value(conv.hsm.dados_disparo, '$.nome_aluno') as nome_aluno
-        from `rj-crm-registry.rmi_conversas.v2_chatbot_conversas` conv
+        from `rj-crm-registry.rmi_conversas.chatbot` conv
         where
             conv.hsm.indicador is true
             and conv.contato.cpf is not null
