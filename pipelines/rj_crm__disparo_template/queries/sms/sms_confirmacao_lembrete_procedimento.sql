@@ -43,6 +43,7 @@ with
         '7027397', '2269953', '2277298', '2708426', '9057706', '4030990', '6028233',
         '6023975', '2277301'
       )
+      and a.enviar_whatsapp
       and a.data_agendamento between date_add(p.hoje, interval 1 day)
         and date_add(p.hoje, interval 60 day)
     qualify row_number() over (
