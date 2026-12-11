@@ -1,7 +1,8 @@
 """Flow for rj_cvl__osinfo_mongo pipeline.
 
 Downloads and reconstructs PDFs from OSINFO MongoDB, partitioned by mes_envio,
-into GCS bucket rj-agent-cgm-triagem-nf/staging/brutos_osinfo_mongo/.
+into GCS bucket rj-agent-cgm-triagem-nf/staging/brutos_osinfo_mongo/, and
+updates BigQuery table files_pdfs_download.
 """
 
 from iplanrio.pipelines_templates.dump_db.tasks import (
