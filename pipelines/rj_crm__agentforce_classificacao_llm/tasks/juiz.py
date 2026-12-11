@@ -17,6 +17,8 @@ Sem decisão do juiz -> pertence None (o rótulo da regra fica, ver tasks/taxono
 - lote falhou (Bifrost fora, timeout, JSON inválido depois de JUIZ_TENTATIVAS_JSON);
 - item ausente ou fora do formato na resposta;
 - regra sem inclui/nao_inclui no catálogo (o prompt não seria o validado — nem chama).
+
+BF_KEY desativada (KeyInativaError) não vira None: sobe e derruba o run, sem gravar o lote.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ class ConfigJuiz:
     max_workers: int
     max_tentativas: int
     espera_inicial: int
+    # modelos cujo julgamento o recálculo reaproveita (além de `modelo`): trocar de modelo sem rejulgar tudo
+    modelos_reaproveitaveis: tuple[str, ...] = ()
 
 
 def _valor(texto) -> str:
@@ -117,7 +121,7 @@ def julga(cfg: ConfigJuiz, pedidos: list[dict]) -> list[tuple[bool | None, str |
     """Julga cada pedido {"escopo", "regra", "texto"} e devolve (pertence, por_que) na MESMA
     ordem. Pedidos da mesma categoria (mesmo escopo + regra) vão juntos em lotes de
     cfg.tamanho_lote; os lotes rodam em paralelo (cfg.max_workers)."""
-    from pipelines.rj_crm__agentforce_classificacao_llm.tasks.classify import BifrostClient
+    from pipelines.rj_crm__agentforce_classificacao_llm.tasks.classify import BifrostClient, KeyInativaError
 
     resultado: list[tuple[bool | None, str | None]] = [(None, None)] * len(pedidos)
     if not pedidos:
@@ -143,6 +147,8 @@ def julga(cfg: ConfigJuiz, pedidos: list[dict]) -> list[tuple[bool | None, str |
         regra = pedidos[indices[0]]["regra"]
         try:
             return indices, _julga_lote(cliente, cfg, chave[0], regra, [pedidos[i]["texto"] for i in indices]), None
+        except KeyInativaError:
+            raise
         except Exception as e:  # noqa: BLE001 — lote quebrado fica None, não derruba a carga
             return indices, {}, f"{type(e).__name__}: {e}"
 
@@ -153,7 +159,11 @@ def julga(cfg: ConfigJuiz, pedidos: list[dict]) -> list[tuple[bool | None, str |
     with ThreadPoolExecutor(max_workers=cfg.max_workers) as executor:
         futuros = [executor.submit(_roda, lote) for lote in lotes]
         for feitos, futuro in enumerate(as_completed(futuros), start=1):
-            indices, julgamentos, erro = futuro.result()
+            try:
+                indices, julgamentos, erro = futuro.result()
+            except KeyInativaError:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
             if erro:
                 n_falhas += 1
                 print(
