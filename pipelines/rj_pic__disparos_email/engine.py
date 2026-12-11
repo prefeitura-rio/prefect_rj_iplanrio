@@ -210,7 +210,7 @@ class EmailSender:
                 return response
 
             except requests.exceptions.HTTPError as e:
-                if e.response and e.response.status_code in [400, 401, 403]:
+                if e.response is not None and e.response.status_code in [400, 401, 403]:
                     # Erros que não devem ser retentados
                     error_msg = f"Falha permanente ao enviar para {display_name} ({to_email}): {e}"
                     logging.error(error_msg)
