@@ -7,14 +7,9 @@
 WITH
   despesas_norm AS (
     SELECT
-      * EXCEPT (num_documento),
-      REGEXP_REPLACE(descricao, r'(?i)\.pdf$', '') AS nome_arquivo,
-      LPAD(REGEXP_REPLACE(COALESCE(cpf, cnpj), r'[^0-9]', ''), 14, '0')
-        AS cnpj_cpf_normalizado,
-      num_documento AS numero_documento,
-      SAFE_CAST(
-        REGEXP_REPLACE(CAST(num_documento AS STRING), r'[^0-9]', '') AS INT64)
-        AS numero_documento_norm
+      cod_organizacao,
+      data_envio,
+      REGEXP_REPLACE(descricao, r'(?i)\.pdf$', '') AS nome_arquivo
     FROM `rj-cvl.adm_contrato_gestao.despesas`
     WHERE
       id_tipo_documento = "1"

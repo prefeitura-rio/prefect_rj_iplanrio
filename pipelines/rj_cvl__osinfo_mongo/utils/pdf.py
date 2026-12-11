@@ -3,6 +3,8 @@
 Functions for reconstructing PDF files from MongoDB chunks.
 """
 
+import hashlib
+
 import pandas as pd
 
 from .log import get_logger
@@ -48,20 +50,59 @@ def chunk_by_size(items: list[dict], max_items: int, max_bytes: int | None, defa
     return batches
 
 
-def reconstruct_pdf_bytes(chunks_df: pd.DataFrame) -> bytes:
-    """Reconstruct PDF bytes from ordered GridFS chunks.
+def reconstruct_pdf_bytes(
+    chunks_df: pd.DataFrame,
+    expected_length: int | None = None,
+    expected_md5: str | None = None,
+) -> bytes:
+    """Reconstruct and validate PDF bytes from ordered GridFS chunks.
+
+    Verifies that chunk indices ``n`` are contiguous ``0..N-1`` without gaps or
+    duplicates, and validates final byte length and MD5 checksum when provided.
 
     :param chunks_df: DataFrame with columns ``n`` (int) and ``data`` (bytes).
-    :returns: Reconstructed PDF content as bytes.
-    :raises ValueError: If ``chunks_df`` is empty.
+    :param expected_length: Expected byte size from GridFS ``FILES.files.length``.
+    :param expected_md5: Expected hex MD5 digest from GridFS ``FILES.files.md5``.
+    :returns: Validated PDF content as bytes.
+    :raises ValueError: If chunks are empty, non-contiguous/duplicated, or fail length/MD5 validation.
     """
     if chunks_df.empty:
         logger.error("Cannot reconstruct PDF from empty chunks")
         raise ValueError("No chunks provided")
 
-    # Sort by n and concatenate data
+    if chunks_df["n"].isna().any():
+        logger.error("Cannot reconstruct PDF: missing chunk index n")
+        raise ValueError("Missing chunk index 'n'")
+
+    # Sort by n and verify contiguous 0..N-1 sequence (no missing or duplicate chunks)
     chunks_df = chunks_df.sort_values("n")
+    raw_indices = chunks_df["n"].tolist()
+    indices: list[int] = []
+    for raw in raw_indices:
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+            raise ValueError(f"Invalid chunk index 'n': {raw!r}")
+        indices.append(int(raw))
+
+    expected_indices = list(range(len(chunks_df)))
+    if indices != expected_indices:
+        last_idx = len(expected_indices) - 1
+        logger.error(
+            f"Non-contiguous or duplicate chunks: expected {len(expected_indices)} "
+            f"chunks 0..{last_idx}, got {indices[:10]}"
+        )
+        raise ValueError(f"Non-contiguous or duplicate chunks: expected 0..{last_idx}, got {indices[:10]}")
+
     pdf_bytes = b"".join(chunks_df["data"])
+
+    if expected_length is not None and len(pdf_bytes) != expected_length:
+        logger.error(f"PDF length mismatch: got {len(pdf_bytes)} bytes, expected {expected_length} bytes")
+        raise ValueError(f"PDF length mismatch: got {len(pdf_bytes)} bytes, expected {expected_length} bytes")
+
+    if expected_md5:
+        actual_md5 = hashlib.md5(pdf_bytes).hexdigest()
+        if actual_md5.lower() != expected_md5.lower():
+            logger.error(f"PDF MD5 mismatch: got {actual_md5}, expected {expected_md5}")
+            raise ValueError(f"PDF MD5 mismatch: got {actual_md5}, expected {expected_md5}")
 
     logger.info(f"Reconstructed PDF: {len(pdf_bytes)} bytes from {len(chunks_df)} chunks")
     return pdf_bytes

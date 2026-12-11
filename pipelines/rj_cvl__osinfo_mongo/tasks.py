@@ -181,8 +181,12 @@ def process_batch_task(
         weight = memory.upload_weight(item.get("length"))
         memory.UPLOAD_BUDGET.acquire(weight)
         try:
-            # Reconstruct and save PDF first so failures never leave orphan chunk Parquets
-            pdf_bytes = pdf.reconstruct_pdf_bytes(file_chunks_df)
+            # Reconstruct and validate PDF before uploading so invalid/truncated PDFs never reach GCS
+            pdf_bytes = pdf.reconstruct_pdf_bytes(
+                file_chunks_df,
+                expected_length=item.get("length"),
+                expected_md5=item.get("md5"),
+            )
             gcs.save_pdf_to_gcs(pdf_bytes, filename, mes_envio, bucket_name, base_path)
 
             if save_chunks:

@@ -18,12 +18,31 @@ para a criação do logger — do contrário sempre cairia no fallback.
 """
 
 from logging import INFO, Logger
-from typing import Any
+from typing import Protocol
 
 from prefect.exceptions import MissingContextError
 from prefect.logging import get_run_logger
 
 from prefect_rj_iplanrio.logging import get_logger as shared_get_logger
+
+
+class LoggerProtocol(Protocol):
+    """Structural interface for loggers used across the pipeline."""
+
+    def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Log a debug message."""
+
+    def info(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Log an info message."""
+
+    def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Log a warning message."""
+
+    def error(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Log an error message."""
+
+    def exception(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Log an error message with exception traceback."""
 
 
 class VisibleLogger:
@@ -50,20 +69,32 @@ class VisibleLogger:
         except MissingContextError:
             return self.fallback
 
-    def __getattr__(self, item: str) -> Any:
-        """Encaminha qualquer atributo/método para o logger resolvido na hora.
+    def debug(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Encaminha log de nível ``DEBUG`` para o logger resolvido."""
+        self.resolve().debug(msg, *args, **kwargs)
 
-        :param item: Nome do atributo (``info``, ``warning``, ``error`` etc.).
-        :returns: O atributo correspondente do logger resolvido.
-        """
-        return getattr(self.resolve(), item)
+    def info(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Encaminha log de nível ``INFO`` para o logger resolvido."""
+        self.resolve().info(msg, *args, **kwargs)
+
+    def warning(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Encaminha log de nível ``WARNING`` para o logger resolvido."""
+        self.resolve().warning(msg, *args, **kwargs)
+
+    def error(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Encaminha log de nível ``ERROR`` para o logger resolvido."""
+        self.resolve().error(msg, *args, **kwargs)
+
+    def exception(self, msg: object, *args: object, **kwargs: object) -> None:
+        """Encaminha log de exceção para o logger resolvido."""
+        self.resolve().exception(msg, *args, **kwargs)
 
 
-def get_logger(name: str) -> Logger:
+def get_logger(name: str) -> LoggerProtocol:
     """Retorna um logger visível na UI do Prefect quando chamado dentro de um run.
 
     :param name: Nome do módulo — passe ``__name__`` do módulo chamador.
     :returns: Logger cujas chamadas aparecem na UI do Prefect durante um run,
         e caem no logger padrão do workspace fora de um run.
     """
-    return VisibleLogger(name)  # type: ignore[return-value]
+    return VisibleLogger(name)

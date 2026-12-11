@@ -4,6 +4,9 @@ version = "1.0.0"
 description = "Download and reconstruct PDFs from OSINFO MongoDB, partitioned by mes_envio, into GCS."
 dependencies = [
     "prefect_rj_iplanrio",
+    # Pinned to <4 because OSINFO MongoDB runs server 3.4 (unsupported by pymongo>=4.0).
+    # Exit plan (CVE-2024-5629): upgrade OSINFO MongoDB to >=4.4, bump pymongo>=4.6.3,
+    # and remove the root pyproject.toml conflict with rj_iplanrio__taxirio.
     "pymongo==3.13.0",
     "tenacity>=9.1.4",
 ]

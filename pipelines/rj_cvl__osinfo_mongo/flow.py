@@ -97,11 +97,12 @@ def rj_cvl__osinfo_mongo(
     :param data_inicio_despesas: Inclusive start date (``YYYY-MM-DD``) for ``data_envio`` when
         materializing ``files_pdfs_download``. Defaults to ``"2021-11-01"``.
     :param data_fim_despesas: Optional inclusive end date (``YYYY-MM-DD``) for ``data_envio`` when
-        materializing ``files_pdfs_download``. When ``None`` or empty, uses the last day of
-        ``mes_fim``.
+        materializing ``files_pdfs_download``. When ``None`` or empty, uses today's date in
+        ``America/Sao_Paulo`` so older runs never shrink the table.
     :raises TypeError: If ``mes_inicio`` or ``mes_fim`` is not a string or ``None``.
     :raises ValueError: If month parameters are invalid or both are omitted when
         ``check_indexes_only=False``.
+    :raises RuntimeError: If one or more files fail during download, validation, or upload.
     """
     mes_inicio_norm: str | None = None
     mes_fim_norm: str | None = None
@@ -110,7 +111,6 @@ def rj_cvl__osinfo_mongo(
     if not check_indexes_only:
         mes_inicio_norm, mes_fim_norm = validate_month_range(mes_inicio=mes_inicio, mes_fim=mes_fim)
         data_inicio_norm, data_fim_norm = resolve_despesas_date_range(
-            mes_fim=mes_fim_norm,
             data_inicio=data_inicio_despesas,
             data_fim=data_fim_despesas,
         )
@@ -167,7 +167,10 @@ def rj_cvl__osinfo_mongo(
 
     # Always refresh external metadata cache first, then materialize files_pdfs_download idempotently
     total_processed = sum(s.get("processed", 0) for s in batch_stats)
-    logger.info(f"Download stage complete ({total_processed} processed); refreshing BigQuery tables")
+    total_failed = sum(s.get("failed", 0) for s in batch_stats)
+    logger.info(
+        f"Download stage complete ({total_processed} processed, {total_failed} failed); refreshing BigQuery tables"
+    )
     refresh_metadata_cache_task(
         project_id=DEFAULT_DOWNLOAD_TABLE_PROJECT,
         dataset_id=DEFAULT_DOWNLOAD_TABLE_DATASET,
@@ -181,3 +184,5 @@ def rj_cvl__osinfo_mongo(
         table_id=DEFAULT_DOWNLOAD_TABLE_ID,
         metadata_table_id=DEFAULT_METADATA_TABLE_ID,
     )
+    if total_failed > 0:
+        raise RuntimeError(f"Download stage finished with {total_failed} failed file(s); see batch logs for details.")

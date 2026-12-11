@@ -4,15 +4,16 @@ Functions for querying BigQuery, loading SQL queries, and refreshing
 external table metadata caches.
 """
 
-import calendar
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from google.api_core.exceptions import GoogleAPIError
 from google.cloud import bigquery
+
 from prefect_rj_iplanrio.sql import load_query as render_query_template
 
 from .log import get_logger
@@ -21,6 +22,7 @@ logger = get_logger(__name__)
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+SP_TZ = ZoneInfo("America/Sao_Paulo")
 DEFAULT_DESPESAS_DATA_INICIO = "2021-11-01"
 DEFAULT_DOWNLOAD_TABLE_PROJECT = "rj-agent-cgm-triagem-nf"
 DEFAULT_DOWNLOAD_TABLE_DATASET = "brutos_osinfo_mongo"
@@ -43,8 +45,7 @@ def read_sql_file(query_name: str) -> str:
 
     if not query_file.exists():
         raise FileNotFoundError(
-            f"Query file not found: {query_file}. "
-            f"Expected location: {query_file.parent}/{query_name}.sql"
+            f"Query file not found: {query_file}. Expected location: {query_file.parent}/{query_name}.sql"
         )
 
     try:
@@ -127,33 +128,27 @@ def normalize_month_param(value: str | None, param_name: str) -> str | None:
 
 
 def resolve_despesas_date_range(
-    mes_fim: str,
     data_inicio: str | None = DEFAULT_DESPESAS_DATA_INICIO,
     data_fim: str | None = None,
 ) -> tuple[str, str]:
     """Resolve the inclusive ``data_envio`` range for ``files_pdfs_download``.
 
-    When ``data_fim`` is ``None`` or empty, resolves to the last calendar day of ``mes_fim``.
+    When ``data_fim`` is ``None`` or empty, resolves to today's date in ``America/Sao_Paulo``
+    so backfilling older months never shrinks newer rows in ``files_pdfs_download``.
 
-    :param mes_fim: End month in ``YYYY-MM-DD`` format.
     :param data_inicio: Inclusive start date in ``YYYY-MM-DD`` format.
     :param data_fim: Optional inclusive end date in ``YYYY-MM-DD`` format.
     :returns: Tuple ``(data_inicio, data_fim)`` as normalized ``YYYY-MM-DD`` strings.
     :raises TypeError: If any date parameter is not ``str | None``.
     :raises ValueError: If required dates are missing, invalid, or ``data_inicio > data_fim``.
     """
-    parsed_mes_fim = parse_date_param(mes_fim, "mes_fim")
-    if parsed_mes_fim is None:
-        raise ValueError("mes_fim cannot be None or empty.")
-
     parsed_inicio = parse_date_param(data_inicio, "data_inicio_despesas")
     if parsed_inicio is None:
         raise ValueError("data_inicio_despesas cannot be None or empty.")
 
     parsed_fim = parse_date_param(data_fim, "data_fim_despesas")
     if parsed_fim is None:
-        last_day = calendar.monthrange(parsed_mes_fim.year, parsed_mes_fim.month)[1]
-        parsed_fim = date(parsed_mes_fim.year, parsed_mes_fim.month, last_day)
+        parsed_fim = datetime.now(SP_TZ).date()
 
     if parsed_inicio > parsed_fim:
         raise ValueError(
@@ -357,9 +352,7 @@ def refresh_files_pdfs_download(
     if parsed_fim is None:
         raise ValueError("data_fim cannot be None or empty.")
     if parsed_inicio > parsed_fim:
-        raise ValueError(
-            f"data_inicio ({parsed_inicio.isoformat()}) must be <= data_fim ({parsed_fim.isoformat()})."
-        )
+        raise ValueError(f"data_inicio ({parsed_inicio.isoformat()}) must be <= data_fim ({parsed_fim.isoformat()}).")
 
     run_timestamp = updated_at or datetime.now(timezone.utc)
     if run_timestamp.tzinfo is None:
@@ -395,10 +388,7 @@ def refresh_files_pdfs_download(
         result = client.query(query, job_config=job_config).result()
         raw_total_rows = getattr(result, "total_rows", None)
         total_rows = raw_total_rows if isinstance(raw_total_rows, int) else None
-        logger.info(
-            f"Successfully updated {table_ref}"
-            + (f" ({total_rows} rows)" if total_rows is not None else "")
-        )
+        logger.info(f"Successfully updated {table_ref}" + (f" ({total_rows} rows)" if total_rows is not None else ""))
         return {
             "table": table_ref,
             "data_inicio": parsed_inicio.isoformat(),

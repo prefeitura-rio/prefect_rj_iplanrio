@@ -75,27 +75,6 @@ def save_pdf_to_gcs(
     return blob_name
 
 
-def pdf_exists_in_gcs(
-    filename: str, mes_envio: str, bucket_name: str, base_path: str = "staging/brutos_osinfo_mongo"
-) -> bool:
-    """Check if PDF already exists in GCS.
-
-    :param filename: Filename without extension.
-    :param mes_envio: Month of sending in ``YYYY-MM-DD`` format.
-    :param bucket_name: GCS bucket name.
-    :param base_path: Base path in GCS bucket.
-    :returns: ``True`` if PDF exists in GCS, ``False`` otherwise.
-    """
-    blob_name = f"{base_path}/files_pdfs/mes_envio={mes_envio}/{filename}"
-
-    client = get_storage_client()
-    exists = client.bucket(bucket_name).blob(blob_name).exists()
-
-    if exists:
-        logger.debug(f"PDF already exists in GCS: {blob_name}")
-    return exists
-
-
 def list_existing_pdfs_by_month(
     meses_envio: set[str] | list[str],
     bucket_name: str,

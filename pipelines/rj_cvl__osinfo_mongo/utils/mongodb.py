@@ -6,6 +6,7 @@ database wrapper (which pins basedosdados==2.0.0b23 while other pipelines
 require basedosdados==2.0.3).
 """
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -48,12 +49,14 @@ def get_mongo_connection(mongo_config: MongoConnectionConfig) -> MongoClient:
     :param mongo_config: MongoDB connection configuration.
     :returns: Connected ``pymongo.MongoClient`` instance.
     """
-    connection_string = (
-        f"mongodb://{mongo_config.user}:{mongo_config.password}@"
-        f"{mongo_config.hostname}:{mongo_config.port}/{mongo_config.database}"
-        f"?authSource={mongo_config.auth_source}"
+    client: MongoClient = MongoClient(
+        host=mongo_config.hostname,
+        port=int(mongo_config.port),
+        username=mongo_config.user,
+        password=mongo_config.password,
+        authSource=mongo_config.auth_source,
+        serverSelectionTimeoutMS=5000,
     )
-    client: MongoClient = MongoClient(connection_string, serverSelectionTimeoutMS=5000)
     client.server_info()  # force connection check (fail fast on bad credentials/network)
     return client
 
@@ -137,7 +140,8 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
         close_mongo_connection(client)
 
     result = {
-        filename: [str(files_id) for _, files_id in sorted(versions, reverse=True)] for filename, versions in found.items()
+        filename: [str(files_id) for _, files_id in sorted(versions, reverse=True)]
+        for filename, versions in found.items()
     }
     logger.info(f"Total unique filenames mapped: {len(result)}")
     n_multi = sum(1 for ids in result.values() if len(ids) > 1)
@@ -193,8 +197,6 @@ def decode_base64_data(value: Any) -> Any:
     :param value: Value from MongoDB chunk data column (may be ``str``, ``bytes``, or other).
     :returns: Decoded bytes if ``value`` was a base64 string, otherwise the original value.
     """
-    import base64
-
     if isinstance(value, bytes):
         return value
     if isinstance(value, str):
@@ -210,7 +212,12 @@ def decode_base64_data(value: Any) -> Any:
     wait=wait_exponential(multiplier=1, min=1, max=2),
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
 )
-def fetch_chunks_batch(client: MongoClient, database: str, files_ids: list[str], mongo_batch_size: int = 20000) -> pd.DataFrame:
+def fetch_chunks_batch(
+    client: MongoClient,
+    database: str,
+    files_ids: list[str],
+    mongo_batch_size: int = 20000,
+) -> pd.DataFrame:
     """Fetch chunk documents for a batch of ``files_id`` values from MongoDB with pagination.
 
     Uses a single ``$in`` query for the whole batch (validated production pattern),
@@ -239,7 +246,7 @@ def fetch_chunks_batch(client: MongoClient, database: str, files_ids: list[str],
 
     while True:
         documents = list(collection.find(query).skip(skip).limit(mongo_batch_size))
-        
+
         if not documents:
             break
 
