@@ -24,7 +24,7 @@ with
     select
       a.id_solicitacao,
       a.cns_paciente,
-      a.procedimento,
+      a.procedimento_whatsapp,
       a.data_agendamento,
       a.hora_agendamento,
       a.data_autorizacao,
@@ -36,7 +36,14 @@ with
       date_diff(a.data_agendamento, p.hoje, day) as dias_para_atendimento
     from `rj-sms.projeto_whatsapp.agendamentos_sisreg_v2` as a
     cross join parametros as p
-    where a.cnes_unidade in ('2970643', '2970619', '2970627')
+    where a.cnes_unidade in (
+        '2970643', '2970619', '2970627',
+        '2280299', '2270242', '2270714', '6023983', '2277328', '2280183', '2270250',
+        '2288346', '6873960', '9079939', '2291274', '4325508', '8205590', '5440203',
+        '7027397', '2269953', '2277298', '2708426', '9057706', '4030990', '6028233',
+        '6023975', '2277301'
+      )
+      and a.enviar_whatsapp
       and a.data_agendamento between date_add(p.hoje, interval 1 day)
         and date_add(p.hoje, interval 60 day)
     qualify row_number() over (
@@ -157,10 +164,8 @@ with
     select
       cpf,
       nome as nome_sobrenome,
-      case
-        when regexp_contains(upper(procedimento), r'CONSULTA') then 'consulta'
-        else 'procedimento'
-      end as tipo_atendimento,
+      -- Nome do procedimento para o paciente (de-para da SMS, não expõe o diagnóstico)
+      procedimento_whatsapp as tipo_atendimento,
       format_date('%d/%m/%Y', data_agendamento) as data,
       format_time('%H:%M', hora_agendamento) as horario,
       concat(local, " - ", endereco) as unidade,
