@@ -23,6 +23,7 @@ from iplanrio.pipelines_utils.env import getenv_or_action
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 from prefect import task  # pylint: disable=E0611, E0401
 from prefect.exceptions import PrefectException  # pylint: disable=E0611, E0401
+from prefect_rj_iplanrio.logging import get_logger
 from prefect_rj_iplanrio.sql import load_query
 from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 from pytz import timezone
@@ -45,6 +46,33 @@ from pipelines.rj_crm__disparo_template.utils.whitelist import (
     normalize_numbers,
     validate_environment_config,
 )
+
+logger = get_logger(__name__)
+
+
+def describe_dataframe(df: pd.DataFrame | None) -> str:
+    """Resume um DataFrame em quantidade de linhas e nomes de colunas, sem nenhum valor.
+
+    Os DataFrames do disparo trazem CPF, telefone, nome e dados de dívida/saúde do
+    cidadão: para log, use este resumo em vez de ``head()``/``to_dict()``.
+
+    :param df: DataFrame a resumir; ``None`` é tratado como vazio.
+    :returns: Texto como ``"3 linha(s), colunas=['cpf', 'telefone']"``.
+    """
+    if df is None:
+        return "0 linha(s), colunas=[]"
+    return f"{len(df)} linha(s), colunas={[str(column) for column in df.columns]}"
+
+
+def _keys_of(destination: Any) -> list[str]:
+    """Devolve só os nomes dos campos de um destinatário, para log sem valores.
+
+    :param destination: Destinatário lido da query (normalmente um ``dict``).
+    :returns: Nomes dos campos em ordem alfabética, ou lista vazia se não for ``dict``.
+    """
+    if not isinstance(destination, dict):
+        return []
+    return sorted(str(key) for key in destination)
 
 
 @task
@@ -611,7 +639,7 @@ def get_destinations(
             log("No destinations found from query. Returning empty list.")
             return []
 
-        log(f"Resposta da query: {destinations_df.iloc[0]}")
+        log(f"Resposta da query: {describe_dataframe(destinations_df)}")
         
         # Pega a primeira coluna (que deve ser o JSON STRING)
         destinations_list = destinations_df.iloc[:, 0].tolist()
@@ -624,10 +652,10 @@ def get_destinations(
             return []
 
     if destinations:
-        print(f"Exemplo de destino antes da normalização: {destinations[0]}")
+        logger.info("Chaves do primeiro destino antes da normalização: %s", _keys_of(destinations[0]))
         # Normaliza as chaves (ex: EXTERNALID -> cpf, celular_disparo -> telefone)
         destinations = [normalize_keys(d) for d in destinations]
-        print(f"Exemplo de destino após a normalização: {destinations[0]}")
+        logger.info("Chaves do primeiro destino após a normalização: %s", _keys_of(destinations[0]))
 
         validated_destinations, validation_stats = validate_destinations(destinations)
         log_validation_summary(validation_stats, "get_destinations")
