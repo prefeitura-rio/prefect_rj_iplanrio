@@ -10,9 +10,13 @@ import json
 import ast
 import os
 
+from prefect_rj_iplanrio.logging import get_logger
+
 from pipelines.rj_pic__disparos_email.engine import TemplateEngine
 from pipelines.rj_pic__disparos_email.engine import EmailSender
 from pipelines.rj_pic__disparos_email.env import FILTER_EMAILS
+
+logger = get_logger(__name__)
 
 
 @task(log_prints=True)
@@ -60,8 +64,14 @@ def read_bigquery_task(
         # Inicializa cliente do BigQuery
         client = bigquery.Client(project=project_id)
 
-        # Executa query
-        print(f"Executando query no BigQuery:\n{query}")
+        # Executa query (sem a lista de e-mails do filtro, que é dado pessoal)
+        logger.info(
+            "Executando query no BigQuery em %s.%s.%s (filtro de e-mails: %d)",
+            project_id,
+            dataset_id,
+            table_id,
+            len(lista_emails) if "@" in FILTER_EMAILS else 0,
+        )
         query_job = client.query(query)
         results = query_job.result()
 
@@ -79,7 +89,7 @@ def read_bigquery_task(
         return rows
 
     except Exception as e:
-        print(f"Erro ao ler dados do BigQuery: {e}")
+        logger.error("Erro ao ler dados do BigQuery: %s", type(e).__name__)
         raise
 
 
@@ -109,7 +119,7 @@ def process_email_task(
         print(f"Linha {idx}: E-mail vazio, pulando...")
         return False
 
-    print(f"\n[{idx}/{total}] Processando: {nome} ({email})")
+    logger.info("[%d/%d] Processando destinatário", idx, total)
 
     try:
         # Parseia o campo 'dados' que pode vir como string JSON ou representação Python
@@ -125,8 +135,7 @@ def process_email_task(
                     # Se falhar, tenta como representação Python (aspas simples)
                     alunos = ast.literal_eval(dados_str)
                 except (ValueError, SyntaxError) as e:
-                    print(f"Erro ao parsear dados na linha {idx}: {e}")
-                    print(f"Conteúdo: {dados_str[:200]}...")
+                    logger.warning("Erro ao parsear dados na linha %d: %s", idx, type(e).__name__)
                     alunos = []
 
         # Garante que alunos é uma lista
@@ -157,7 +166,6 @@ def process_email_task(
             to_email=email,
             subject=email_subject,
             html_body=html_body,
-            recipient_name=nome,
         )
         if success:
             print(f"  ✅ Enviado com sucesso")
@@ -167,6 +175,5 @@ def process_email_task(
             return False
 
     except Exception as e:
-        print(f"Erro ao processar linha {idx} ({email}): {e}")
-        print(f"  ❌ Erro: {e}")
+        logger.error("Erro ao processar linha %d: %s", idx, type(e).__name__)
         return False
