@@ -7,7 +7,7 @@ with
     -- ===================== PARÂMETROS =====================
     parametros as (
         select
-            15000 as raio_metros,
+            4000 as raio_metros,
             500 as tolerancia_bairro_metros,  -- lat/lon até X m do polígono do bairro informado
             3000 as tolerancia_cep_metros  -- lat/lon até X m do centroide do CEP informado
     ),
@@ -15,8 +15,10 @@ with
     praca as (
         select
             st_geogpoint(
-                -43.4508184035931, -23.016013775645895
-            ) as geo_praca  -- Praça Augusto Ruschi - Recreio dos Bandeirantes
+                -- -43.4508184035931, -23.016013775645895  -- Praça Augusto Ruschi - Recreio dos Bandeirantes
+                -43.34637299999999, -22.945381899694816 -- Supermercado Rede Economia Estrada do Gabinal, nº 433 - Freguesia
+            ) as geo_praca
+            
     ),
 
     -- ===================== TUTORES DA TABELA PET =====================
@@ -27,6 +29,7 @@ with
             string_agg(distinct pet.animal_nome, ', ') as animais_nomes
         from `rj-rmi.rmi_dados_mestres.pet` as p, unnest(p.pet) as pet
         where pet.microchip_numero is not null and trim(pet.microchip_numero) != ''
+        and pet.especie_nome in ("CANINA", "FELINA")
         group by p.cpf
     ),
 
@@ -199,9 +202,9 @@ select
         ) AS nome_sobrenome,
     'Programa Animal Cidadão' as projeto,
     'vacinação antirrábica e microchipagem pra cães e gatos' as descricao,
-    '09/12 (qua)' as data,
+    '12/12 (sab)' as data,
     '09h às 12h' as horario,
-    'Praça Augusto Ruschi - Recreio dos Bandeirantes' as local,
+    'Supermercado Rede Economia Estrada do Gabinal, nº 433 - Freguesia' as local,
     -- tp.qtd_animais_microchipados,
     -- tp.animais_nomes,
     -- case
@@ -234,7 +237,8 @@ where
         d.distancia_sisbicho_metros <= d.raio_metros
         or d.distancia_rmi_metros <= d.raio_metros
     )
-order by least(
-    coalesce(d.distancia_sisbicho_metros, 1e12),
-    coalesce(d.distancia_rmi_metros, 1e12)
-)
+-- order by rmi_bairro
+-- least(
+--     coalesce(d.distancia_sisbicho_metros, 1e12),
+--     coalesce(d.distancia_rmi_metros, 1e12)
+-- )
