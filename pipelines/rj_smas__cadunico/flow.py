@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ruff: noqa: PLR0913
 """
-Dump CADUNICO TO BQ..
+Dump CADUNICO TO BQ....
 """
 
 from iplanrio.pipelines_utils.env import inject_bd_credentials
@@ -23,11 +23,11 @@ from pipelines.rj_smas__cadunico.tasks import (
 def rj_smas__cadunico(
     raw_bucket: str = "rj-smas",
     raw_prefix_area: str = "raw/protecao_social_cadunico/registro_familia",
-    staging_bucket: str = "rj-iplanrio",
+    staging_bucket: str = "rj-smas-cadunico",
     table_id: str = "registro_familia",
     layout_table_id: str = "layout",
     dataset_id: str = "brutos_cadunico",
-    max_concurrent: int = 3,
+    max_concurrent: int = 1,
     force_create_models: bool = False,
     git_repository_path="https://github.com/prefeitura-rio/queries-rj-iplanrio",
     branch="cadunico",
@@ -36,11 +36,12 @@ def rj_smas__cadunico(
 ):
     """
     Pipeline otimizada do CadÚnico:
-    1. Verifica partições existentes em staging
+    1. Verifica partições existentes em staging.
     2. Compara com arquivos em raw
-    3. Processa, cria tabela e faz upload de cada arquivo individualmente
+    3. Processa `max_concurrent` ZIPs por vez (padrão 1): baixa, extrai, sobe para
+       staging e apaga os arquivos locais. O primeiro erro para a pipeline.
     """
-    staging_prefix_area = f"staging/{dataset_id}/{table_id}"
+    staging_prefix_area = f"staging/{dataset_id}/{table_id}/"
 
     injected_credential = inject_bd_credentials()
 
@@ -59,17 +60,18 @@ def rj_smas__cadunico(
     )
     need_to_ingest = need_to_ingest_task(files_to_ingest=files_to_ingest)
     # Verificar se há arquivos para ingerir
+    injected_files = None
     if need_to_ingest:
-        # Processar arquivos de forma assíncrona com upload imediato
+        # Processar `max_concurrent` ZIPs por vez, apagando os arquivos locais de cada um
         injected_files = ingest_files_task(
             files_to_ingest=files_to_ingest,
             bucket_name=raw_bucket,
             dataset_id=dataset_id,
             table_id=table_id,
+            staging_bucket=staging_bucket,
             max_concurrent=max_concurrent,
             wait_for=[need_to_ingest],
         )
-    injected_files = False
     if need_to_ingest or force_create_models:
         repository_path = download_repository_task(
             git_repository_path=git_repository_path,
