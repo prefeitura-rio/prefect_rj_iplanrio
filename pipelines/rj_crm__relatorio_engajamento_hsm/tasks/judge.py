@@ -9,7 +9,10 @@ seleciona_para_juiz.
 
 Lote que falha (rede, JSON inválido) é tentado mais 1 vez; se falhar de novo, as
 conversas dele ficam sem veredito (fora do cálculo de precisão — o relatório mostra
-quantas foram julgadas de fato)."""
+quantas foram julgadas de fato).
+
+BF_KEY desativada no Bifrost (KeyInativaError) não vira lote sem veredito: sobe na primeira
+recusa e derruba a solicitação, sem tentar os outros lotes."""
 
 from __future__ import annotations
 
@@ -30,7 +33,11 @@ from pipelines.rj_crm__relatorio_engajamento_hsm.config import (
     VEREDITOS_VALIDOS,
 )
 from pipelines.rj_crm__relatorio_engajamento_hsm.tasks.extract import textos_hsm_prompt
-from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import BifrostClient, max_output_tokens_para
+from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import (
+    BifrostClient,
+    KeyInativaError,
+    max_output_tokens_para,
+)
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.catalogo import CatalogoCategorias
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.texto import strip_code_fence
 
@@ -106,6 +113,8 @@ def _julga_lote(lote: pd.DataFrame, bifrost: BifrostClient, catalogo: CatalogoCa
             )
             texto = BifrostClient.extract_text(resposta)
             return interpreta_resposta_lote(json.loads(strip_code_fence(texto), strict=False), lote, catalogo)
+        except KeyInativaError:
+            raise
         except Exception as exc:  # tenta o lote de novo; depois desiste só deste lote
             ultimo_erro = exc
             print(f"  [FALHA LOTE JUIZ] tentativa {tentativa}/{_TENTATIVAS_LOTE}, {len(lote)} conversa(s): {exc}")
