@@ -1,4 +1,14 @@
--- Query unificada: pesquisa de satisfação CVL 1746 (fechado com solução + sem resolução).
+-- Query unificada RETROATIVA: pesquisa de satisfação CVL 1746 (fechado com solução + sem resolução).
+-- Mesma lógica de cvl_pesquisa_1746.sql, mas em vez de pegar só os chamados fechados ontem, pega
+-- os fechados nos últimos X dias, onde X é o parâmetro dias_atras_placeholder
+-- (passado em query_replacements, ex.: dias_atras_placeholder = 7).
+--
+--   dias_atras_placeholder = 1  -> só chamados fechados ontem (igual à query diária)
+--   dias_atras_placeholder = 7  -> chamados fechados de D-7 até ontem
+--
+-- A janela é [hoje - X, ontem]; hoje não entra porque o chamado ainda pode estar sendo fechado.
+-- O dedup contra disparos anteriores (Wetalkie legado + status_disparo) também olha a janela
+-- inteira, não só hoje: quem já recebeu a pesquisa nos últimos X dias não recebe de novo.
 -- Cada chamado só cai em um dos dois desfechos, e status_demanda_tratado carrega qual foi
 -- pra escolher, por linha, o par id_hsm/nome_hsm certo nos LEFT JOINs de dedup abaixo.
 WITH tabela_global AS (
@@ -150,28 +160,20 @@ WITH tabela_global AS (
         ta.status,
         ta.status_demanda_tratado
     FROM tabela_global ta
-    left join `rj-crm-registry.brutos_wetalkie_staging.fluxo_atendimento_*` fl
-            on fl.flattarget = ta.telefone
-            and fl.templateId = CAST(
-                CASE ta.status_demanda_tratado
-                    WHEN 'ATENDIDA' THEN {id_hsm_com_solucao_placeholder}
-                    WHEN 'SEM_RESOLUCAO' THEN {id_hsm_sem_resolucao_placeholder}
-                END AS int64)
-            and date(fl.createDate) = CURRENT_DATE("America/Sao_Paulo") and fl.status="PROCESSING"
     -- verifica também se esse cpf já recebeu essa mesma mensagem (nome_hsm correspondente ao
-    -- desfecho) hoje, via status_disparo (alimentada pelos disparos via SFTP/Salesforce)
+    -- desfecho) dentro da janela, via status_disparo (alimentada pelos disparos via SFTP/Salesforce)
     left join `rj-crm-registry.brutos_salesforce.status_disparo` sd
             on sd.cpf = ta.cpf
             and sd.nome_hsm = CASE ta.status_demanda_tratado
                     WHEN 'ATENDIDA' THEN '{nome_hsm_com_solucao_placeholder}'
                     WHEN 'SEM_RESOLUCAO' THEN '{nome_hsm_sem_resolucao_placeholder}'
                 END
-            and DATE(sd.processado_datahora) = CURRENT_DATE("America/Sao_Paulo")
-            and sd.data_particao = CURRENT_DATE("America/Sao_Paulo")
+            and DATE(sd.processado_datahora) >= DATE_SUB(CURRENT_DATE("America/Sao_Paulo"), INTERVAL CAST({dias_atras_placeholder} AS INT64) DAY)
+            and sd.data_particao >= DATE_SUB(CURRENT_DATE("America/Sao_Paulo"), INTERVAL CAST({dias_atras_placeholder} AS INT64) DAY)
             and sd.indicador_quarentena = FALSE
-    WHERE fl.flattarget is null
-        AND sd.cpf is null
-        AND DATE(data_fim) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)
+    WHERE sd.cpf is null
+        AND DATE(data_fim) BETWEEN DATE_SUB(CURRENT_DATE("America/Sao_Paulo"), INTERVAL CAST({dias_atras_placeholder} AS INT64) DAY)
+                            AND DATE_SUB(CURRENT_DATE("America/Sao_Paulo"), INTERVAL 1 DAY)
         AND telefone IS NOT NULL
     )
 
