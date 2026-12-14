@@ -18,9 +18,8 @@ def fase(nome: str, **dados: Any) -> str:
     """Imprime e devolve a linha ``[fase] nome chave=valor``. Valores sem espaço."""
     partes = [f"[fase] {nome}"]
     for chave, valor in dados.items():
-        if isinstance(valor, bool):
-            valor = "sim" if valor else "nao"
-        partes.append(f"{chave}={str(valor).replace(' ', '_')}")
+        texto = ("sim" if valor else "nao") if isinstance(valor, bool) else str(valor)
+        partes.append(f"{chave}={texto.replace(' ', '_')}")
     linha = " ".join(partes)
     print(linha)
     return linha
