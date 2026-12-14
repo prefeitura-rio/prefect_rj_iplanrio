@@ -7,30 +7,48 @@ require basedosdados==2.0.3).
 """
 
 import base64
-from dataclasses import dataclass
-from datetime import datetime
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
 from bson import ObjectId
+from iplanrio.pipelines_utils.env import get_database_username_and_password_from_secret_env
 from pymongo import MongoClient
 from pymongo.errors import AutoReconnect, NetworkTimeout
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from .log import get_logger
-from .pdf import chunk_list
+from pipelines.rj_cvl__osinfo_mongo.constants import DEFAULT_DB_AUTH_SOURCE
+from pipelines.rj_cvl__osinfo_mongo.utils.pdf import chunk_list
+from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
+
+MIN_UPLOAD_DATE = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MONGO_IN_BATCH_SIZE = 2000
+CHUNK_LOG_INTERVAL = 100_000
+
+
+@dataclass(frozen=True)
+class MongoEndpoint:
+    """Group non-secret MongoDB connection parameters and Infisical secret path."""
+
+    host: str
+    port: str
+    database: str
+    auth_source: str
+    infisical_secret_path: str
 
 
 @dataclass(frozen=True)
 class MongoConnectionConfig:
-    """MongoDB connection configuration.
+    """Store MongoDB connection configuration without exposing passwords in ``repr``.
 
     :param hostname: MongoDB server hostname/IP.
     :param port: MongoDB server port.
     :param user: MongoDB username.
-    :param password: MongoDB password.
+    :param password: MongoDB password (redacted in ``repr``).
     :param database: MongoDB database name.
     :param auth_source: Authentication source database (default: ``"OSINFO_FILES"``).
     """
@@ -38,9 +56,36 @@ class MongoConnectionConfig:
     hostname: str
     port: str
     user: str
-    password: str
+    password: str = field(repr=False)
     database: str
-    auth_source: str = "OSINFO_FILES"
+    auth_source: str = DEFAULT_DB_AUTH_SOURCE
+
+
+def build_mongo_config(endpoint: MongoEndpoint) -> MongoConnectionConfig:
+    """Assemble ``MongoConnectionConfig`` using Infisical environment secrets.
+
+    Uses ``<SECRET_PATH>__DB_HOST`` when present in the environment, falling back
+    to ``endpoint.host`` until the host secret is provisioned in Infisical.
+
+    :param endpoint: MongoDB endpoint coordinates and Infisical secret path.
+    :returns: Immutable connection configuration with redacted password ``repr``.
+    :raises ValueError: If required secret keys cannot be resolved.
+    """
+    secrets = get_database_username_and_password_from_secret_env(secret_path=endpoint.infisical_secret_path)
+    normalized_path = endpoint.infisical_secret_path.upper().replace("-", "_").replace("/", "")
+    host_from_secret = os.environ.get(f"{normalized_path}__DB_HOST")
+    hostname = host_from_secret or endpoint.host
+    if not hostname:
+        raise ValueError("MongoDB host cannot be empty.")
+
+    return MongoConnectionConfig(
+        hostname=hostname,
+        port=endpoint.port,
+        user=secrets["DB_USERNAME"],
+        password=secrets["DB_PASSWORD"],
+        database=endpoint.database,
+        auth_source=endpoint.auth_source,
+    )
 
 
 def get_mongo_connection(mongo_config: MongoConnectionConfig) -> MongoClient:
@@ -48,6 +93,9 @@ def get_mongo_connection(mongo_config: MongoConnectionConfig) -> MongoClient:
 
     :param mongo_config: MongoDB connection configuration.
     :returns: Connected ``pymongo.MongoClient`` instance.
+    :raises ValueError: If ``mongo_config.port`` is not a valid integer string.
+    :raises pymongo.errors.ServerSelectionTimeoutError: If the server is unreachable within 5s.
+    :raises pymongo.errors.OperationFailure: If authentication or ``server_info()`` fails.
     """
     client: MongoClient = MongoClient(
         host=mongo_config.hostname,
@@ -74,6 +122,9 @@ def check_mongo_indexes(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
 
     :param mongo_config: MongoDB connection configuration.
     :returns: Dictionary mapping collection name -> ``index_information()`` result.
+    :raises ValueError: If ``mongo_config.port`` is not a valid integer string.
+    :raises pymongo.errors.ServerSelectionTimeoutError: If the server is unreachable.
+    :raises pymongo.errors.OperationFailure: If authentication or index inspection fails.
     """
     client = get_mongo_connection(mongo_config)
     try:
@@ -86,7 +137,7 @@ def check_mongo_indexes(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
         close_mongo_connection(client)
 
     for collection, index_info in indexes.items():
-        logger.warning(f"Indexes on {collection}: {index_info}")
+        logger.warning("Indexes on %s: %s", collection, index_info)
 
     return indexes
 
@@ -95,6 +146,7 @@ def check_mongo_indexes(mongo_config: MongoConnectionConfig) -> dict[str, dict]:
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=2),
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
+    reraise=True,
 )
 def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnectionConfig) -> dict[str, list[str]]:
     """Map filenames to MongoDB ``files_id`` values.
@@ -106,12 +158,17 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
     :param mongo_config: MongoDB connection configuration.
     :returns: Dictionary mapping filename -> list of ``files_id`` (newest upload first
         by ``uploadDate``, ties broken by ``_id``).
+    :raises ValueError: If ``mongo_config.port`` is invalid.
+    :raises pymongo.errors.ServerSelectionTimeoutError: If MongoDB is unreachable.
+    :raises pymongo.errors.OperationFailure: If authentication or query fails.
+    :raises pymongo.errors.AutoReconnect: If connection drops after retry exhaustion.
+    :raises pymongo.errors.NetworkTimeout: If MongoDB query times out after retry exhaustion.
     """
     if not filenames:
         logger.warning("No filenames provided for lookup")
         return {}
 
-    logger.info(f"Mapping {len(filenames)} filenames to files_id in MongoDB (sequential, batched)")
+    logger.info("Mapping %s filenames to files_id in MongoDB (sequential, batched)", len(filenames))
 
     client = get_mongo_connection(mongo_config)
     found: dict[str, list[tuple]] = {}
@@ -119,23 +176,27 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
     try:
         db = client[mongo_config.database]
         collection = db["FILES.files"]
-        batches = chunk_list(filenames, 2000)
+        batches = chunk_list(filenames, MONGO_IN_BATCH_SIZE)
 
         for batch_idx, batch_filenames in enumerate(batches):
-            logger.info(f"Processing filename batch {batch_idx + 1}/{len(batches)} ({len(batch_filenames)} files)")
+            logger.info("Processing filename batch %s/%s (%s files)", batch_idx + 1, len(batches), len(batch_filenames))
 
             query = {"filename": {"$in": batch_filenames}}
             documents = list(collection.find(query, {"_id": 1, "filename": 1, "uploadDate": 1}))
 
             for doc in documents:
                 filename = doc.get("filename")
-
                 if filename is None:
                     continue
 
-                found.setdefault(filename, []).append((doc.get("uploadDate") or datetime.min, doc["_id"]))
+                raw_dt = doc.get("uploadDate")
+                if isinstance(raw_dt, datetime):
+                    upload_dt = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=timezone.utc)
+                else:
+                    upload_dt = MIN_UPLOAD_DATE
+                found.setdefault(filename, []).append((upload_dt, doc["_id"]))
 
-            logger.info(f"Batch {batch_idx + 1}: found {len(documents)} documents")
+            logger.info("Batch %s: found %s documents", batch_idx + 1, len(documents))
     finally:
         close_mongo_connection(client)
 
@@ -143,10 +204,10 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
         filename: [str(files_id) for _, files_id in sorted(versions, reverse=True)]
         for filename, versions in found.items()
     }
-    logger.info(f"Total unique filenames mapped: {len(result)}")
+    logger.info("Total unique filenames mapped: %s", len(result))
     n_multi = sum(1 for ids in result.values() if len(ids) > 1)
     if n_multi:
-        logger.info(f"{n_multi} filenames have more than one version in MongoDB; the newest one is used")
+        logger.info("%s filenames have more than one version in MongoDB; the newest one is used", n_multi)
     return result
 
 
@@ -154,6 +215,7 @@ def map_filenames_to_files_ids(filenames: list[str], mongo_config: MongoConnecti
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=2),
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
+    reraise=True,
 )
 def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) -> dict[str, dict]:
     """Fetch the size in bytes (GridFS ``length``) and ``md5`` of each file from ``FILES.files``.
@@ -163,6 +225,12 @@ def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) 
     :param files_ids: ``files_id`` values (as strings) to look up.
     :param mongo_config: MongoDB connection configuration.
     :returns: Dictionary mapping ``files_id`` -> ``{"length": int | None, "md5": str | None}``.
+    :raises ValueError: If ``mongo_config.port`` is invalid.
+    :raises bson.errors.InvalidId: If any ``files_id`` cannot be parsed as a BSON ``ObjectId``.
+    :raises pymongo.errors.ServerSelectionTimeoutError: If MongoDB is unreachable.
+    :raises pymongo.errors.OperationFailure: If authentication or query fails.
+    :raises pymongo.errors.AutoReconnect: If connection drops after retry exhaustion.
+    :raises pymongo.errors.NetworkTimeout: If MongoDB query times out after retry exhaustion.
     """
     if not files_ids:
         return {}
@@ -172,7 +240,7 @@ def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) 
 
     try:
         collection = client[mongo_config.database]["FILES.files"]
-        for batch in chunk_list(files_ids, 2000):
+        for batch in chunk_list(files_ids, MONGO_IN_BATCH_SIZE):
             query = {"_id": {"$in": [ObjectId(files_id) for files_id in batch]}}
             for doc in collection.find(query, {"_id": 1, "length": 1, "md5": 1}):
                 length = doc.get("length")
@@ -183,7 +251,7 @@ def fetch_files_info(files_ids: list[str], mongo_config: MongoConnectionConfig) 
     finally:
         close_mongo_connection(client)
 
-    logger.info(f"Fetched sizes for {len(info)} of {len(files_ids)} files")
+    logger.info("Fetched sizes for %s of %s files", len(info), len(files_ids))
     return info
 
 
@@ -211,6 +279,7 @@ def decode_base64_data(value: Any) -> Any:
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=2),
     retry=retry_if_exception_type((AutoReconnect, NetworkTimeout)),
+    reraise=True,
 )
 def fetch_chunks_batch(
     client: MongoClient,
@@ -218,17 +287,20 @@ def fetch_chunks_batch(
     files_ids: list[str],
     mongo_batch_size: int = 20000,
 ) -> pd.DataFrame:
-    """Fetch chunk documents for a batch of ``files_id`` values from MongoDB with pagination.
+    """Fetch chunk documents for a batch of ``files_id`` values from MongoDB with ordered pagination.
 
-    Uses a single ``$in`` query for the whole batch (validated production pattern),
-    with internal pagination to avoid memory exhaustion on large batches.
-    Automatically retries up to 2 times on transient MongoDB connection errors.
+    Uses a single ``$in`` query for the whole batch sorted by ``_id`` ascending before
+    ``skip``/``limit`` so multi-page reads never skip or duplicate chunks.
 
     :param client: Connected ``pymongo.MongoClient`` instance reused across the batch.
     :param database: MongoDB database name.
     :param files_ids: List of ``files_id`` values (as strings) to fetch chunks for.
     :param mongo_batch_size: Number of chunks to fetch per page (default: 20000).
     :returns: DataFrame with columns ``n``, ``data``, ``files_id`` (empty if no chunks found).
+    :raises bson.errors.InvalidId: If any ``files_id`` cannot be parsed as a BSON ``ObjectId``.
+    :raises pymongo.errors.AutoReconnect: If connection drops after retry exhaustion.
+    :raises pymongo.errors.NetworkTimeout: If MongoDB query times out after retry exhaustion.
+    :raises pymongo.errors.OperationFailure: If the MongoDB query fails.
     """
     if not files_ids:
         return pd.DataFrame(columns=["n", "data", "files_id"])
@@ -239,13 +311,12 @@ def fetch_chunks_batch(
     files_ids_obj = [ObjectId(fid) for fid in files_ids]
     query = {"files_id": {"$in": files_ids_obj}}
 
-    # Paginate through results to avoid memory exhaustion
     rows = []
     skip = 0
     total_fetched = 0
 
     while True:
-        documents = list(collection.find(query).skip(skip).limit(mongo_batch_size))
+        documents = list(collection.find(query).sort("_id", 1).skip(skip).limit(mongo_batch_size))
 
         if not documents:
             break
@@ -260,17 +331,17 @@ def fetch_chunks_batch(
             )
 
         total_fetched += len(documents)
-        if total_fetched % 100000 == 0:
-            logger.info(f"Fetched {total_fetched:,} chunks so far from {len(files_ids)} files_id...")
+        if total_fetched % CHUNK_LOG_INTERVAL == 0:
+            logger.info("Fetched %s chunks so far from %s files_id...", f"{total_fetched:,}", len(files_ids))
 
         skip += mongo_batch_size
 
     if not rows:
-        logger.warning(f"No chunks found for {len(files_ids)} files_id in this batch")
+        logger.warning("No chunks found for %s files_id in this batch", len(files_ids))
         return pd.DataFrame(columns=["n", "data", "files_id"])
 
     df = pd.DataFrame(rows)
     df["data"] = df["data"].apply(decode_base64_data)
 
-    logger.info(f"Fetched {len(df):,} total chunk rows for {len(files_ids)} files_id")
+    logger.info("Fetched %s total chunk rows for %s files_id", f"{len(df):,}", len(files_ids))
     return df

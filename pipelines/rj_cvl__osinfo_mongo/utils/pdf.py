@@ -7,7 +7,7 @@ import hashlib
 
 import pandas as pd
 
-from .log import get_logger
+from prefect_rj_iplanrio.logging import get_logger
 
 logger = get_logger(__name__)
 
@@ -87,22 +87,24 @@ def reconstruct_pdf_bytes(
     if indices != expected_indices:
         last_idx = len(expected_indices) - 1
         logger.error(
-            f"Non-contiguous or duplicate chunks: expected {len(expected_indices)} "
-            f"chunks 0..{last_idx}, got {indices[:10]}"
+            "Non-contiguous or duplicate chunks: expected %s chunks 0..%s, got %s",
+            len(expected_indices),
+            last_idx,
+            indices[:10],
         )
         raise ValueError(f"Non-contiguous or duplicate chunks: expected 0..{last_idx}, got {indices[:10]}")
 
     pdf_bytes = b"".join(chunks_df["data"])
 
     if expected_length is not None and len(pdf_bytes) != expected_length:
-        logger.error(f"PDF length mismatch: got {len(pdf_bytes)} bytes, expected {expected_length} bytes")
+        logger.error("PDF length mismatch: got %s bytes, expected %s bytes", len(pdf_bytes), expected_length)
         raise ValueError(f"PDF length mismatch: got {len(pdf_bytes)} bytes, expected {expected_length} bytes")
 
     if expected_md5:
         actual_md5 = hashlib.md5(pdf_bytes).hexdigest()
         if actual_md5.lower() != expected_md5.lower():
-            logger.error(f"PDF MD5 mismatch: got {actual_md5}, expected {expected_md5}")
+            logger.error("PDF MD5 mismatch: got %s, expected %s", actual_md5, expected_md5)
             raise ValueError(f"PDF MD5 mismatch: got {actual_md5}, expected {expected_md5}")
 
-    logger.info(f"Reconstructed PDF: {len(pdf_bytes)} bytes from {len(chunks_df)} chunks")
+    logger.info("Reconstructed PDF: %s bytes from %s chunks", len(pdf_bytes), len(chunks_df))
     return pdf_bytes
