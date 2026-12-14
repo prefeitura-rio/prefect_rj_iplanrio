@@ -9,8 +9,8 @@ WITH
     SELECT
       cod_organizacao,
       data_envio,
-      REGEXP_REPLACE(descricao, r'(?i)\.pdf$', '') AS nome_arquivo
-    FROM `rj-cvl.adm_contrato_gestao.despesas`
+      REGEXP_REPLACE(descricao, r'(?i)\.pdf$$', '') AS nome_arquivo
+    FROM `$source_project.$source_dataset.$source_table`
     WHERE
       id_tipo_documento = "1"
       AND data_envio BETWEEN @data_inicio AND @data_fim
@@ -27,7 +27,7 @@ WITH
   ),
   files_pdfs AS (
     SELECT
-      REGEXP_REPLACE(REGEXP_EXTRACT(uri, r'[^/]+$'), r'(?i)\.pdf$', '')
+      REGEXP_REPLACE(REGEXP_EXTRACT(uri, r'[^/]+$$'), r'(?i)\.pdf$$', '')
         AS filename,
       COUNT(*) AS n_arquivos_gcs,
       COUNT(DISTINCT md5_hash) AS n_versoes_gcs,
@@ -36,7 +36,7 @@ WITH
         ORDER BY REGEXP_CONTAINS(uri, r'/mes_envio=') DESC, updated DESC
         LIMIT 1
       )[OFFSET(0)] AS pdf
-    FROM `rj-agent-cgm-triagem-nf.brutos_osinfo_mongo.files_pdfs_metadata`
+    FROM `$project.$dataset_id.$metadata_table_id`
     GROUP BY 1
   )
 SELECT
