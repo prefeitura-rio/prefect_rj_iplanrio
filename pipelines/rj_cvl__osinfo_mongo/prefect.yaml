@@ -37,11 +37,8 @@ deployments:
       job_variables:
         image: "{{ build-image.image_name }}:{{ build-image.tag }}"
         command: uv run --package rj_cvl__osinfo_mongo -- prefect flow-run execute
-        secretName: prefect-jobs-secrets
+        secretName: prefect-jobs-secrets-staging
         image_pull_policy: Always
-        env:
-          # Sem isto o Prefect ignora os loggers da pipeline e só WARNING+ aparece.
-          PREFECT_LOGGING_EXTRA_LOGGERS: pipelines.rj_cvl__osinfo_mongo
   - name: rj-cvl--osinfo-mongo--prod
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_cvl__osinfo_mongo/flow.py:rj_cvl__osinfo_mongo
@@ -57,6 +54,9 @@ deployments:
         command: uv run --package rj_cvl__osinfo_mongo -- prefect flow-run execute
         secretName: prefect-jobs-secrets
         image_pull_policy: Always
-        env:
-          # Sem isto o Prefect ignora os loggers da pipeline e só WARNING+ aparece.
-          PREFECT_LOGGING_EXTRA_LOGGERS: pipelines.rj_cvl__osinfo_mongo
+    # Execucao manual controlada durante o backfill historico; ative (active: true) apos concluir a carga inicial.
+    schedules:
+      - cron: "0 3 1 * *"
+        timezone: America/Sao_Paulo
+        active: false
+        slug: monthly-osinfo-pdfs
