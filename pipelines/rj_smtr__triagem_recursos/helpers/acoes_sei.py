@@ -526,6 +526,15 @@ def primeiro_nome_usuario(nome: str | None) -> str:
     return partes[0] if partes else ""
 
 
+def prefixos_do_nome(nome: str | None) -> list[str]:
+    """Começos do nome, do mais longo ao mais curto (``"Paulo Cesar Silva"`` -> ..., ``"Paulo Cesar"``, ``"Paulo"``).
+
+    Há jarista cujo marcador usa o nome composto (``PAULO CESAR - JULGAR``), não só a primeira palavra.
+    """
+    partes = (nome or "").split()
+    return [" ".join(partes[:n]) for n in range(len(partes), 0, -1)]
+
+
 def modelo_marcador_para_sufixo(modelo_julgar: str, sufixo: str) -> str:
     """Substitui o sufixo final ``JULGAR`` do modelo padrão pelo sufixo desejado.
 
@@ -628,13 +637,21 @@ def resolver_marcador_unico(
     :returns: ``ResolucaoMarcador`` indicando sucesso único, ausência ou ambiguidade.
     """
     modelo = modelo_marcador_para_sufixo(modelo_julgar, sufixo)
-    esperado = modelo.format(
-        nome=usuario.nome,
-        primeiro_nome=primeiro_nome_usuario(usuario.nome),
-        login=usuario.sigla,
-    )
-    alvo = normalizar_texto_sei(esperado)
-    iguais = [m for m in marcadores if normalizar_texto_sei(m.nome) == alvo]
+    def _nome_esperado(primeiro_nome: str) -> str:
+        return modelo.format(nome=usuario.nome, primeiro_nome=primeiro_nome, login=usuario.sigla)
+
+    def _com_nome(nome_marcador: str) -> list[MarcadorUnidadeSEI]:
+        alvo = normalizar_texto_sei(nome_marcador)
+        return [m for m in marcadores if normalizar_texto_sei(m.nome) == alvo]
+
+    # ``{primeiro_nome}`` aceita o começo do nome completo; vale o mais longo que tiver marcador ativo.
+    esperado = _nome_esperado(primeiro_nome_usuario(usuario.nome))
+    if "{primeiro_nome}" in modelo:
+        for prefixo in prefixos_do_nome(usuario.nome):
+            if any(m.ativo for m in _com_nome(_nome_esperado(prefixo))):
+                esperado = _nome_esperado(prefixo)
+                break
+    iguais = _com_nome(esperado)
     ativos = [m for m in iguais if m.ativo]
     if len(ativos) == 1:
         return ResolucaoMarcador(usuario=usuario, esperado=esperado, marcador=ativos[0])
