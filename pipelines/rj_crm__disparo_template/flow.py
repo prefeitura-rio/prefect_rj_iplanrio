@@ -54,6 +54,7 @@ from pipelines.rj_crm__disparo_template.utils.bloqueio import (
     get_blocked_contacts,
 )
 # pylint: disable=E0611, E0401
+from pipelines.rj_crm__disparo_template.utils.fase import fase  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.metrics import (
     DispatchMetrics,
     contar,
@@ -291,6 +292,7 @@ def rj_crm__disparo_template_sf(
             return
 
         print(f"\n⚠️  Query dispatch:\n{query_complete}")
+        fase("query")
 
         # O disparo SF trabalha com o DataFrame plano retornado pela query.
         # A query deve retornar as colunas: telefone, others (lista), e demais campos do disparo.
@@ -324,6 +326,7 @@ def rj_crm__disparo_template_sf(
         validate_sf_dataframe(df, campaign_name)
 
         print(f"Query retornou {len(df)} linhas. Colunas: {list(df.columns)}")
+        fase("filtrando", linhas=len(df))
         metrics.etapa("query", **resumo_query(df))
 
         # Dedup por CPF — base para o loop de retentativas
@@ -450,6 +453,7 @@ def rj_crm__disparo_template_sf(
                     break
 
                 print(f"⚠️  Sleep 3 minutes before retry dispatch.")
+                fase("esperando_retentativa", minutos=3, tentativa=i + 1)
                 time.sleep(3 * 60)
                 print(f"\n⚠️  Starting retry attempt {i} for campaign_name={campaign_name}...")
 
@@ -617,10 +621,12 @@ def rj_crm__disparo_template_sf(
             last_dispatch_date = None
 
             print(f"⚠️  Sleep {sleep_minutes} minuto(s) antes de iniciar. Verifique data e campaign_name!")
+            fase("esperando_envio", minutos=sleep_minutes, destinatarios=len(current_df), lotes=n_batches, tentativa=i + 1)
             time.sleep(sleep_minutes * 60)
         
             for b_idx, batch_df in enumerate(batches):
                 print(f"\n📦 Batch {b_idx + 1}/{n_batches} — {len(batch_df)} destinatários")
+                fase("enviando_lote", lote=b_idx + 1, de=n_batches, destinatarios=len(batch_df))
 
                 # Salva CSV (restrito a telefone/SubscriberKey/de_columns) e registra data do disparo
                 csv_path, dispatch_date = save_csv_for_sftp(
@@ -638,6 +644,7 @@ def rj_crm__disparo_template_sf(
                 )
 
                 print(f"CSV enviado para SFTP: batch {b_idx + 1}/{n_batches} com {len(batch_df)} destinatários (attempt {i + 1}).")
+                fase("lote_enviado", lote=b_idx + 1, de=n_batches, destinatarios=len(batch_df))
 
                 if not test_mode and not batch_df.empty:
                     all_log_dfs.append(
@@ -651,6 +658,7 @@ def rj_crm__disparo_template_sf(
                 # Sleep entre batches (não após o último)
                 if b_idx < n_batches - 1:
                     print(f"⏳ Sleep {batch_sleep_minutes} minuto(s) antes do próximo batch...")
+                    fase("esperando_proximo_lote", minutos=batch_sleep_minutes, proximo=b_idx + 2, de=n_batches)
                     time.sleep(batch_sleep_minutes * 60)
 
             # ------------------------------------------------------------------
@@ -688,6 +696,7 @@ def rj_crm__disparo_template_sf(
 
             elif materialize_after_sftp:
                 print(f"⏳ Aguardando {materialization_sleep_minutes if not test_mode else 5} minutos antes de materializar o modelo dbt int_crm_status_disparo...")
+                fase("esperando_confirmacao", minutos=materialization_sleep_minutes if not test_mode else 5)
                 time.sleep(materialization_sleep_minutes * 60) if not test_mode else time.sleep(5 * 60)
                 github_token = getenv_or_action("GITHUB_TOKEN")
                 git_repository_path = f"https://{github_token}@github.com/prefeitura-rio/queries-rj-crm-registry.git"
@@ -747,6 +756,7 @@ def rj_crm__disparo_template_sf(
         if metrics.status == "iniciado":
             metrics.finalizar("concluido")
         metrics.extra["total_disparado"] = disparados_total
+        fase("fim", status=metrics.status, disparados=disparados_total)
         metrics.extra["test_mode"] = bool(test_mode)
         if not test_mode and metrics_table_id:
             salvar_metricas(metrics, dataset_id=dataset_id, table_id=metrics_table_id, dump_mode=dump_mode)
