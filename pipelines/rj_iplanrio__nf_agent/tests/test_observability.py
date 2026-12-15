@@ -1,33 +1,45 @@
-"""Tests for the run-aware logger wrapper."""
+"""Tests for the shared run-aware logger."""
 
+import logging
 from unittest.mock import MagicMock, patch
 
-from pipelines.rj_iplanrio__nf_agent.utils import observability
+from prefect_rj_iplanrio import logging as shared_logging
 
 
-def test_get_logger_falls_back_outside_run_context():
-    logger = observability.get_logger("some.module")
-    with patch.object(observability, "get_run_logger", side_effect=observability.MissingContextError()):
-        with patch.object(logger, "fallback") as fallback:
-            logger.warning("oi %s", "mundo")
+def test_get_logger_falls_back_outside_run_context() -> None:
+    """Fall back to standard library logger when outside a Prefect run context."""
+    logger = shared_logging.get_logger("some.module")
+    fallback = MagicMock()
+    fallback.level = logging.INFO
+    with (
+        patch.object(shared_logging, "get_run_logger", side_effect=shared_logging.MissingContextError()),
+        patch.object(shared_logging.logging, "getLogger", return_value=fallback),
+    ):
+        logger.warning("oi %s", "mundo")
     fallback.warning.assert_called_once_with("oi %s", "mundo")
 
 
-def test_get_logger_routes_to_run_logger_inside_a_run():
+def test_get_logger_routes_to_run_logger_inside_a_run() -> None:
+    """Forward logs to Prefect run logger when inside an active run context."""
     run_logger = MagicMock()
-    logger = observability.get_logger("some.module")
-    with patch.object(observability, "get_run_logger", return_value=run_logger):
+    logger = shared_logging.get_logger("some.module")
+    with patch.object(shared_logging, "get_run_logger", return_value=run_logger):
         logger.info("processando %d", 3)
     run_logger.info.assert_called_once_with("processando %d", 3)
 
 
-def test_get_logger_reresolves_on_every_call():
-    logger = observability.get_logger("some.module")
+def test_get_logger_reresolves_on_every_call() -> None:
+    """Resolve destination logger dynamically on every log call."""
+    logger = shared_logging.get_logger("some.module")
     first_run_logger = MagicMock()
-    with patch.object(observability, "get_run_logger", return_value=first_run_logger):
+    fallback = MagicMock()
+    fallback.level = logging.INFO
+    with patch.object(shared_logging, "get_run_logger", return_value=first_run_logger):
         logger.info("dentro de um run")
-    with patch.object(observability, "get_run_logger", side_effect=observability.MissingContextError()):
-        with patch.object(logger, "fallback") as fallback:
-            logger.info("fora de um run")
+    with (
+        patch.object(shared_logging, "get_run_logger", side_effect=shared_logging.MissingContextError()),
+        patch.object(shared_logging.logging, "getLogger", return_value=fallback),
+    ):
+        logger.info("fora de um run")
     first_run_logger.info.assert_called_once_with("dentro de um run")
     fallback.info.assert_called_once_with("fora de um run")

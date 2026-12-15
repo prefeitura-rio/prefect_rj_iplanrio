@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TypeVar
 
+from prefect_rj_iplanrio.logging import get_logger
+
 from .. import constants
 from .categories import NF_CATEGORIES
 from .llm_requests import encode_custom_id, jsonl_line, page_part_from_vertex_row, retry_line
-from .observability import get_logger
 from .output import RunMetadata, build_extracao_pagina_rows, build_versao_pipeline, utc_now_naive
 from .pdf import PdfPages
 from .prompts import extraction_prompt_with_hint, load_prompts

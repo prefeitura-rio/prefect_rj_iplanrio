@@ -7,7 +7,8 @@ from prefect.client.schemas.objects import State, TaskRun
 from prefect.runtime import deployment, task_run
 from prefect.tasks import Task
 
-from .utils.observability import get_logger
+from prefect_rj_iplanrio.logging import get_logger
+
 from .utils.poll import PollSummary, poll_sessions
 from .utils.settings import inject_gcp_credentials, load_settings
 from .utils.submit import SubmitRequest, SubmitSummary, resolve_origem, submit_pending

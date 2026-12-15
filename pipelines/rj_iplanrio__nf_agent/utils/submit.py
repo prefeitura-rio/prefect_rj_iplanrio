@@ -8,10 +8,11 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from prefect_rj_iplanrio.logging import get_logger
+
 from .. import constants
 from .categories import PAGE_CATEGORIES
 from .llm_requests import encode_custom_id, file_part, jsonl_line
-from .observability import get_logger
 from .pdf import PdfPages, split_pdf_page_bytes
 from .pending import find_done_pdfs, list_downloaded_pdfs
 from .prompts import PromptSet, extraction_prompt_with_hint, load_prompts

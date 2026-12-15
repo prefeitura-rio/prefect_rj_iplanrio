@@ -22,8 +22,9 @@ from google.genai import types
 from google.oauth2 import service_account
 from requests.adapters import HTTPAdapter
 
+from prefect_rj_iplanrio.logging import get_logger
+
 from .. import constants
-from .observability import get_logger
 from .storage import POOL_SIZE, parse_gcs_uri
 
 logger = get_logger(__name__)
