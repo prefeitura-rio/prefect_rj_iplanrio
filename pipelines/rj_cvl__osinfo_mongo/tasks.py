@@ -4,7 +4,6 @@ Thin Prefect task wrappers delegating domain logic to ``utils/``.
 """
 
 from typing import Any
-
 from prefect import task
 
 from pipelines.rj_cvl__osinfo_mongo import constants
