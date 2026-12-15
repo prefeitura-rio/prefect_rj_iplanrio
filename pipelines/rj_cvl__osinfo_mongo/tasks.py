@@ -1,4 +1,4 @@
-"""Tasks for rj_cvl__osinfo_mongo pipeline.
+"""Tasks for rj_cvl__osinfo_mongo download pipeline.
 
 Thin Prefect task wrappers delegating domain logic to ``utils/``.
 """
