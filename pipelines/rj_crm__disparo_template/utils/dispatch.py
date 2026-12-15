@@ -30,6 +30,7 @@ from pytz import timezone
 
 from pipelines.rj_crm__disparo_template.constants import QUERIES_ANCHOR, TemplateConstants  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.discord import send_discord_notification  # pylint: disable=E0611, E0401
+from pipelines.rj_crm__disparo_template.utils.fase import fase  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.enrichers import DF_ENRICHERS, get_df_enricher  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.processors import get_query_processor  # pylint: disable=E0611, E0401
 from pipelines.rj_crm__disparo_template.utils.tasks import download_data_from_bigquery  # pylint: disable=E0611, E0401
@@ -1198,12 +1199,14 @@ def monitor_dispatch_status(
         bool: True se sucesso confirmado (>= 20% dos disparados), False caso contrário.
     """
     print(f"⏳ Aguardando {initial_wait_minutes} minutos antes da primeira materialização/checagem de sucesso...")
+    fase("esperando_confirmacao", minutos=initial_wait_minutes)
     time.sleep(initial_wait_minutes * 60)
 
     elapsed_minutes = initial_wait_minutes
     campaign_found = False
 
     while True:
+        fase("conferindo_entrega", minutos=elapsed_minutes)
         execute_dbt_task(
             select="+int_crm_status_disparo",
             target="prod",
@@ -1217,6 +1220,7 @@ def monitor_dispatch_status(
             total_dispatched=total_dispatched,
         )
         print(f"🔍 Checagem em {elapsed_minutes} min: {'✅ sucesso encontrado' if campaign_found else '⚠️  nenhum sucesso ainda'}.")
+        fase("entrega_conferida", minutos=elapsed_minutes, confirmado=bool(campaign_found))
 
         if campaign_found or elapsed_minutes >= max_wait_minutes:
             break
