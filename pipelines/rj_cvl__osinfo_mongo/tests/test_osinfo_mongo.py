@@ -769,26 +769,27 @@ class MongoAndGcsReliabilityTests(unittest.TestCase):
 
         self.assertEqual(result, {"doc_1": ["new_aware", "mid_naive", "old_missing"]})
 
-    def test_fetch_chunks_batch_uses_deterministic_sort_and_reraises_error(self) -> None:
-        """Sort MongoDB cursor by _id ascending before skip/limit and reraise transient errors."""
+    def test_fetch_chunks_batch_streams_with_batch_size_and_reraises_error(self) -> None:
+        """Stream chunks via a single batch_size cursor without skip/sort and reraise transient errors."""
         mock_client = MagicMock()
         collection = mock_client["OSINFO_FILES"]["FILES.chunks"]
         cursor = MagicMock()
         collection.find.return_value = cursor
-        cursor.sort.return_value = cursor
-        cursor.skip.return_value = cursor
-        cursor.limit.side_effect = [[{"n": 0, "data": b"%PDF-", "files_id": "fid1"}], []]
+        cursor.batch_size.return_value = iter([{"n": 0, "data": b"%PDF-", "files_id": "fid1"}])
 
         df = mongo_utils.fetch_chunks_batch(mock_client, "OSINFO_FILES", ["fid1"], mongo_batch_size=10)
         self.assertEqual(len(df), 1)
-        cursor.sort.assert_called_with("_id", 1)
-        self.assertEqual(cursor.skip.call_count, 2)
+        collection.find.assert_called_with(
+            {"files_id": {"$in": ["fid1"]}},
+            {"_id": 0, "n": 1, "data": 1, "files_id": 1},
+        )
+        cursor.batch_size.assert_called_with(10)
+        cursor.sort.assert_not_called()
+        cursor.skip.assert_not_called()
 
         failing_cursor = MagicMock()
         collection.find.return_value = failing_cursor
-        failing_cursor.sort.return_value = failing_cursor
-        failing_cursor.skip.return_value = failing_cursor
-        failing_cursor.limit.side_effect = AutoReconnect("dropped")
+        failing_cursor.batch_size.side_effect = AutoReconnect("dropped")
 
         original_sleep = mongo_utils.fetch_chunks_batch.retry.sleep
         mongo_utils.fetch_chunks_batch.retry.sleep = lambda _s: None

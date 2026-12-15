@@ -287,15 +287,16 @@ def fetch_chunks_batch(
     files_ids: list[str],
     mongo_batch_size: int = 20000,
 ) -> pd.DataFrame:
-    """Fetch chunk documents for a batch of ``files_id`` values from MongoDB with ordered pagination.
+    """Fetch chunk documents for a batch of ``files_id`` values via a single batched cursor.
 
-    Uses a single ``$in`` query for the whole batch sorted by ``_id`` ascending before
-    ``skip``/``limit`` so multi-page reads never skip or duplicate chunks.
+    Streams chunks with ``batch_size`` in one ``$in`` query (without ``skip``/``limit`` or
+    blocking server-side sorts), so MongoDB 3.4 scans the GridFS ``{files_id: 1, n: 1}``
+    index directly without falling back to an ``_id`` scan or hitting the 32 MB sort limit.
 
     :param client: Connected ``pymongo.MongoClient`` instance reused across the batch.
     :param database: MongoDB database name.
     :param files_ids: List of ``files_id`` values (as strings) to fetch chunks for.
-    :param mongo_batch_size: Number of chunks to fetch per page (default: 20000).
+    :param mongo_batch_size: Number of chunks to fetch per cursor batch (default: 20000).
     :returns: DataFrame with columns ``n``, ``data``, ``files_id`` (empty if no chunks found).
     :raises bson.errors.InvalidId: If any ``files_id`` cannot be parsed as a BSON ``ObjectId``.
     :raises pymongo.errors.AutoReconnect: If connection drops after retry exhaustion.
@@ -310,31 +311,23 @@ def fetch_chunks_batch(
 
     files_ids_obj = [ObjectId(fid) for fid in files_ids]
     query = {"files_id": {"$in": files_ids_obj}}
+    projection = {"_id": 0, "n": 1, "data": 1, "files_id": 1}
 
     rows = []
-    skip = 0
     total_fetched = 0
+    cursor = collection.find(query, projection).batch_size(mongo_batch_size)
 
-    while True:
-        documents = list(collection.find(query).sort("_id", 1).skip(skip).limit(mongo_batch_size))
-
-        if not documents:
-            break
-
-        for doc in documents:
-            rows.append(
-                {
-                    "n": doc.get("n"),
-                    "data": doc.get("data"),
-                    "files_id": str(doc.get("files_id")),
-                }
-            )
-
-        total_fetched += len(documents)
+    for doc in cursor:
+        rows.append(
+            {
+                "n": doc.get("n"),
+                "data": doc.get("data"),
+                "files_id": str(doc.get("files_id")),
+            }
+        )
+        total_fetched += 1
         if total_fetched % CHUNK_LOG_INTERVAL == 0:
             logger.info("Fetched %s chunks so far from %s files_id...", f"{total_fetched:,}", len(files_ids))
-
-        skip += mongo_batch_size
 
     if not rows:
         logger.warning("No chunks found for %s files_id in this batch", len(files_ids))
