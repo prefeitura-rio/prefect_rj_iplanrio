@@ -2010,3 +2010,25 @@ def test_dry_run_planeja_o_bloco_sem_criar() -> None:
     )
     assert res.resultados[0].etapa_bloco == "PLANEJADA"
     assert sei_fake.blocos == {}
+
+
+def test_marcador_com_nome_composto_vale_o_comeco_mais_longo_do_nome() -> None:
+    paulo = UsuarioUnidadeSEI(id_usuario="9", sigla="03316064", nome="Paulo Cesar Guimaraes Santos")
+
+    def marcador(id_marcador: str, nome: str, ativo: bool = True) -> MarcadorUnidadeSEI:
+        return MarcadorUnidadeSEI(id_marcador=id_marcador, nome=nome, ativo=ativo)
+
+    composto = [marcador("1", "PAULO CESAR - JULGAR"), marcador("2", "PAULO CESAR  - JULGADOS")]
+    res = resolver_marcador_unico(composto, paulo)
+    assert res.marcador is not None
+    assert res.marcador.id_marcador == "1"
+    assert resolver_marcador_unico(composto, paulo, sufixo="JULGADOS").marcador.id_marcador == "2"
+
+    # o mais longo ganha do primeiro nome; o inativo não conta
+    dois = [*composto, marcador("3", "PAULO - JULGAR")]
+    assert resolver_marcador_unico(dois, paulo).marcador.id_marcador == "1"
+    inativo = [marcador("1", "PAULO CESAR - JULGAR", ativo=False), marcador("3", "PAULO - JULGAR")]
+    assert resolver_marcador_unico(inativo, paulo).marcador.id_marcador == "3"
+
+    # palavra do meio do nome não é começo do nome
+    assert not resolver_marcador_unico([marcador("4", "CESAR - JULGAR")], paulo).ok
