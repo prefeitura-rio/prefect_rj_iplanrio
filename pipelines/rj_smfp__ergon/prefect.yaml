@@ -671,7 +671,7 @@ deployments:
         slug: cid
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: cid
           read:
             table: ERGON.CID
@@ -684,7 +684,7 @@ deployments:
         slug: designacoes_ev
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: designacoes_ev
           read:
             table: ERGON.DESIGNACOES_EV
@@ -697,7 +697,7 @@ deployments:
         slug: erg_pm_cid10_capitulo
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: erg_pm_cid10_capitulo
           read:
             table: ERGON.ERG_PM_CID10_CAPITULO
@@ -710,7 +710,7 @@ deployments:
         slug: erg_pm_decisao
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: erg_pm_decisao
           read:
             table: ERGON.ERG_PM_DECISAO
@@ -723,7 +723,7 @@ deployments:
         slug: erg_pm_grupoexame
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: erg_pm_grupoexame
           read:
             table: ERGON.ERG_PM_GRUPOEXAME
@@ -736,7 +736,7 @@ deployments:
         slug: erg_pm_pront_med
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: erg_pm_pront_med
           read:
             table: ERGON.ERG_PM_PRONT_MED
@@ -749,7 +749,7 @@ deployments:
         slug: erg_pm_resultpront
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: erg_pm_resultpront
           read:
             table: ERGON.ERG_PM_RESULTPRONT
@@ -762,7 +762,7 @@ deployments:
         slug: exames
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: exames
           read:
             table: ERGON.EXAMES
@@ -775,7 +775,7 @@ deployments:
         slug: funcoes_ev_
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: funcoes_ev_
           read:
             table: ERGON.FUNCOES_EV_
@@ -788,7 +788,7 @@ deployments:
         slug: medicos
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: medicos
           read:
             table: ERGON.MEDICOS
@@ -801,7 +801,7 @@ deployments:
         slug: prontuario
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: prontuario
           read:
             table: ERGON.PRONTUARIO
@@ -814,7 +814,7 @@ deployments:
         slug: tpmrj_pm_juntas
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: tpmrj_pm_juntas
           read:
             table: C_ERGON.TPMRJ_PM_JUNTAS
@@ -827,7 +827,7 @@ deployments:
         slug: tpmrj_pm_periciasjunta
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: tpmrj_pm_periciasjunta
           read:
             table: C_ERGON.TPMRJ_PM_PERICIASJUNTA
@@ -840,7 +840,7 @@ deployments:
         slug: tpmrj_pm_resultjunta
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: tpmrj_pm_resultjunta
           read:
             table: C_ERGON.TPMRJ_PM_RESULTJUNTA
@@ -853,7 +853,7 @@ deployments:
         slug: tpmrj_pm_vwbim
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: tpmrj_pm_vwbim
           read:
             table: C_ERGON.TPMRJ_PM_VWBIM
@@ -866,7 +866,7 @@ deployments:
         slug: tpmrj_pm_vwtpconclper
         parameters:
           table:
-            dataset_id: brutos_recursos_humanos_ergon_pericia_medica
+            dataset_id: brutos_recursos_humanos_ergon
             table_id: tpmrj_pm_vwtpconclper
           read:
             table: C_ERGON.TPMRJ_PM_VWTPCONCLPER
