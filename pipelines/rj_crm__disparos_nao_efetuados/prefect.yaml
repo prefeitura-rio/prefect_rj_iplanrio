@@ -22,6 +22,10 @@ pull:
 deployments:
 
   - name: rj-crm--disparos-nao-efetuados--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__disparos_nao_efetuados/flow.py:rj_crm__disparos_nao_efetuados
     work_pool:
@@ -40,6 +44,10 @@ deployments:
         flow_run_name: disparos-nao-efetuados-daily
 
   - name: rj-crm--disparos-nao-efetuados--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__disparos_nao_efetuados/flow.py:rj_crm__disparos_nao_efetuados
     work_pool:

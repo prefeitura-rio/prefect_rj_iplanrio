@@ -4,6 +4,9 @@
 QUERIES_ANCHOR = __file__
 
 GCS_PREFIX = "oracle_to_bq"
+# JSONs de progresso dos filhos, lidos pelo pai para o Discord. Irmão de GCS_PREFIX, nunca dentro dele: o load lista
+# ``oracle_to_bq/<tabela>/<run id>/`` e não pode enxergá-los.
+PROGRESS_PREFIX = "oracle_to_bq_progress"
 TEMP_TABLE_SUFFIX = "__oracle_to_bq_tmp"
 DEFAULT_TABLES = ("DPS", "NOTAS_NACIONAIS", "PESSOAS_NACIONAIS")
 
@@ -33,6 +36,10 @@ CHECKSUM_COLUMNS = {
     "PESSOAS_NACIONAIS": ("TELEFONE", "CAEPF"),
 }
 
+# Esperas (s) antes de cada nova tentativa do lançamento dos filhos: ~9 min cobrem uma queda curta da API do Prefect.
+# O número de tentativas extras é o de esperas; a task e a decisão de cancelar os filhos leem esta mesma constante.
+LAUNCH_RETRY_DELAYS_SECONDS = (60, 180, 300)
+LAUNCH_RETRIES = len(LAUNCH_RETRY_DELAYS_SECONDS)
 # Tag dos flow runs filhos (um por tabela); o pai a usa para distingui-los dos pais na exclusão mútua.
 CHILD_TAG = "o2bq-table"
 # Labels da tabela temporária validada pelo filho; o pai só publica se baterem com o seu run id, o SCN e a contagem.

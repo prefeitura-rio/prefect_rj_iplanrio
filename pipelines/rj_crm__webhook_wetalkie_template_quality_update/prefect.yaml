@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj_crm__webhook_wetalkie_template_quality_update--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__webhook_wetalkie_template_quality_update/flow.py:rj_crm__webhook_wetalkie_template_quality_update
 #     work_pool:
@@ -52,6 +56,10 @@ deployments: []
 #             order by datarelay_timestamp desc
 #       test_mode: true
 #   - name: rj_crm__webhook_wetalkie_template_quality_update--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_crm__webhook_wetalkie_template_quality_update/flow.py:rj_crm__webhook_wetalkie_template_quality_update
 #     work_pool:

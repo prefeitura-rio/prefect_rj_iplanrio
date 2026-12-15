@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-iplanrio--alertario-previsao-24h--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__alertario_previsao_24h/flow.py:rj_iplanrio__alertario_previsao_24h
     parameters:
@@ -39,6 +43,10 @@ deployments:
         image_pull_policy: Always
 
   - name: rj-iplanrio--alertario-previsao-24h--prod
+    tags:
+      - environment:prod
+      - severity:low
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__alertario_previsao_24h/flow.py:rj_iplanrio__alertario_previsao_24h
     parameters:

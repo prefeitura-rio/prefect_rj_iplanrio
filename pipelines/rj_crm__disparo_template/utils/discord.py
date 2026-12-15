@@ -14,7 +14,7 @@ from datetime import datetime
 import aiohttp  # pylint: disable=E0611, E0401
 from discord import Webhook  # pylint: disable=E0611, E0401
 from pytz import timezone
-from prefect.client.schemas.objects import Flow, FlowRun, State  # pylint: disable=E0611, E0401
+from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 
 # pylint: disable=E0611, E0401
@@ -84,11 +84,44 @@ def send_dispatch_no_destinations_found(
 
 📋 **Campanha:** {campaign_name}
 🕐 **Disparo realizado em:** {datetime.now(timezone("America/Sao_Paulo")).date()}
+🔗 **Link:** {flow_run_url() or "URL indisponível"}
 
 """
 
     webhook_url = os.getenv("DISCORD_WEBHOOK_URL_DISPAROS")
     send_discord_notification(webhook_url, message)
+
+
+# Rótulos das quantidades filtradas na notificação de sucesso (chave -> texto exibido)
+ROTULOS_FILTROS = {
+    "cpfs_duplicados": "CPFs duplicados",
+    "bloqueados": "bloqueados (opt-out/quarentena)",
+    "enricher": "sem dado na API",
+    "sem_telefone": "sem telefone",
+    "mesma_campanha": "já receberam a campanha",
+    "ja_recebeu_hoje": "já receberam hoje",
+    "telefones_duplicados": "telefones duplicados",
+}
+
+
+def formatar_filtrados(linhas_query: int | None = None, filtrados: dict | None = None) -> str:
+    """
+    Monta as linhas da notificação de sucesso com a saída da query e o que foi filtrado.
+
+    Só entram os filtros com quantidade maior que zero. Retorna string vazia se não
+    houver nenhuma das duas informações.
+    """
+    partes = []
+    if linhas_query is not None:
+        partes.append(f"📥 **Saída da query:** {linhas_query}")
+    if filtrados is not None:
+        itens = [
+            f"{ROTULOS_FILTROS.get(chave, chave)} -{int(qtd)}"
+            for chave, qtd in filtrados.items()
+            if qtd and int(qtd) > 0
+        ]
+        partes.append(f"🔻 **Filtrados:** {' | '.join(itens) if itens else 'nenhum'}")
+    return "\n".join(partes) + ("\n" if partes else "")
 
 
 def send_dispatch_success_notification(
@@ -101,6 +134,8 @@ def send_dispatch_success_notification(
     # whitelist_percentage: int = 0,
     attempt_number: int = 1,
     total_attempt_number: int = 1,
+    linhas_query: int | None = None,
+    filtrados: dict | None = None,
 ):
     """
     Envia notificação de sucesso de disparo para Discord.
@@ -116,6 +151,8 @@ def send_dispatch_success_notification(
         test_mode: Indica se é um disparo de teste (opcional)
         attempt_number: Número da tentativa de repescagem
         max_dispatch_retries: Número máximo de tentativas de repescagem
+        linhas_query: Quantidade de linhas que saíram da query, antes de qualquer filtro (opcional)
+        filtrados: Quantidade removida por cada filtro, por tipo (opcional, ver ROTULOS_FILTROS)
     """
 
     # Adicionar indicador [TESTE] no título se test_mode=True
@@ -124,10 +161,11 @@ def send_dispatch_success_notification(
     message = f"""{title}
 
 📊 **Quantidade:** {total_dispatches} disparos
-📦 **Lotes:** {total_batches} lotes
+{formatar_filtrados(linhas_query, filtrados)}📦 **Lotes:** {total_batches} lotes
 🕐 **Hora:** {dispatch_date}
 📋 **Campanha:** {campaign_name}
 *️⃣ **Tentativa:** {attempt_number} de {total_attempt_number}
+🔗 **Link:** {flow_run_url() or "URL indisponível"}
 """
 # 📄 **Porcentagem de pessoas na Whitelist:** {whitelist_percentage}%
 # 📖 **Quantidade de pessoas na Whitelist:** {int(whitelist_percentage*total_dispatches/100)}
@@ -220,6 +258,7 @@ def send_dispatch_result_notification(
 📋 **Campanha:** {campaign_name}
 🕐 **Disparo realizado em:** {dispatch_date}
 📦 **Total enviado:** {total_dispatches} disparos em {total_batches} lotes
+🔗 **Link:** {flow_run_url() or "URL indisponível"}
 
 **Status dos Disparos:**
 """
@@ -308,6 +347,7 @@ def send_retry_dispatch_result_notification(
 🆔 **Template ID:** {id_hsm}
 🕐 **Início do Disparo:** {dispatch_date}
 📦 **Total de CPFs alvo:** {total_dispatches}
+🔗 **Link:** {flow_run_url() or "URL indisponível"}
 
 **Status Final por CPF:**
 """
@@ -355,22 +395,3 @@ def _format_sample_destination(destination: dict) -> str:
 
     return json.dumps(sample, indent=2, ensure_ascii=False)
 
-
-def send_discord_notification_on_failure(flow: Flow, flow_run: FlowRun, state: State):
-    """
-    Sends a Discord notification when a flow run fails.
-    """
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL_ERRORS")
-    if not webhook_url:
-        print("DISCORD_WEBHOOK_URL_ERRORS environment variable not set. Cannot send notification.")
-        return
-
-    message = f"""
-    <@821121576455634955> <@1458456241683824744> <@302518123066556426>
-    Prefect flow run failed!
-    Flow: {flow.name}
-    Flow Run: {flow_run.name}
-    State: {state.name}
-    Message: {state.message}
-    """
-    send_discord_notification(webhook_url, message)

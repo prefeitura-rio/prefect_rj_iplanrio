@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-ssm--run_dbt--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_ssm__run_dbt/flow.py:rj_ssm__run_dbt
     work_pool:
@@ -54,6 +58,10 @@ deployments:
       #       prod: "rj-ssm"
       #       dev: "rj-ssm-dev"
   - name: rj-ssm--run_dbt--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_ssm__run_dbt/flow.py:rj_ssm__run_dbt
     # Evita que duas schedules rodem em paralelo sobre os mesmos modelos.

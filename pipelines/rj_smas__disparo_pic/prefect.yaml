@@ -30,6 +30,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-smas--disparo-pic--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_smas__disparo_pic/flow.py:rj_smas__disparo_pic
 #     work_pool:
@@ -55,6 +59,10 @@ deployments: []
 #       infisical_secret_path: /wetalkie
 
 #   - name: rj-smas--disparo-pic--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_smas__disparo_pic/flow.py:rj_smas__disparo_pic
 #     work_pool:

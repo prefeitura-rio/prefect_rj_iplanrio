@@ -26,6 +26,10 @@ pull:
 
 deployments:
   - name: rj-cvl--osinfo--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:tricktx
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_cvl__osinfo/flow.py:rj_cvl__osinfo
     work_pool:
@@ -37,6 +41,10 @@ deployments:
         secretName: prefect-jobs-secrets
         image_pull_policy: Always
   - name: rj-cvl--osinfo--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:tricktx
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_cvl__osinfo/flow.py:rj_cvl__osinfo
     work_pool:

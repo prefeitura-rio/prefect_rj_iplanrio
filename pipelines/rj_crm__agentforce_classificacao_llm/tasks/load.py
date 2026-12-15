@@ -26,8 +26,15 @@ _BOOL = bigquery.enums.SqlTypeNames.BOOLEAN
 _INT64 = bigquery.enums.SqlTypeNames.INT64
 
 SCHEMA: list[bigquery.SchemaField] = [
+    # id_sessao_receptivo da fct_chatbot (id_mensagem da 1ª mensagem da sessão: message_id
+    # do SFMC ou wamid) — é por ele que o dbt devolve o struct llm. As linhas antigas, com
+    # o UUID da sessão do Agentforce, ficam: servem a fct_chatbot_v2 até ela ser desligada.
     bigquery.SchemaField("id_sessao", _STRING, mode="REQUIRED"),
+    # telefone: canônico (13 dígitos), a chave da dimensão de telefones — nulo em número
+    # estrangeiro e fixo, que a sessão do dbt aceita desde que tenha o original.
+    # telefone_original: como veio no evento (+55...), sempre preenchido.
     bigquery.SchemaField("telefone", _STRING),
+    bigquery.SchemaField("telefone_original", _STRING),
     bigquery.SchemaField("cpf", _STRING),
     bigquery.SchemaField("nome_cidadao", _STRING),
     bigquery.SchemaField("sessao_inicio_datahora", _TIMESTAMP),
@@ -58,7 +65,7 @@ SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("conteudo_relevante", _BOOL),
     bigquery.SchemaField("resumo", _STRING),
     # todas as secretarias mencionadas (multi-label, separadas por vírgula) vs. a
-    # mais central pra demanda — ver docstring do prompt (item 3/4).
+    # mais central pra demanda — vêm do prompt de secretaria (classificacao_secretaria.txt).
     bigquery.SchemaField("secretarias_relacionadas", _STRING),
     bigquery.SchemaField("secretaria_principal", _STRING),
     # rótulos de natureza da manifestação (multi-label, separados por vírgula):
@@ -72,7 +79,8 @@ SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("resposta_llm_bruta", _STRING),
     bigquery.SchemaField("modelo", _STRING),
     # Auditoria de custo/depuração — null nas sessões RESPOSTA_ATRASADA_BTN (não
-    # chamam a LLM). tokens_* vêm de usageMetadata da própria resposta do Gemini,
+    # chamam a LLM). tokens_* vêm de usageMetadata da própria resposta do Gemini (soma
+    # das chamadas da sessão: principal + macrotema + secretaria, quando rodam),
     # sem custo extra de chamada.
     bigquery.SchemaField("prompt_enviado", _STRING),
     bigquery.SchemaField("tokens_entrada", _INT64),
@@ -80,22 +88,16 @@ SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("tokens_total", _INT64),
     bigquery.SchemaField("prompt_versao", _STRING),
     bigquery.SchemaField("classificado_em", _TIMESTAMP, mode="REQUIRED"),
-    # Etapas 2 e 3 do pipeline de clusterização (ver
-    # clustering/docs/pipeline_clusterizacao_agentforce.md) — tema (indução por
-    # secretaria) e causa sistêmica (indução de motivo dentro do tema). Reservadas
-    # aqui: esta pipeline só escreve a etapa 1 e sempre grava as duas como array
-    # vazio ([]); quando a pipeline de tema/motivo existir, ela faz MERGE nesta
-    # mesma linha (por id_sessao) e preenche de verdade, sem recriar linha. Array
-    # (REPEATED), não string única: a avaliação é por função Python por categoria
-    # (ver clustering/modules/rules_sandbox.py) e pode bater em mais de uma ao
-    # mesmo tempo — "bateu em mais de uma" é só ARRAY_LENGTH(coluna) > 1, sem
-    # precisar de um indicador booleano separado. Array REPEATED nunca é NULL no
-    # BigQuery (vazio é o "sem valor" natural), por isso sem NOT NULL explícito.
+    # Tema da taxonomia (regras de taxonomia_regras, etapa='tema', aplicadas por
+    # tasks/taxonomia.py). Array (REPEATED), não string única: a avaliação é por
+    # função Python por categoria (ver RulesSandbox em tasks/taxonomia.py) e pode bater em mais de
+    # uma ao mesmo tempo. Array REPEATED nunca é NULL no BigQuery (vazio é o "sem
+    # valor" natural), por isso sem NOT NULL explícito. O motivo, que depende do
+    # tema, fica em tema_motivo (no fim do schema).
     bigquery.SchemaField("tema_nome", _STRING, mode="REPEATED"),
-    bigquery.SchemaField("causa_nome", _STRING, mode="REPEATED"),
     bigquery.SchemaField("data_particao", _DATE, mode="REQUIRED"),
     # Se a resposta do cidadão à HSM indica que o número que a recebeu é dele —
-    # PERTENCE | INDEFINIDO | NAO_PERTENCE, item 8 do prompt com_hsm (ver
+    # PERTENCE | INDEFINIDO | NAO_PERTENCE, item 7 do prompt com_hsm (ver
     # tasks/classify.py::_TELEFONE_CONFIRMACAO_VALIDAS e monta_dataframe_final).
     # Null nas sessões sem_hsm (sem HSM não há assunto pra avaliar reação). Ordem
     # física real: colunas adicionadas por ALTER TABLE depois que a tabela já
@@ -106,6 +108,90 @@ SCHEMA: list[bigquery.SchemaField] = [
     # Datahora da sessão (sessao_fim_datahora) que originou telefone_confirmacao_flag
     # — não é classificado_em. Null junto com a flag, nunca sozinha.
     bigquery.SchemaField("telefone_confirmacao_datahora", _TIMESTAMP),
+    # Prompt de macrotema (prompts/classificacao_macrotema.txt + taxonomias/macrotemas.json)
+    # — roda só em sessão com conteudo_relevante=true; null em todas as outras (não
+    # relevante, RESPOSTA_ATRASADA_BTN). macrotema_principal é rótulo único (base da
+    # clusterização); macrotemas_relacionados é multi-label separado por vírgula e
+    # sempre inclui o principal — mesmo contrato de secretaria_principal/
+    # secretarias_relacionadas. Colunas adicionadas por ALTER TABLE (ordem física no fim).
+    bigquery.SchemaField("macrotema_principal", _STRING),
+    bigquery.SchemaField("macrotemas_relacionados", _STRING),
+    bigquery.SchemaField("justificativa_macrotema", _STRING),
+    bigquery.SchemaField("resposta_llm_bruta_macrotema", _STRING),
+    bigquery.SchemaField("prompt_versao_macrotema", _STRING),
+    # Prompt de secretaria (prompts/classificacao_secretaria.txt + taxonomias/secretarias.json)
+    # — preenche secretaria_principal/secretarias_relacionadas (colunas mais acima), que
+    # antes vinham do prompt principal. Mesma regra de quando roda que o de macrotema.
+    bigquery.SchemaField("justificativa_secretaria", _STRING),
+    bigquery.SchemaField("resposta_llm_bruta_secretaria", _STRING),
+    bigquery.SchemaField("prompt_versao_secretaria", _STRING),
+    # Parte de tokens_entrada que veio do cache implícito do Gemini (cachedContentTokenCount
+    # do usageMetadata, soma das chamadas da sessão) — cobrada com desconto. Null nas
+    # RESPOSTA_ATRASADA_BTN e quando o gateway não devolve o campo. Adicionada por ALTER
+    # TABLE (ordem física no fim).
+    bigquery.SchemaField("tokens_cache", _INT64),
+    # Motivo da taxonomia com o tema de onde saiu: um item por regra de motivo
+    # (etapa='motivo') que bateu. A regra de motivo só é avaliada se o tema pai
+    # (categoria_pai) está em tema_nome, e o mesmo nome de motivo pode existir sob
+    # temas diferentes — por isso o par, e não só o nome. Substitui causa_nome, que
+    # perdia o tema. Adicionada por ALTER TABLE (ordem física no fim).
+    bigquery.SchemaField(
+        "tema_motivo",
+        "RECORD",
+        mode="REPEATED",
+        fields=[
+            bigquery.SchemaField("tema_nome", _STRING),
+            bigquery.SchemaField("motivo_nome", _STRING),
+        ],
+    ),
+    # Motivo independente (clustering_v3, sem tema pai): dimensão paralela ao tema, nomes
+    # aceitos sem repetir por tema. motivo_julgamento = todos os candidatos de motivo com a
+    # decisão do juiz (sem tema_nome). tema_motivo/tema_motivo_julgamento acima são a ponte
+    # da migração e saem depois (clustering_v3/docs/todo_motivo_nome.md).
+    bigquery.SchemaField("motivo_nome", _STRING, mode="REPEATED"),
+    bigquery.SchemaField(
+        "motivo_julgamento",
+        "RECORD",
+        mode="REPEATED",
+        fields=[
+            bigquery.SchemaField("motivo_nome", _STRING),
+            bigquery.SchemaField("nome_funcao", _STRING),
+            bigquery.SchemaField("regra_criado_em", "TIMESTAMP"),
+            bigquery.SchemaField("pertence", "BOOLEAN"),
+            bigquery.SchemaField("por_que", _STRING),
+        ],
+    ),
+    # Juiz de tema/motivo (tasks/juiz.py): todo candidato das regras, aceito ou não, com a
+    # decisão e o por_que. pertence NULL = juiz sem resposta (o rótulo da regra fica em
+    # tema_nome/tema_motivo). regra_criado_em = versão da regra julgada. Adicionadas por
+    # ALTER TABLE (ordem física no fim; DDL em clustering_v3/queries/adicionar_colunas_juiz.sql).
+    bigquery.SchemaField(
+        "tema_julgamento",
+        "RECORD",
+        mode="REPEATED",
+        fields=[
+            bigquery.SchemaField("tema_nome", _STRING),
+            bigquery.SchemaField("nome_funcao", _STRING),
+            bigquery.SchemaField("regra_criado_em", "TIMESTAMP"),
+            bigquery.SchemaField("pertence", "BOOLEAN"),
+            bigquery.SchemaField("por_que", _STRING),
+        ],
+    ),
+    bigquery.SchemaField(
+        "tema_motivo_julgamento",
+        "RECORD",
+        mode="REPEATED",
+        fields=[
+            bigquery.SchemaField("tema_nome", _STRING),
+            bigquery.SchemaField("motivo_nome", _STRING),
+            bigquery.SchemaField("nome_funcao", _STRING),
+            bigquery.SchemaField("regra_criado_em", "TIMESTAMP"),
+            bigquery.SchemaField("pertence", "BOOLEAN"),
+            bigquery.SchemaField("por_que", _STRING),
+        ],
+    ),
+    bigquery.SchemaField("modelo_juiz", _STRING),
+    bigquery.SchemaField("prompt_versao_juiz", _STRING),
 ]
 
 _COLUNAS = [f.name for f in SCHEMA]

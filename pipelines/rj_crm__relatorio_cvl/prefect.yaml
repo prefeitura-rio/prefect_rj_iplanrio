@@ -21,6 +21,10 @@ pull:
       directory: /opt/prefect/prefect_rj_iplanrio
 deployments:
   - name: rj_crm__relatorio_cvl--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:patriciacatandi
     version: '{{ build-image.tag }}'
     entrypoint: pipelines/rj_crm__relatorio_cvl/flow.py:rj_crm__relatorio_cvl
     work_pool:
@@ -37,6 +41,10 @@ deployments:
       dump_mode: append
 
   - name: rj_crm__relatorio_cvl--prod
+    tags:
+      - environment:prod
+      - severity:low
+      - code_owner:patriciacatandi
     version: '{{ get-commit-hash.stdout }}'
     entrypoint: pipelines/rj_crm__relatorio_cvl/flow.py:rj_crm__relatorio_cvl
     work_pool:

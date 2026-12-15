@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-smfp--dump-db-ergon--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smfp__dump_db_ergon/flow.py:rj_smfp__dump_db_ergon
     work_pool:

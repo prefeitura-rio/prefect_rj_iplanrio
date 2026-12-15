@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-segovi--dump-db-1746--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_segovi__dump_db_1746/flow.py:rj_segovi__dump_db_1746
     work_pool:

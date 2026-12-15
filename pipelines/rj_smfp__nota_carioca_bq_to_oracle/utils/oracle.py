@@ -14,6 +14,7 @@ from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.structure import (
     IndexDefinition,
     TableLayout,
     index_from_dictionary,
+    index_key,
     index_statement_parts,
     inmemory_from_dictionary,
     layout_differences,
@@ -280,7 +281,7 @@ def read_table_layout(cursor: oracledb.Cursor, owner: str, table: str) -> TableL
 
     columns: dict[tuple[object, object], list[str]] = {}
     for row in fetch_rows(cursor, "get_index_columns", binds):
-        columns.setdefault((row["index_owner"], row["index_name"]), []).append(str(row["column_name"]))
+        columns.setdefault((row["index_owner"], row["index_name"]), []).append(index_key(row))
     indexes = tuple(
         index_from_dictionary(row, columns.get((row["owner"], row["index_name"]), []))
         for row in fetch_rows(cursor, "get_indexes", binds)
@@ -525,14 +526,18 @@ def gather_table_stats(config: OracleConfig, table: str, parallel_degree: int) -
         )
 
 
-def count_rows(config: OracleConfig, table: str) -> int:
-    """Conta as linhas da tabela de destino.
+def count_rows(config: OracleConfig, table: str, parallel_degree: int = 1) -> int:
+    """Conta as linhas da tabela de destino, com varredura paralela.
 
     :param config: Configuração da conexão.
     :param table: Nome da tabela no Oracle.
+    :param parallel_degree: Grau da dica ``PARALLEL`` do ``COUNT(*)``; 1 equivale a varredura serial.
     :returns: Número de linhas.
     """
+    query = load_query(
+        QUERIES_ANCHOR, "count_rows", schema=config.schema, table=table, degree=max(int(parallel_degree), 1)
+    )
     with connect(config) as connection, connection.cursor() as cursor:
-        cursor.execute(load_query(QUERIES_ANCHOR, "count_rows", schema=config.schema, table=table))
+        cursor.execute(query)
         (count,) = cursor.fetchone()
     return int(count)

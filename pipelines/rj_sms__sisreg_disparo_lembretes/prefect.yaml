@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-sms--sisreg-disparo-lembretes--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:phrmendes
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_sms__sisreg_disparo_lembretes/flow.py:rj_sms__sisreg_disparo_lembretes
     work_pool:
@@ -56,6 +60,10 @@ deployments:
 #        slug: sisreg_daily_10am
 
   - name: rj-sms--sisreg-disparo-lembretes--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:phrmendes
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_sms__sisreg_disparo_lembretes/flow.py:rj_sms__sisreg_disparo_lembretes
     work_pool:

@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj-sme--brutos_core_sso--staging
+    tags:
+      - environment:staging
+      - severity:high
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_sme__brutos_core_sso/flow.py:rj_sme__brutos_core_sso
     work_pool:
@@ -35,6 +39,10 @@ deployments:
         command: uv run --package rj_sme__brutos_core_sso -- prefect flow-run execute
         image_pull_policy: Always
   - name: rj-sme--brutos_core_sso--prod
+    tags:
+      - environment:prod
+      - severity:high
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_sme__brutos_core_sso/flow.py:rj_sme__brutos_core_sso
     work_pool:

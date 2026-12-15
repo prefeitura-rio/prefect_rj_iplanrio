@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-crm--wetalkie_api_hsm_info--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_crm__wetalkie_api_hsm_info/flow.py:rj_crm__wetalkie_api_hsm_info
 #     work_pool:
@@ -37,6 +41,10 @@ deployments: []
 #         secretName: prefect-jobs-secrets
 #         image_pull_policy: Always
 #   - name: rj-crm--wetalkie_api_hsm_info--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_crm__wetalkie_api_hsm_info/flow.py:rj_crm__wetalkie_api_hsm_info
 #     work_pool:

@@ -1,7 +1,9 @@
 """Tasks da carga BigQuery → GCS → SQL*Loader → Oracle."""
 
 import time
+from dataclasses import replace
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from prefect import task
 from prefect.artifacts import create_progress_artifact, update_progress_artifact
@@ -11,13 +13,22 @@ from prefect.runtime import flow_run
 from iplanrio.pipelines_utils.logging import log
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.constants import DBT_POLL_SECONDS
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils import bigquery, dbt, inmemory, oracle, runs, slots, sqlldr
-from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.columns import LoadPlan, build_load_plan
+from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.columns import LoadPlan, RawTextEncoding, build_load_plan
+from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.notify import current as current_notifier
 from pipelines.rj_smfp__nota_carioca_bq_to_oracle.utils.structure import (
     StructurePlan,
     describe_partitioning,
     plan_structure,
     slot_indexes,
 )
+
+BRASILIA = ZoneInfo("America/Sao_Paulo")
+
+
+def target_config(target: slots.OracleTarget) -> oracle.OracleConfig:
+    """Lê o Oracle do segredo do ambiente e aplica o schema de destino do deployment, se houver."""
+    config = oracle.read_oracle_config(target.infisical_secret_path)
+    return config if target.schema is None else replace(config, schema=target.schema)
 
 
 @task(cache_policy=NO_CACHE)
@@ -75,21 +86,22 @@ def export_snapshot_task(  # noqa: PLR0913
 
 
 @task(cache_policy=NO_CACHE)
-def plan_load_task(
-    infisical_secret_path: str,
+def plan_load_task(  # noqa: PLR0913
+    target: slots.OracleTarget,
     template_schema: str | None,
     excluded_template_columns: list[str] | None,
     table_id: str,
     table_schema: dict[str, object],
+    raw_text_encoding: RawTextEncoding,
 ) -> LoadPlan:
     """Monta o plano de carga a partir da tabela original no Oracle e do schema do BigQuery."""
-    config = oracle.read_oracle_config(infisical_secret_path)
+    config = target_config(target)
     template = oracle.fetch_template_columns(
         config=config,
         template_schema=oracle.validate_identifier(template_schema or config.schema),
         table=oracle.validate_identifier(table_id),
     )
-    plan = build_load_plan(table_schema["fields"], template, excluded_template_columns)
+    plan = build_load_plan(table_schema["fields"], template, excluded_template_columns, raw_text_encoding)
     if plan.excluded:
         log(f"{table_id}: colunas da original que não são criadas na BQLOAD_ (ROWID ou excluídas): {plan.excluded}")
     if plan.ignored:
@@ -99,10 +111,10 @@ def plan_load_task(
 
 @task(cache_policy=NO_CACHE)
 def plan_structure_task(
-    infisical_secret_path: str, template_schema: str | None, table_id: str, plan: LoadPlan
+    target: slots.OracleTarget, template_schema: str | None, table_id: str, plan: LoadPlan
 ) -> StructurePlan:
     """Lê tablespace, partições e índices da tabela original e define os da tabela de destino."""
-    config = oracle.read_oracle_config(infisical_secret_path)
+    config = target_config(target)
     template = oracle.fetch_template_layout(
         config=config,
         template_schema=oracle.validate_identifier(template_schema or config.schema),
@@ -112,7 +124,7 @@ def plan_structure_task(
     indexes = ", ".join(index.name for index in structure.layout.indexes) or "nenhum"
     log(
         f"{table_id}: tablespace {structure.layout.tablespace or '(padrão do schema)'}, "
-        f"{describe_partitioning(structure.layout.partitioning)}, {structure.layout.inmemory or 'NO INMEMORY'}; "
+        f"{describe_partitioning(structure.layout.partitioning)}, In-Memory só na janela de meses, após a carga; "
         f"índices criados após a carga: {indexes}"
     )
     if structure.skipped_indexes:
@@ -124,10 +136,10 @@ def plan_structure_task(
 
 
 @task(cache_policy=NO_CACHE)
-def resolve_slots_task(infisical_secret_path: str, table_id: str) -> slots.SlotPlan:
+def resolve_slots_task(target: slots.OracleTarget, table_id: str) -> slots.SlotPlan:
     """Descobre a tabela física em uso e a que recebe a carga, corrigindo trocas interrompidas."""
     base = oracle.oracle_table_name(table_id)
-    plan, realigned = slots.resolve_slots(config=oracle.read_oracle_config(infisical_secret_path), base=base)
+    plan, realigned = slots.resolve_slots(config=target_config(target), base=base, consumers=target.synonym_owners)
     if realigned:
         log(f"{base}: troca anterior incompleta; sinônimos de {realigned} voltaram para {plan.active}")
     log(f"{base}: em uso {plan.active or '(nenhuma; primeira carga em A/B)'}; a carga vai para {plan.inactive}")
@@ -136,7 +148,7 @@ def resolve_slots_task(infisical_secret_path: str, table_id: str) -> slots.SlotP
 
 @task(cache_policy=NO_CACHE)
 def ensure_oracle_table_task(  # noqa: PLR0913
-    infisical_secret_path: str,
+    target: slots.OracleTarget,
     project: str,
     dataset_id: str,
     table_id: str,
@@ -148,30 +160,28 @@ def ensure_oracle_table_task(  # noqa: PLR0913
     definition = oracle.TableDefinition(
         columns=plan.columns, layout=structure.layout, source=f"{project}.{dataset_id}.{table_id}"
     )
-    log(
-        oracle.ensure_table(config=oracle.read_oracle_config(infisical_secret_path), table=table, definition=definition)
-    )
+    log(oracle.ensure_table(config=target_config(target), table=table, definition=definition))
     return table
 
 
 @task(cache_policy=NO_CACHE)
-def drop_oracle_indexes_task(infisical_secret_path: str, table: str) -> str:
+def drop_oracle_indexes_task(target: slots.OracleTarget, table: str) -> str:
     """Apaga os índices da tabela de destino antes da carga paralela e retorna o nome dela."""
-    dropped = oracle.drop_managed_indexes(config=oracle.read_oracle_config(infisical_secret_path), table=table)
+    dropped = oracle.drop_managed_indexes(config=target_config(target), table=table)
     log(f"{table}: índices apagados para a carga: {dropped}" if dropped else f"{table}: sem índices para apagar")
     return table
 
 
 @task(cache_policy=NO_CACHE)
-def truncate_oracle_table_task(infisical_secret_path: str, table: str) -> str:
+def truncate_oracle_table_task(target: slots.OracleTarget, table: str) -> str:
     """Esvazia a tabela de destino e retorna o nome dela."""
-    oracle.truncate_table(config=oracle.read_oracle_config(infisical_secret_path), table=table)
+    oracle.truncate_table(config=target_config(target), table=table)
     return table
 
 
 @task(cache_policy=NO_CACHE)
 def load_into_oracle_task(  # noqa: PLR0913
-    infisical_secret_path: str,
+    target: slots.OracleTarget,
     table: str,
     plan: LoadPlan,
     bucket: str,
@@ -187,12 +197,16 @@ def load_into_oracle_task(  # noqa: PLR0913
         f"({sqlldr.format_size(sum(exported.size for exported in files))}) em {min(sessions, len(files))} sessão(ões)"
     )
 
+    notifier = current_notifier()
+
     def report(snapshot: sqlldr.ProgressSnapshot) -> None:
         log(sqlldr.format_progress(table, snapshot))
         update_progress_artifact(artifact_id=artifact_id, progress=sqlldr.progress_percent(snapshot))
+        if notifier is not None:
+            notifier.loading(snapshot)
 
     result = sqlldr.load_from_gcs(
-        config=oracle.read_oracle_config(infisical_secret_path),
+        config=target_config(target),
         job=job,
         on_progress=report,
         progress_interval_seconds=progress_interval_seconds,
@@ -211,14 +225,16 @@ def load_into_oracle_task(  # noqa: PLR0913
 
 @task(cache_policy=NO_CACHE)
 def validate_row_count_task(
-    infisical_secret_path: str, table: str, table_schema: dict[str, object], loaded_rows: int
+    target: slots.OracleTarget, table: str, table_schema: dict[str, object], loaded_rows: int, parallel_degree: int
 ) -> int:
     """Confere se o BigQuery, o SQL*Loader e o Oracle têm o mesmo número de linhas.
+
+    O ``COUNT(*)`` no Oracle roda com a dica ``PARALLEL(parallel_degree)``.
 
     :raises ValueError: Se as contagens divergirem.
     """
     expected = int(table_schema["num_rows"])
-    oracle_rows = oracle.count_rows(config=oracle.read_oracle_config(infisical_secret_path), table=table)
+    oracle_rows = oracle.count_rows(config=target_config(target), table=table, parallel_degree=parallel_degree)
     counts = ", ".join(
         f"{label}={sqlldr.format_count(value)}"
         for label, value in (("BigQuery", expected), ("SQL*Loader", loaded_rows), ("Oracle", oracle_rows))
@@ -230,32 +246,39 @@ def validate_row_count_task(
 
 
 @task(cache_policy=NO_CACHE)
-def grant_access_task(infisical_secret_path: str, table: str) -> str:
+def grant_access_task(target: slots.OracleTarget, table: str) -> str:
     """Concede aos consumidores o acesso à tabela física e retorna o nome dela."""
-    slots.grant_access(config=oracle.read_oracle_config(infisical_secret_path), table=table)
-    grantees = ", ".join(f"{grantee} ({privileges})" for grantee, privileges in slots.CONSUMER_GRANTS)
+    slots.grant_access(config=target_config(target), table=table, grants=target.grants)
+    grantees = ", ".join(f"{grantee} ({privileges})" for grantee, privileges in target.grants)
     log(f"{table}: acesso concedido a {grantees}")
     return table
 
 
 @task(cache_policy=NO_CACHE)
 def delete_gcs_files_task(project: str, bucket: str, files: list[bigquery.ExportedFile]) -> None:
-    """Remove do GCS os arquivos exportados."""
+    """Remove do GCS os arquivos exportados, em lotes.
+
+    O flow submete esta task em segundo plano, depois da validação da contagem, e espera o resultado antes de
+    terminar: uma falha na remoção continua falhando o flow, sem atrasar a criação dos índices.
+    """
     bigquery.delete_blobs(project=project, bucket=bucket, blob_names=[exported.name for exported in files])
     log(f"Removidos {len(files)} arquivos temporários de gs://{bucket}")
 
 
 @task(cache_policy=NO_CACHE)
 def create_oracle_indexes_task(
-    infisical_secret_path: str, table: str, structure: StructurePlan, slot: str, parallel_degree: int
+    target: slots.OracleTarget, table: str, structure: StructurePlan, slot: str, parallel_degree: int
 ) -> str:
     """Cria os índices da tabela física, com o sufixo dela, um por vez, e retorna o nome dela."""
-    config = oracle.read_oracle_config(infisical_secret_path)
+    config = target_config(target)
     indexes = slot_indexes(structure.layout.indexes, slot)
     if not indexes:
         log(f"{table}: a original não tem índices para replicar")
         return table
     artifact_id = create_progress_artifact(progress=0.0, description=f"Índices de {table}")
+    notifier = current_notifier()
+    if notifier is not None:
+        notifier.indexes(0, len(indexes))
     started = time.monotonic()
     for position, index in enumerate(indexes, start=1):
         log(
@@ -265,29 +288,29 @@ def create_oracle_indexes_task(
         index_started = time.monotonic()
         oracle.create_index(config=config, table=table, index=index, parallel_degree=parallel_degree)
         update_progress_artifact(artifact_id=artifact_id, progress=100.0 * position / len(indexes))
+        if notifier is not None:
+            notifier.indexes(position, len(indexes))
         log(f"{table}: índice {index.name} criado em {sqlldr.format_duration(time.monotonic() - index_started)}")
     log(f"{table}: {len(indexes)} índice(s) criado(s) em {sqlldr.format_duration(time.monotonic() - started)}")
     return table
 
 
 @task(cache_policy=NO_CACHE)
-def gather_oracle_stats_task(infisical_secret_path: str, table: str, parallel_degree: int) -> str:
+def gather_oracle_stats_task(target: slots.OracleTarget, table: str, parallel_degree: int) -> str:
     """Coleta as estatísticas da tabela física para o otimizador e retorna o nome dela."""
     started = time.monotonic()
-    oracle.gather_table_stats(
-        config=oracle.read_oracle_config(infisical_secret_path), table=table, parallel_degree=parallel_degree
-    )
+    oracle.gather_table_stats(config=target_config(target), table=table, parallel_degree=parallel_degree)
     log(f"{table}: estatísticas coletadas em {sqlldr.format_duration(time.monotonic() - started)}")
     return table
 
 
 @task(cache_policy=NO_CACHE)
 def record_load_task(
-    infisical_secret_path: str, plan: slots.SlotPlan, table: str, source: str, snapshot_modified: datetime
+    target: slots.OracleTarget, plan: slots.SlotPlan, table: str, source: str, snapshot_modified: datetime
 ) -> slots.SlotPlan:
     """Grava no comentário da tabela física a foto do BigQuery carregada e retorna o plano pronto para a troca."""
     comment = slots.record_load(
-        config=oracle.read_oracle_config(infisical_secret_path),
+        config=target_config(target),
         table=table,
         source=source,
         snapshot_modified=snapshot_modified,
@@ -297,14 +320,56 @@ def record_load_task(
 
 
 @task(cache_policy=NO_CACHE)
+def disable_inmemory_task(target: slots.OracleTarget, table: str) -> str:
+    """Tira a tabela que vai receber a carga do In-Memory antes de esvaziá-la; retorna a tabela."""
+    inmemory.disable(config=target_config(target), table=table, report=log)
+    log(f"{table}: fora do In-Memory até o fim da carga")
+    return table
+
+
+@task(cache_policy=NO_CACHE)
+def enable_inmemory_window_task(target: slots.OracleTarget, table: str, window_months: int) -> list[str]:
+    """Coloca no In-Memory as partições da janela (mês corrente e ``window_months`` anteriores) e retorna quais."""
+    start = inmemory.window_start(datetime.now(BRASILIA).date(), window_months)
+    chosen = inmemory.enable_window(config=target_config(target), table=table, start=start, report=log)
+    log(f"{table}: In-Memory nas partições a partir de {start:%m/%Y} ({len(chosen)}): {', '.join(chosen) or 'nenhuma'}")
+    return chosen
+
+
+@task(cache_policy=NO_CACHE)
+def release_inmemory_task(target: slots.OracleTarget, plans: list[slots.SlotPlan], delay_seconds: int) -> list[str]:
+    """Tira do In-Memory as tabelas que saíram de uso na troca; retorna as que não puderam ser liberadas.
+
+    Espera ``delay_seconds`` para as consultas já em andamento na tabela antiga terminarem. Uma falha só gera aviso:
+    os dados já foram publicados, e a próxima carga tira a tabela do In-Memory antes de esvaziá-la.
+    """
+    tables = [plan.active for plan in plans if plan.active]
+    if not tables:
+        log("Nenhuma tabela saiu de uso nesta troca; nada a liberar no In-Memory.")
+        return []
+    log(f"Liberação do In-Memory de {tables} em {delay_seconds}s, depois da troca")
+    time.sleep(max(delay_seconds, 0))
+    config = target_config(target)
+    failed = []
+    for table in tables:
+        try:
+            inmemory.disable(config=config, table=table, report=log)
+            log(f"{table}: fora do In-Memory (saiu de uso na troca)")
+        except Exception as error:  # a carga já foi publicada; a próxima carga refaz a liberação
+            failed.append(table)
+            log(f"{table}: In-Memory não liberado ({type(error).__name__}: {error})", level="warning")
+    return failed
+
+
+@task(cache_policy=NO_CACHE)
 def start_inmemory_population_task(
-    infisical_secret_path: str, table: str, structure: StructurePlan, wait_minutes: int
+    target: slots.OracleTarget, table: str, structure: StructurePlan, wait_minutes: int
 ) -> None:
-    """Pede ao Oracle para popular a tabela física no In-Memory, se ela usa In-Memory e a espera está ligada."""
-    if structure.layout.inmemory is None or wait_minutes <= 0:
+    """Pede ao Oracle para popular agora as partições da tabela que estão no In-Memory, se a espera está ligada."""
+    if wait_minutes <= 0:
         return
     errors = inmemory.start_population(
-        config=oracle.read_oracle_config(infisical_secret_path),
+        config=target_config(target),
         table=table,
         partitioned=structure.layout.partitioning is not None,
     )
@@ -313,7 +378,7 @@ def start_inmemory_population_task(
 
 @task(cache_policy=NO_CACHE)
 def wait_inmemory_task(
-    infisical_secret_path: str, plans: list[slots.SlotPlan], wait_minutes: int
+    target: slots.OracleTarget, plans: list[slots.SlotPlan], wait_minutes: int
 ) -> list[slots.SlotPlan]:
     """Espera as tabelas carregadas ficarem no In-Memory antes da troca e retorna os planos."""
     if wait_minutes <= 0:
@@ -321,7 +386,7 @@ def wait_inmemory_task(
         return plans
     started = time.monotonic()
     complete = inmemory.wait_for_population(
-        config=oracle.read_oracle_config(infisical_secret_path),
+        config=target_config(target),
         tables=[plan.inactive for plan in plans],
         timeout_seconds=wait_minutes * 60,
         report=log,
@@ -332,21 +397,23 @@ def wait_inmemory_task(
 
 
 @task(cache_policy=NO_CACHE)
-def swap_synonyms_task(infisical_secret_path: str, plans: list[slots.SlotPlan]) -> None:
+def swap_synonyms_task(target: slots.OracleTarget, plans: list[slots.SlotPlan]) -> None:
     """Aponta os sinônimos de todas as tabelas para as recém-carregadas, uma tabela logo após a outra."""
-    config = oracle.read_oracle_config(infisical_secret_path)
+    config = target_config(target)
     for plan in plans:
-        actions = slots.swap_synonyms(config=config, plan=plan)
+        actions = slots.swap_synonyms(config=config, plan=plan, consumers=target.synonym_owners)
         log(f"{plan.base}: troca feita: {'; '.join(actions)}")
         kept = f"{plan.active} fica com a carga anterior" if plan.active else "não havia tabela A/B anterior"
         log(f"{plan.base}: em uso agora {plan.inactive}; {kept}")
 
 
 @task(cache_policy=NO_CACHE)
-def refresh_synonyms_task(infisical_secret_path: str, table_ids: list[str]) -> None:
+def refresh_synonyms_task(target: slots.OracleTarget, table_ids: list[str]) -> None:
     """Reaponta os sinônimos de todos os donos para as tabelas já em uso, sem carga."""
-    config = oracle.read_oracle_config(infisical_secret_path)
+    config = target_config(target)
     for table_id in table_ids:
         base = oracle.oracle_table_name(table_id)
-        actions = slots.refresh_synonyms(config=config, base=base)
+        actions = slots.refresh_synonyms(
+            config=config, base=base, consumers=target.synonym_owners, grants=target.grants
+        )
         log(f"{base}: sinônimos reapontados para a tabela em uso, sem carga: {'; '.join(actions)}")

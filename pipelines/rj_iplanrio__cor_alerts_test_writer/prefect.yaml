@@ -26,6 +26,10 @@ pull:
 deployments:
   # Deploy APENAS em staging (nao ha necessidade de prod para testes)
   - name: rj-iplanrio--cor-alerts-test-writer--staging
+    tags:
+      - environment:staging
+      - severity:low
+      - code_owner:phrmendes
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__cor_alerts_test_writer/flow.py:rj_iplanrio__cor_alerts_test_writer
     parameters:

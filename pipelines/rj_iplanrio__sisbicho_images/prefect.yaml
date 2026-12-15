@@ -25,6 +25,10 @@ pull:
 
 deployments:
   - name: rj_iplanrio__sisbicho_imagem--staging
+    tags:
+      - environment:staging
+      - severity:medium
+      - code_owner:phrmendes
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_iplanrio__sisbicho_images/flow.py:rj_iplanrio__sisbicho_images
     work_pool:
@@ -47,6 +51,10 @@ deployments:
       billing_project_id: rj-iplanrio
       storage_project_id: rj-iplanrio-dia
   - name: rj_iplanrio__sisbicho_imagem--prod
+    tags:
+      - environment:prod
+      - severity:medium
+      - code_owner:phrmendes
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_iplanrio__sisbicho_images/flow.py:rj_iplanrio__sisbicho_images
     work_pool:

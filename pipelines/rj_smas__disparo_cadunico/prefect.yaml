@@ -26,6 +26,10 @@ pull:
 deployments: []
 # deployments:
 #   - name: rj-smas--disparo-cadunico--staging
+#     tags:
+#       - environment:staging
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ build-image.tag }}"
 #     entrypoint: pipelines/rj_smas__disparo_cadunico/flow.py:rj_smas__disparo_cadunico
 #     work_pool:
@@ -49,6 +53,10 @@ deployments: []
 #       whitelist_percentage: 100
 #       whitelist_environment: "staging"
 #   - name: rj-smas--disparo-cadunico--prod
+#     tags:
+#       - environment:prod
+#       - severity:low
+#       - code_owner:patriciacatandi
 #     version: "{{ get-commit-hash.stdout }}"
 #     entrypoint: pipelines/rj_smas__disparo_cadunico/flow.py:rj_smas__disparo_cadunico
 #     work_pool:
