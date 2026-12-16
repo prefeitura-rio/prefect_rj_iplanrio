@@ -15,7 +15,7 @@ with
     from `rj-rmi.rmi_dados_mestres.pessoa_fisica` pf
     where pf.menor_idade is false
       and pf.obito.indicador is false
-      and pf.telefone.principal.estrategia_envio in ('ENVIAR', 'TESTAR')
+      and pf.telefone.principal.estrategia_envio in ('ENVIAR', 'TESTAR', 'EVITAR')
       and pf.telefone.principal.ddd is not null
   ),
 
