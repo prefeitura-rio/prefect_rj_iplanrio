@@ -47,17 +47,15 @@ deployments:
         target: prod
         select: raw.smas.protecao_social_cadunico
     work_pool:
-      name: default-pool
+      name: onprem-pool
       work_queue_name: default
       job_variables:
         image: "{{ build-image.image_name }}:{{ build-image.tag }}"
         command: uv run --no-sync --package rj_smas__cadunico -- python -m utils.secrets -- prefect flow-run execute
-        image_pull_policy: Always
+        namespace: pipelines-staging
         secretName: pipelines-infisical-dados
-        service_account_name: pipelines
+        image_pull_policy: Always
         finished_job_ttl: 600
-        pod_annotations:
-          gke-gcsfuse/volumes: 'true'
         resources:
           requests:
             ephemeral-storage: 1Gi
@@ -92,17 +90,15 @@ deployments:
         target: prod
         select: raw.smas.protecao_social_cadunico
     work_pool:
-      name: default-pool
+      name: onprem-pool
       work_queue_name: default
       job_variables:
         image: "{{ build-image.image_name }}:{{ build-image.tag }}"
         command: uv run --no-sync --package rj_smas__cadunico -- python -m utils.secrets -- prefect flow-run execute
-        image_pull_policy: Always
+        namespace: pipelines-prod
         secretName: pipelines-infisical-dados
-        service_account_name: pipelines
+        image_pull_policy: Always
         finished_job_ttl: 600
-        pod_annotations:
-          gke-gcsfuse/volumes: 'true'
         resources:
           requests:
             ephemeral-storage: 1Gi
