@@ -39,6 +39,13 @@ deployments:
         command: uv run --package rj_crm__get_history_data -- prefect flow-run execute
         secretName: prefect-jobs-crm-registry-secrets-staging
         image_pull_policy: Always
+        # A extração carrega em memória os registros de todas as DEs do SFMC (~1,9M) e o DataFrame consolidado:
+        # sem limite explícito o Job foi OOMKilled (DEV-856, OPS-522).
+        resources:
+          requests:
+            memory: 8Gi
+          limits:
+            memory: 12Gi
 
   - name: rj-crm--get-history-data--prod
     tags:
@@ -58,6 +65,13 @@ deployments:
         command: uv run --package rj_crm__get_history_data -- prefect flow-run execute
         secretName: prefect-jobs-crm-registry-secrets
         image_pull_policy: Always
+        # A extração carrega em memória os registros de todas as DEs do SFMC (~1,9M) e o DataFrame consolidado:
+        # sem limite explícito o Job foi OOMKilled (DEV-856, OPS-522).
+        resources:
+          requests:
+            memory: 8Gi
+          limits:
+            memory: 12Gi
     schedules:
       - cron: "0 * * * *"
         timezone: America/Sao_Paulo
