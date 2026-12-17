@@ -248,7 +248,13 @@ def test_child_builds_its_extract_options_from_the_parameters_the_parent_passed(
     # Given a child flow run launched with the parent's parameters
     contexts: list[TableRunContext] = []
 
-    def fake_run_child(ctx: TableRunContext, source_schema: str | None, table_id: str, notify_progress: bool) -> None:
+    def fake_run_child(
+        ctx: TableRunContext,
+        source_schema: str | None,
+        table_id: str,
+        notify_progress: bool,
+        own_run_id: str | None = None,
+    ) -> None:
         contexts.append(ctx)
 
     patch_flow(monkeypatch, run_child=fake_run_child)
