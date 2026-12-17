@@ -43,6 +43,7 @@ deployments:
       dbt:
         repository: https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-iplanrio.git
         branch: cadunico
+        command": build
         target: prod
         select: raw.smas.protecao_social_cadunico
     work_pool:
@@ -86,6 +87,7 @@ deployments:
       dbt:
         repository: https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-iplanrio.git
         branch: cadunico
+        command": build
         target: prod
         select: raw.smas.protecao_social_cadunico
     work_pool:
