@@ -1,4 +1,4 @@
-"""Flow for rj_smas__cadunico."""
+"""Flow for rj_smas__cadunico.."""
 
 from time import monotonic
 
