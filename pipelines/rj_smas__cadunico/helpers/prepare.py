@@ -27,12 +27,14 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
     Every row has the columns of the partition: the layout version of the first line of
     the last text file, and the year, the month and the date of the name of the ZIP.
     The partition also counts the bytes of the ZIP, its text files, the rows and the
-    Parquet files. Raise `ValueError` if the ZIP has no text file.
+    Parquet files. The ZIP is deleted once it is extracted, to free the disk. Raise
+    `ValueError` if the ZIP has no text file.
     """
     date = parse_partition(name)
     archive = download_blob(bucket, name, folder)
     archive_bytes = archive.stat().st_size
     texts = unzip_texts(archive, folder / "unzipped")
+    archive.unlink()
 
     if not texts:
         raise ValueError(f"The ZIP {name} has no text file")

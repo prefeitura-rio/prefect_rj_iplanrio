@@ -1,6 +1,7 @@
 """Tasks of rj_smas__cadunico."""
 
-from asyncio import Semaphore, gather, to_thread
+from asyncio import Event, Semaphore, gather, to_thread
+from errno import ENOSPC
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -41,6 +42,11 @@ from pipelines.rj_smas__cadunico.types import Partition, RawFolders, Record, Tab
 from utils.tasks import publish_table_in_bq, read_bq, upload_files_to_gcs
 from utils.types import Cloud, Table
 from utils.utils import render_query
+
+
+def is_disk_full(error: Exception) -> bool:
+    """Return whether the error is the disk of the pod running out of space."""
+    return getattr(error, "errno", None) == ENOSPC or "No space left on device" in str(error)
 
 
 def staging_name(cloud: Cloud, tables: Tables, table_id: str) -> str:
@@ -88,10 +94,13 @@ async def ingest_archives_task(names: list[str], raw: RawFolders, tables: Tables
 
     The load is an `append` whose capture is the date of the ZIP, so a rerun adds
     nothing twice. A ZIP that fails does not stop the others, and the task raises
-    `RuntimeError` for them at the end.
+    `RuntimeError` for them at the end. A full disk is the exception: the ZIPs that
+    have not started are skipped, since they would fail the same way.
     """
     semaphore = Semaphore(MAX_CONCURRENT)
     destination = Table(dataset_id=tables["dataset_id"], table_id=tables["records"])
+    stop = Event()
+    skipped: list[str] = []
     started = monotonic()
     logger.info(
         "🚀 Ingestão: %d ZIP(s), %d por vez:\n%s",
@@ -100,15 +109,23 @@ async def ingest_archives_task(names: list[str], raw: RawFolders, tables: Tables
         number_lines([short_name(name) for name in names]),
     )
 
-    async def ingest(index: int, name: str) -> Partition:
+    async def ingest(index: int, name: str) -> Partition | None:
         """Load a ZIP, `MAX_CONCURRENT` at a time, and log its failure."""
         label = f"[{index}/{len(names)}] {short_name(name)}"
 
         async with semaphore:
+            if stop.is_set():
+                skipped.append(name)
+                return None
+
             try:
                 return await ingest_archive(name, raw, destination, cloud, label)
             except Exception as error:
                 logger.error("❌ %s: falhou: %s: %s", label, type(error).__name__, error)
+
+                if is_disk_full(error):
+                    stop.set()
+
                 raise
 
     results = await gather(*(ingest(index, name) for index, name in enumerate(names, 1)), return_exceptions=True)
@@ -134,7 +151,13 @@ async def ingest_archives_task(names: list[str], raw: RawFolders, tables: Tables
             len(failed),
             number_lines([f"{short_name(name)}: {type(error).__name__}: {error}" for name, error in failed.items()]),
         )
-        raise RuntimeError(f"{len(failed)} of {len(names)} ZIPs failed: {', '.join(failed)}")
+        message = f"{len(failed)} of {len(names)} ZIPs failed: {', '.join(failed)}"
+
+        if skipped:
+            logger.error("⏭️ %d ZIP(s) nem começaram, porque o disco encheu:\n%s", len(skipped), number_lines(skipped))
+            message += f"; {len(skipped)} skipped, the disk is full"
+
+        raise RuntimeError(message)
 
 
 @task

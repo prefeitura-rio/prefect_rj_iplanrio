@@ -13,8 +13,8 @@ DEFAULT_RAW: Final[RawFolders] = {
     "layout_prefix": "raw/protecao_social_cadunico/layout",
 }
 DEFAULT_TABLES: Final[Tables] = {"dataset_id": "brutos_cadunico", "records": "registro_familia", "layout": "layout"}
-MAX_CONCURRENT: Final = 3
-"""The ZIP files of records that load at one time."""
+MAX_CONCURRENT: Final = 1
+"""The ZIP files of records that load at one time. One spares the disk of the pod."""
 COMMIT_AUTHOR: Final = ("CadUnico Pipeline", "pipeline@prefeitura.rio")
 MODELS_FOLDER: Final = "models/raw/smas/protecao_social_cadunico"
 MODEL_PREFIX: Final = "raw_protecao_social_cadunico"

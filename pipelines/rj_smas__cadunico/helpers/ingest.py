@@ -3,7 +3,8 @@
 from asyncio import to_thread
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from shutil import disk_usage
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic
 
 from toolkit.telemetry import logger
@@ -16,6 +17,11 @@ from utils.tasks import upload_files_to_gcs
 from utils.types import Cloud, Table
 
 
+def free_space() -> str:
+    """Return the free space of the temporary folder, as text."""
+    return format_size(disk_usage(gettempdir()).free)
+
+
 async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: Cloud, label: str) -> Partition:
     """Download a ZIP, turn it into Parquet files and load them as one day of staging.
 
@@ -24,18 +30,19 @@ async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: 
     folder is gone by then.
     """
     started = monotonic()
-    logger.info("⏳ %s: download, extração e conversão para Parquet", label)
+    logger.info("⏳ %s: download, extração e conversão para Parquet | livre em /tmp: %s", label, free_space())
 
     with TemporaryDirectory(prefix=WORK_FOLDER) as directory:
         partition = await to_thread(prepare_partition, raw["bucket"], name, Path(directory))
         logger.info(
-            "   %s: Parquet pronto em %s | zip=%s | txt=%d | linhas=%s | parquet=%d",
+            "   %s: Parquet pronto em %s | zip=%s | txt=%d | linhas=%s | parquet=%d | livre em /tmp: %s",
             label,
             format_duration(monotonic() - started),
             format_size(partition.archive_bytes),
             partition.texts,
             format_count(partition.rows),
             partition.files,
+            free_space(),
         )
 
         if partition.date != partition.extracted:
