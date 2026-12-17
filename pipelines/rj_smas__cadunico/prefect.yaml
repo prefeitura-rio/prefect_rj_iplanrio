@@ -33,9 +33,13 @@ deployments:
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     parameters:
       cloud:
-        bucket: rj-iplanrio
+        bucket: rj-smas-cadunico
         project: rj-iplanrio
         connection: rj-iplanrio.us.biglake
+      raw:
+        bucket: rj-smas
+        records_prefix: raw/protecao_social_cadunico/registro_familia
+        layout_prefix: raw/protecao_social_cadunico/layout
       dbt:
         repository: https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-iplanrio.git
         branch: cadunico
@@ -74,6 +78,14 @@ deployments:
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     parameters:
+      cloud:
+        bucket: rj-smas-cadunico
+        project: rj-iplanrio
+        connection: rj-iplanrio.us.biglake
+      raw:
+        bucket: rj-smas
+        records_prefix: raw/protecao_social_cadunico/registro_familia
+        layout_prefix: raw/protecao_social_cadunico/layout
       dbt:
         repository: https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-iplanrio.git
         branch: cadunico
