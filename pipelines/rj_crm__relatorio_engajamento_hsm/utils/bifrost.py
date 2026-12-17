@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import time
+from http import HTTPStatus
 
 import requests
 
@@ -77,20 +78,32 @@ class BifrostClient:
         try:
             parsed = resp.json()
         except ValueError as e:
-            resp.raise_for_status()
+            _levanta_se_erro_http(resp)
             raise RuntimeError(f"Bifrost retornou corpo não-JSON (status {resp.status_code})") from e
         if isinstance(parsed, dict) and "error" in parsed:
             erro = parsed["error"]
             raise RuntimeError(
                 f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}"
             )
-        resp.raise_for_status()
+        _levanta_se_erro_http(resp)
         return parsed
 
     @staticmethod
     def extract_text(response: dict) -> str:
         parts = response["candidates"][0]["content"]["parts"]
         return "".join(p["text"] for p in parts if not p.get("thought"))
+
+
+def _levanta_se_erro_http(resp: requests.Response) -> None:
+    """resp.raise_for_status() que trata 429 e 5xx sem corpo de erro do Bifrost (HTML de proxy,
+    JSON sem "error") como falha transitória: sobe RuntimeError, que BifrostClient.ask repete.
+    Os outros 4xx sobem como requests.HTTPError, que repetir não resolve."""
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        if resp.status_code == HTTPStatus.TOO_MANY_REQUESTS or resp.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+            raise RuntimeError(f"Bifrost retornou HTTP {resp.status_code} sem corpo de erro") from e
+        raise
 
 
 def max_output_tokens_para(tamanho_lote: int) -> int:
