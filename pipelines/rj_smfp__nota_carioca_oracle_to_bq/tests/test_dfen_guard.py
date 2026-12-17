@@ -448,7 +448,7 @@ def test_a_child_never_runs_the_guard_even_if_the_parameter_is_given(monkeypatch
     # Given a child run (table_id with the parent's snapshot) that also received the guard parameters
     harness = ParentHarness(monkeypatch, guard_error=DfenExtractionError("não deveria rodar"))
     ran: list[str] = []
-    monkeypatch.setattr(flow_module, "run_child", lambda *args: ran.append(str(args[2])))
+    monkeypatch.setattr(flow_module, "run_child", lambda *args, **_kwargs: ran.append(str(args[2])))
     # When the flow runs in child mode
     flow_module.rj_smfp__nota_carioca_oracle_to_bq.fn(
         table_id="DPS",
