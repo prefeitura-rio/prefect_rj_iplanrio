@@ -1,13 +1,17 @@
 import pytest
 
 from pipelines.rj_smas__cadunico.helpers.report import (
+    bucket_url,
     compare_keys,
     format_count,
     format_duration,
     format_size,
     number_lines,
+    object_url,
+    repository_url,
     short_name,
     summarize_models,
+    table_url,
 )
 from pipelines.rj_smas__cadunico.types import Record
 
@@ -70,3 +74,36 @@ def test_each_type_of_record_has_its_versions() -> None:
         "   📄 seguranca_alimentar (11): 1 versão, 0601 → 0601",
         "   📄 reg_77 (77): 1 versão, 0601 → 0601",
     ]
+
+
+def test_a_bucket_folder_links_to_the_console_with_no_trailing_slash() -> None:
+    """Join the bucket and the prefix, with no slash at the end of the prefix."""
+    base = "https://console.cloud.google.com/storage/browser"
+
+    assert bucket_url("rj-smas", "/raw/a/") == f"{base}/rj-smas/raw/a"
+    assert bucket_url("rj-smas") == f"{base}/rj-smas"
+
+
+def test_a_file_links_to_its_details_page() -> None:
+    """Point at the page of the object, not at its folder."""
+    assert object_url("b", "raw/x.zip") == "https://console.cloud.google.com/storage/browser/_details/b/raw/x.zip"
+
+
+def test_a_table_links_to_the_bigquery_console() -> None:
+    """Name the project, the dataset and the table in the workspace of the link."""
+    assert table_url("p", "d_staging", "t") == (
+        "https://console.cloud.google.com/bigquery?project=p&ws=!1m5!1m4!4m3!1sp!2sd_staging!3st"
+    )
+
+
+@pytest.mark.parametrize(
+    ("repository", "path", "expected"),
+    [
+        ("https://GITHUB_TOKEN@github.com/org/repo.git", "", "https://github.com/org/repo"),
+        ("https://secret@github.com/org/repo.git", "commit/abc", "https://github.com/org/repo/commit/abc"),
+        ("https://github.com/org/repo", "tree/main", "https://github.com/org/repo/tree/main"),
+    ],
+)
+def test_a_repository_link_has_no_login(repository: str, path: str, expected: str) -> None:
+    """Drop the token and the `.git`, so the link is safe to log."""
+    assert repository_url(repository, path) == expected

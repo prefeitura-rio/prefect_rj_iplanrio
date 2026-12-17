@@ -8,7 +8,7 @@ from toolkit.telemetry import logger
 
 from pipelines.rj_smas__cadunico.helpers.disk import free_space, work_folder
 from pipelines.rj_smas__cadunico.helpers.prepare import prepare_partition
-from pipelines.rj_smas__cadunico.helpers.report import format_count, format_duration, format_size
+from pipelines.rj_smas__cadunico.helpers.report import bucket_url, format_count, format_duration, format_size
 from pipelines.rj_smas__cadunico.types import Partition, RawFolders
 from utils.tasks import upload_files_to_gcs
 from utils.types import Cloud, Table
@@ -47,7 +47,11 @@ async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: 
 
         uploading = monotonic()
         logger.info(
-            "   ⬆️ %s: enviando %d arquivo(s) Parquet para o Delta | data=%s", label, partition.files, partition.date
+            "   ⬆️ %s: enviando %d arquivo(s) Parquet para o Delta | data=%s | %s",
+            label,
+            partition.files,
+            partition.date,
+            bucket_url(cloud["bucket"], f"staging/{destination['dataset_id']}/{destination['table_id']}"),
         )
         await upload_files_to_gcs.fn(
             partition.folder,

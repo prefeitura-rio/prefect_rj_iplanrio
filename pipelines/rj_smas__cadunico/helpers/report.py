@@ -2,12 +2,14 @@
 
 from collections.abc import Iterable, Sequence
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 from pipelines.rj_smas__cadunico.constants import TABLE_NAMES
 from pipelines.rj_smas__cadunico.types import Record
 
 MEBIBYTE = 1 << 20
 GIBIBYTE = 1 << 30
+CONSOLE = "https://console.cloud.google.com"
 
 
 def format_duration(seconds: float) -> str:
@@ -28,6 +30,37 @@ def format_count(count: int) -> str:
 def short_name(name: str) -> str:
     """Return the name of a bucket file without its folders."""
     return name.rpartition("/")[-1]
+
+
+def bucket_url(bucket: str, prefix: str = "") -> str:
+    """Return the link of a bucket folder in the Google Cloud console."""
+    return f"{CONSOLE}/storage/browser/{bucket}/{prefix.strip('/')}".rstrip("/")
+
+
+def object_url(bucket: str, name: str) -> str:
+    """Return the link of a bucket file in the Google Cloud console."""
+    return f"{CONSOLE}/storage/browser/_details/{bucket}/{name}"
+
+
+def table_url(project: str, dataset: str, table: str) -> str:
+    """Return the link of a BigQuery table in the Google Cloud console."""
+    return f"{CONSOLE}/bigquery?project={project}&ws=!1m5!1m4!4m3!1s{project}!2s{dataset}!3s{table}"
+
+
+def repository_url(repository: str, path: str = "") -> str:
+    """Return the GitHub link of a repository, and of a path in it such as `tree/main`.
+
+    The link has no login, so a token in the URL of the repository never reaches it.
+
+    ```python
+    repository_url("https://TOKEN@github.com/org/repo.git", "commit/abc")
+    # "https://github.com/org/repo/commit/abc"
+    ```
+    """
+    parts = urlsplit(repository)
+    base = f"https://{parts.hostname}{parts.path.removesuffix('.git')}"
+
+    return f"{base}/{path}" if path else base
 
 
 def compare_keys(raw: Iterable[str], staged: Iterable[str]) -> str:

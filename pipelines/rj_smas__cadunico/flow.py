@@ -6,8 +6,8 @@ from prefect import flow
 from toolkit.dbt import DbtRun
 from toolkit.telemetry import logger
 
-from pipelines.rj_smas__cadunico.constants import DEFAULT_CLOUD, DEFAULT_RAW, DEFAULT_TABLES
-from pipelines.rj_smas__cadunico.helpers.report import format_duration
+from pipelines.rj_smas__cadunico.constants import DEFAULT_CLOUD, DEFAULT_RAW, DEFAULT_TABLES, MODELS_FOLDER
+from pipelines.rj_smas__cadunico.helpers.report import bucket_url, format_duration, repository_url, table_url
 from pipelines.rj_smas__cadunico.tasks import (
     control_versions_task,
     ingest_archives_task,
@@ -63,6 +63,14 @@ async def rj_smas__cadunico(
         dbt.target,
         dbt.select,
     )
+
+    logger.info(
+        "   🔗 raw: %s | staging: %s | tabela: %s",
+        bucket_url(raw["bucket"], raw["records_prefix"]),
+        bucket_url(cloud["bucket"], f"staging/{tables['dataset_id']}/{tables['records']}"),
+        table_url(cloud["project"], f"{tables['dataset_id']}_staging", tables["records"]),
+    )
+    logger.info("   🔗 modelos dbt: %s", repository_url(dbt.repository, f"tree/{dbt.branch}/{MODELS_FOLDER}"))
 
     logger.info("▶️ Etapa 1/4: ZIPs de registros")
     new = await list_new_archives_task(raw, tables, cloud)

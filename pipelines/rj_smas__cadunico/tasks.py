@@ -21,13 +21,16 @@ from pipelines.rj_smas__cadunico.helpers.layout import layout_for_versions, unma
 from pipelines.rj_smas__cadunico.helpers.models import render_model_files
 from pipelines.rj_smas__cadunico.helpers.prepare import read_layouts, to_records, write_table
 from pipelines.rj_smas__cadunico.helpers.report import (
+    bucket_url,
     compare_keys,
     format_count,
     format_duration,
     format_size,
     number_lines,
+    repository_url,
     short_name,
     summarize_models,
+    table_url,
 )
 from pipelines.rj_smas__cadunico.helpers.repository import push_models
 from pipelines.rj_smas__cadunico.helpers.storage import (
@@ -59,7 +62,12 @@ async def publish_table(destination: Table, cloud: Cloud) -> None:
     started = monotonic()
     logger.info("📡 Publicando %s no BigQuery (cria a tabela Delta, ou troca a externa antiga)", name)
     await publish_table_in_bq.fn(destination, cloud)
-    logger.info("✅ %s publicada em %s", name, format_duration(monotonic() - started))
+    logger.info(
+        "✅ %s publicada em %s | %s",
+        name,
+        format_duration(monotonic() - started),
+        table_url(cloud["project"], f"{destination['dataset_id']}_staging", destination["table_id"]),
+    )
 
 
 async def load_folder(folder: Path, tables: Tables, table_id: str, cloud: Cloud, *, overwrite: bool) -> None:
@@ -78,6 +86,11 @@ async def load_folder(folder: Path, tables: Tables, table_id: str, cloud: Cloud,
 async def list_new_archives_task(raw: RawFolders, tables: Tables, cloud: Cloud) -> list[str]:
     """Return the record ZIPs in the raw bucket that staging lacks, oldest first."""
     logger.info("🔍 Registros: lendo gs://%s/%s e o staging", raw["bucket"], raw["records_prefix"])
+    logger.info(
+        "   🔗 raw: %s | staging: %s",
+        bucket_url(raw["bucket"], raw["records_prefix"]),
+        bucket_url(cloud["bucket"], f"staging/{tables['dataset_id']}/{tables['records']}"),
+    )
     staged = await to_thread(read_staging_dates, cloud["bucket"], tables["dataset_id"], tables["records"])
     archives = await to_thread(list_record_archives, raw["bucket"], raw["records_prefix"])
     new = [name for date, name in sorted(archives.items()) if date not in staged]
@@ -183,6 +196,13 @@ async def sync_layouts_task(raw: RawFolders, tables: Tables, cloud: Cloud) -> bo
     )
     files = await to_thread(list_layout_files, raw["bucket"], raw["layout_prefix"])
     new = sorted(version for version in files if version not in staged)
+
+    logger.info(
+        "   🔗 layouts no raw: %s | staging: %s | tabela: %s",
+        bucket_url(raw["bucket"], raw["layout_prefix"]),
+        bucket_url(cloud["bucket"], f"staging/{tables['dataset_id']}/{tables['layout']}"),
+        table_url(cloud["project"], f"{tables['dataset_id']}_staging", tables["layout"]),
+    )
 
     logger.info("📊 Layouts por versão (raw vs staging):\n%s", compare_keys(files, staged))
     logger.info(
@@ -305,8 +325,17 @@ async def push_models_task(rows: list[Record], tables: Tables, cloud: Cloud, dbt
     )
 
     if commit:
-        logger.info("✅ Push: commit %s na branch %s", commit[:7], dbt.branch)
+        logger.info(
+            "✅ Push: commit %s na branch %s | %s",
+            commit[:7],
+            dbt.branch,
+            repository_url(dbt.repository, f"commit/{commit}"),
+        )
     else:
-        logger.info("✅ Push: os modelos da branch %s já estavam em dia, nada para commitar", dbt.branch)
+        logger.info(
+            "✅ Push: os modelos da branch %s já estavam em dia, nada para commitar | %s",
+            dbt.branch,
+            repository_url(dbt.repository, f"tree/{dbt.branch}/{MODELS_FOLDER}"),
+        )
 
     return commit is not None

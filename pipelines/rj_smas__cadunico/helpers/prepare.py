@@ -18,6 +18,7 @@ from pipelines.rj_smas__cadunico.helpers.report import (
     format_duration,
     format_size,
     number_lines,
+    object_url,
     short_name,
 )
 from pipelines.rj_smas__cadunico.helpers.storage import download_blob
@@ -43,7 +44,7 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
     date = parse_partition(name)
     label = short_name(name)
 
-    logger.info("   ⬇️ %s: download de gs://%s/%s", label, bucket, name)
+    logger.info("   ⬇️ %s: download de gs://%s/%s | %s", label, bucket, name, object_url(bucket, name))
     started = monotonic()
     archive = download_blob(bucket, name, folder)
     archive_bytes = archive.stat().st_size
