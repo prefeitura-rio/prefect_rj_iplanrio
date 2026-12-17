@@ -78,16 +78,35 @@ def stamp_validated(destination: Destination, plan: TablePlan, run_id: str, snap
     )
 
 
-def cleanup(destination: Destination, plans: list[TablePlan], prefixes: list[str], drop_temp: bool = True) -> None:
+def cleanup(destination: Destination, plans: list[TablePlan], prefixes: list[str], drop_temp: bool = True) -> list[str]:
     """Apaga os arquivos desta execução e, se pedido, as tabelas temporárias; nunca toca nas tabelas finais.
+
+    A limpeza é de melhor esforço: uma falha de rede ou de API ao apagar não derruba uma carga já validada (falha de
+    16/12, timeout do GCS na limpeza de NOTAS_NACIONAIS). O que sobrar não atrapalha: o bucket apaga os objetos com
+    mais de 1 dia, a próxima carga recria a temporária antes do load, e a marca de validação amarra a temporária ao
+    pai que a validou.
 
     :param destination: Projeto, dataset e bucket.
     :param plans: Planos das tabelas.
     :param prefixes: Prefixos dos arquivos desta execução no bucket.
     :param drop_temp: Se ``False``, mantém as temporárias (um filho bem-sucedido as deixa para o pai publicar).
+    :returns: Descrição de cada remoção que falhou; vazia se tudo foi apagado.
+    :raises ValueError: Se uma temporária ou um prefixo não passar nas travas de segurança (erro de programação).
     """
+    failures: list[str] = []
     if drop_temp:
         for plan in plans:
-            bigquery.delete_temp_table(destination.project, destination.dataset_id, plan.temp_id, TEMP_TABLE_SUFFIX)
+            try:
+                bigquery.delete_temp_table(destination.project, destination.dataset_id, plan.temp_id, TEMP_TABLE_SUFFIX)
+            except ValueError:
+                raise
+            except Exception as error:
+                failures.append(f"tabela temporária {plan.temp_id}: {type(error).__name__}: {error}")
     for prefix in prefixes:
-        gcs.delete_prefix(destination.project, destination.bucket, prefix)
+        try:
+            gcs.delete_prefix(destination.project, destination.bucket, prefix)
+        except ValueError:
+            raise
+        except Exception as error:
+            failures.append(f"gs://{destination.bucket}/{prefix}: {type(error).__name__}: {error}")
+    return failures
