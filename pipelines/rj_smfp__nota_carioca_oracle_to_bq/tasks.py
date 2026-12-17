@@ -265,12 +265,20 @@ def cleanup_task(  # noqa: PLR0913
 
     Com ``drop_progress`` apaga também os JSONs de progresso do Discord (``oracle_to_bq_progress/<run_id>/``), mesmo
     que a limpeza do resto falhe. Só o pai os apaga: o filho passa ``False``, porque o pai ainda precisa lê-los.
+    Uma remoção que falha vira aviso e não muda o resultado da carga (ver :func:`load.cleanup`).
     """
     prefixes = [blob_prefix(GCS_PREFIX, table_plan.table_id, run_id) for table_plan in plans]
     try:
-        load.cleanup(load.Destination(project, dataset_id, bucket), plans, prefixes, drop_temp)
+        failures = load.cleanup(load.Destination(project, dataset_id, bucket), plans, prefixes, drop_temp)
     finally:
         if drop_progress:
             ProgressStore(project, bucket, run_id).delete()
     names = [table_plan.table_id for table_plan in plans]
+    if failures:
+        log(
+            f"Limpeza incompleta ({names}), sem efeito na carga: {failures}. O bucket apaga os arquivos com mais de "
+            "1 dia e a próxima carga recria as temporárias.",
+            level="warning",
+        )
+        return
     log(f"Arquivos do GCS apagados{' e tabelas temporárias' if drop_temp else ''} ({names})")
