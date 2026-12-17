@@ -253,7 +253,8 @@ def run_extraction(
     :param jobs: Faixas a extrair; vazio não abre nenhum processo.
     :param report: Função que publica uma linha de log.
     :param on_progress: Recebe o :class:`Progress` estruturado: um retrato zerado ao começar (com o total de faixas) e
-        um a cada intervalo, junto com a linha de log. Não deve levantar exceção.
+        um a cada intervalo, junto com a linha de log. Uma exceção dele interrompe a extração como a falha de uma
+        faixa (o filho cancelado para assim).
     :returns: Resultados das faixas, os picos do spool e o resumo do gate de memória.
     """
     if not jobs:
