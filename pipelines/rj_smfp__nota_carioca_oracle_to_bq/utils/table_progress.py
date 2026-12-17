@@ -190,13 +190,20 @@ class TableReporter:
 
     :param table: Nome da tabela.
     :param sinks: Funções que recebem cada :class:`TableProgress`; as exceções delas são engolidas.
+    :param stop_check: Chamada a cada mudança de etapa e a cada tick da extração, antes dos ``sinks``; a exceção dela
+        sobe e interrompe a tabela (o filho a usa para parar quando é cancelado).
     """
 
-    def __init__(self, table: str, sinks: Sequence[SinkFn]) -> None:
+    def __init__(self, table: str, sinks: Sequence[SinkFn], stop_check: Callable[[], None] | None = None) -> None:
         self._sinks = tuple(sinks)
+        self._stop_check = stop_check
         self._started = time.monotonic()
         self._warn = Warner()
         self.current = TableProgress(table=table, stage=TableStage.WAITING)
+
+    def _check_stop(self) -> None:
+        if self._stop_check is not None:
+            self._stop_check()
 
     def _emit(self, **changes: object) -> None:
         self.current = replace(
@@ -213,10 +220,12 @@ class TableReporter:
 
     def stage(self, stage: TableStage) -> None:
         """Muda a etapa da tabela."""
+        self._check_stop()
         self._emit(stage=stage, eta_seconds=None)
 
     def extraction(self, progress: Progress) -> None:
         """Registra um tick da extração (o mesmo que vira a linha de log de progresso)."""
+        self._check_stop()
         self._emit(
             stage=TableStage.EXTRACTION,
             chunks_read=progress.chunks_read,
@@ -232,6 +241,7 @@ class TableReporter:
 
     def extracted(self, result: ExtractResult) -> None:
         """Registra o fim da extração e passa para a carga no BigQuery."""
+        self._check_stop()
         self._emit(
             stage=TableStage.LOAD,
             chunks_read=result.chunks,
