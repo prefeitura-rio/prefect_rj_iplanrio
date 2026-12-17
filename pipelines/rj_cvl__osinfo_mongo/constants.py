@@ -1,0 +1,40 @@
+"""Shared constants for rj_cvl__osinfo_mongo pipeline."""
+
+from zoneinfo import ZoneInfo
+
+# load_query resolves queries/ adjacent to this file at the pipeline root.
+QUERIES_ANCHOR = __file__
+
+SP_TZ = ZoneInfo("America/Sao_Paulo")
+
+DEFAULT_MES_INICIO = "2023-01-01"
+DEFAULT_MES_FIM = "2023-01-01"
+
+DEFAULT_DB_HOST = "187.111.98.189"
+DEFAULT_DB_PORT = "27017"
+DEFAULT_DB_DATABASE = "OSINFO_FILES"
+DEFAULT_DB_AUTH_SOURCE = "OSINFO_FILES"
+DEFAULT_INFISICAL_SECRET_PATH = "/db-osinfo-mongo"
+
+DEFAULT_GCS_BUCKET_NAME = "rj-agent-cgm-triagem-nf"
+DEFAULT_GCS_BASE_PATH = "staging/brutos_osinfo_mongo"
+DEFAULT_GCS_UPLOAD_TIMEOUT = 180.0
+
+DEFAULT_FILES_ID_BATCH_SIZE = 100
+DEFAULT_BATCH_WORKERS = 4
+DEFAULT_UPLOAD_MAX_WORKERS = 20
+DEFAULT_BQ_FILES_LIMIT = 10000
+DEFAULT_MAX_FILE_SIZE_MB = 100
+DEFAULT_MAX_BATCH_MB = 200
+DEFAULT_FILE_BYTES = 2 * 1024 * 1024
+
+DEFAULT_DESPESAS_DATA_INICIO = "2021-11-01"
+DEFAULT_DESPESAS_SOURCE_PROJECT = "rj-cvl"
+DEFAULT_DESPESAS_SOURCE_DATASET = "adm_contrato_gestao"
+DEFAULT_DESPESAS_SOURCE_TABLE = "despesas"
+
+DEFAULT_DOWNLOAD_TABLE_PROJECT = "rj-agent-cgm-triagem-nf"
+DEFAULT_DOWNLOAD_TABLE_DATASET = "brutos_osinfo_mongo"
+DEFAULT_DOWNLOAD_VIEW_ID = "vw_files_pdfs_download"
+DEFAULT_METADATA_TABLE_ID = "files_pdfs_metadata"
+DEFAULT_DOWNLOAD_TABLE_ID = "files_pdfs_download"
