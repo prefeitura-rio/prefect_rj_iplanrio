@@ -48,6 +48,12 @@ SHEETS_SCOPES: Final = (
 )
 """The OAuth scopes the `gsheets` extension needs to read and write sheets."""
 
+DRIVE_SCOPES: Final = (
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/drive",
+)
+"""The OAuth scopes that BigQuery needs to read an external table on a Sheet."""
+
 GEOMETRY_EXTENSION: Final = "geoarrow.wkb"
 """The Arrow extension type that DuckDB uses for `GEOMETRY`."""
 
