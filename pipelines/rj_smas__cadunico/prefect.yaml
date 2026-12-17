@@ -53,6 +53,7 @@ deployments:
         image: "{{ build-image.image_name }}:{{ build-image.tag }}"
         command: uv run --no-sync --package rj_smas__cadunico -- python -m utils.secrets -- prefect flow-run execute
         image_pull_policy: Always
+        secretName: pipelines-infisical-dados
         service_account_name: pipelines
         finished_job_ttl: 600
         pod_annotations:
@@ -66,7 +67,7 @@ deployments:
           INFISICAL_URL: https://secrets.dados.rio
           INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
           INFISICAL_ENVIRONMENT: stg
-          INFISICAL_PATHS: /rj_smas__cadunico,/shared
+          INFISICAL_PATHS: /shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
   - name: rj-smas--cadunico--prod
     tags:
@@ -97,6 +98,7 @@ deployments:
         image: "{{ build-image.image_name }}:{{ build-image.tag }}"
         command: uv run --no-sync --package rj_smas__cadunico -- python -m utils.secrets -- prefect flow-run execute
         image_pull_policy: Always
+        secretName: pipelines-infisical-dados
         service_account_name: pipelines
         finished_job_ttl: 600
         pod_annotations:
@@ -110,5 +112,5 @@ deployments:
           INFISICAL_URL: https://secrets.dados.rio
           INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
           INFISICAL_ENVIRONMENT: prod
-          INFISICAL_PATHS: /rj_smas__cadunico,/shared
+          INFISICAL_PATHS: /shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
