@@ -2,24 +2,16 @@
 
 from asyncio import to_thread
 from datetime import datetime
-from pathlib import Path
-from shutil import disk_usage
-from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic
 
 from toolkit.telemetry import logger
 
-from pipelines.rj_smas__cadunico.constants import WORK_FOLDER
+from pipelines.rj_smas__cadunico.helpers.disk import free_space, work_folder
 from pipelines.rj_smas__cadunico.helpers.prepare import prepare_partition
 from pipelines.rj_smas__cadunico.helpers.report import format_count, format_duration, format_size
 from pipelines.rj_smas__cadunico.types import Partition, RawFolders
 from utils.tasks import upload_files_to_gcs
 from utils.types import Cloud, Table
-
-
-def free_space() -> str:
-    """Return the free space of the temporary folder, as text."""
-    return format_size(disk_usage(gettempdir()).free)
 
 
 async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: Cloud, label: str) -> Partition:
@@ -32,8 +24,8 @@ async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: 
     started = monotonic()
     logger.info("⏳ %s: download, extração e conversão para Parquet | livre em /tmp: %s", label, free_space())
 
-    with TemporaryDirectory(prefix=WORK_FOLDER) as directory:
-        partition = await to_thread(prepare_partition, raw["bucket"], name, Path(directory))
+    with work_folder(label) as folder:
+        partition = await to_thread(prepare_partition, raw["bucket"], name, folder)
         logger.info(
             "   %s: Parquet pronto em %s | zip=%s | txt=%d | linhas=%s | parquet=%d | livre em /tmp: %s",
             label,
@@ -54,6 +46,9 @@ async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: 
             )
 
         uploading = monotonic()
+        logger.info(
+            "   ⬆️ %s: enviando %d arquivo(s) Parquet para o Delta | data=%s", label, partition.files, partition.date
+        )
         await upload_files_to_gcs.fn(
             partition.folder,
             destination,

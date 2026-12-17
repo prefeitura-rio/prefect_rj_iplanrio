@@ -3,7 +3,6 @@
 from asyncio import Event, Semaphore, gather, to_thread
 from errno import ENOSPC
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic
 
 from prefect import task
@@ -15,8 +14,8 @@ from pipelines.rj_smas__cadunico.constants import (
     MODELS_FOLDER,
     SKIPPED_TABLE,
     VERSION_CONTROL_SUFFIX,
-    WORK_FOLDER,
 )
+from pipelines.rj_smas__cadunico.helpers.disk import work_folder
 from pipelines.rj_smas__cadunico.helpers.ingest import ingest_archive
 from pipelines.rj_smas__cadunico.helpers.layout import layout_for_versions, unmapped_message
 from pipelines.rj_smas__cadunico.helpers.models import render_model_files
@@ -54,6 +53,15 @@ def staging_name(cloud: Cloud, tables: Tables, table_id: str) -> str:
     return f"{cloud['project']}.{tables['dataset_id']}_staging.{table_id}"
 
 
+async def publish_table(destination: Table, cloud: Cloud) -> None:
+    """Publish the Delta table in BigQuery, and log it."""
+    name = f"{destination['dataset_id']}_staging.{destination['table_id']}"
+    started = monotonic()
+    logger.info("📡 Publicando %s no BigQuery (cria a tabela Delta, ou troca a externa antiga)", name)
+    await publish_table_in_bq.fn(destination, cloud)
+    logger.info("✅ %s publicada em %s", name, format_duration(monotonic() - started))
+
+
 async def load_folder(folder: Path, tables: Tables, table_id: str, cloud: Cloud, *, overwrite: bool) -> None:
     """Load the Parquet files of a folder into a table, and refresh BigQuery.
 
@@ -63,7 +71,7 @@ async def load_folder(folder: Path, tables: Tables, table_id: str, cloud: Cloud,
     await upload_files_to_gcs.fn(
         folder, destination, bucket=cloud["bucket"], dump_mode="overwrite" if overwrite else "append"
     )
-    await publish_table_in_bq.fn(destination, cloud)
+    await publish_table(destination, cloud)
 
 
 @task
@@ -133,7 +141,7 @@ async def ingest_archives_task(names: list[str], raw: RawFolders, tables: Tables
     failed = {name: result for name, result in zip(names, results, strict=True) if isinstance(result, BaseException)}
 
     if loaded:
-        await publish_table_in_bq.fn(destination, cloud)
+        await publish_table(destination, cloud)
 
     logger.info(
         "📊 Ingestão concluída em %s: %d/%d ZIPs | %s | %s linhas | datas: %s",
@@ -187,8 +195,7 @@ async def sync_layouts_task(raw: RawFolders, tables: Tables, cloud: Cloud) -> bo
 
     started = monotonic()
 
-    with TemporaryDirectory(prefix=WORK_FOLDER) as directory:
-        folder = Path(directory)
+    with work_folder("Layouts") as folder:
         rows = await to_thread(read_layouts, raw["bucket"], files, folder)
         await load_folder(await to_thread(write_table, rows, folder), tables, tables["layout"], cloud, overwrite=True)
 
@@ -212,6 +219,8 @@ async def read_layout_task(tables: Tables, cloud: Cloud) -> list[Record]:
     """
     project = cloud["project"]
     names = {"project": project, "dataset": tables["dataset_id"], "layout": tables["layout"]}
+    started = monotonic()
+    logger.info("🔍 Layout: lendo o layout, o dicionário de colunas e as versões dos registros")
     unmapped = await read_bq.fn(render_query(__file__, "unmapped_columns", **names), project=project)
 
     if not unmapped.is_empty():
@@ -228,7 +237,8 @@ async def read_layout_task(tables: Tables, cloud: Cloud) -> list[Record]:
     rows = layout_for_versions(to_records(layout), versions)
 
     logger.info(
-        "📋 Layout: %s linhas para as %d versões dos registros: %s",
+        "📋 Layout em %s: %s linhas para as %d versões dos registros: %s",
+        format_duration(monotonic() - started),
         format_count(len(rows)),
         len(versions),
         ", ".join(sorted(versions)),
@@ -243,6 +253,8 @@ async def control_versions_task(rows: list[Record], tables: Tables, cloud: Cloud
 
     It loads the result to a table of its own.
     """
+    started = monotonic()
+    logger.info("🔍 Controle de versões: comparando as colunas entre as versões do layout")
     controlled, warnings = control_versions(rows)
     table_id = f"{tables['layout']}{VERSION_CONTROL_SUFFIX}"
 
@@ -251,11 +263,16 @@ async def control_versions_task(rows: list[Record], tables: Tables, cloud: Cloud
     else:
         logger.info("✅ Inconsistências entre versões: nenhuma, as colunas batem entre as versões")
 
-    with TemporaryDirectory(prefix=WORK_FOLDER) as directory:
-        folder = await to_thread(write_table, controlled, Path(directory))
+    with work_folder("Controle de versões") as directory:
+        folder = await to_thread(write_table, controlled, directory)
         await load_folder(folder, tables, table_id, cloud, overwrite=True)
 
-    logger.info("✅ Controle de versões: %s linhas na tabela %s", format_count(len(controlled)), table_id)
+    logger.info(
+        "✅ Controle de versões em %s: %s linhas na tabela %s",
+        format_duration(monotonic() - started),
+        format_count(len(controlled)),
+        table_id,
+    )
 
     return controlled
 
@@ -268,15 +285,21 @@ async def push_models_task(rows: list[Record], tables: Tables, cloud: Cloud, dbt
 
     Return whether the push changed the repository.
     """
+    started = monotonic()
+    logger.info("🏗️ Modelos dbt: gerando os modelos de %d linhas de layout", len(rows))
     files = render_model_files(rows, __file__, tables["dataset_id"], tables["records"], cloud["project"])
     logger.info(
-        "✅ Modelos dbt: %d modelo(s), %d arquivo(s) em %s:\n%s",
+        "✅ Modelos dbt gerados em %s: %d modelo(s), %d arquivo(s) em %s:\n%s",
+        format_duration(monotonic() - started),
         len(files) // 2,
         len(files),
         MODELS_FOLDER,
         summarize_models(rows),
     )
 
+    logger.info(
+        "⬆️ Push: clonando %s na branch %s e enviando os modelos", dbt.repository.rpartition("@")[-1], dbt.branch
+    )
     commit = await to_thread(
         push_models, dbt.repository, dbt.branch, files, f"feat: update CadUnico models - {tables['dataset_id']}"
     )

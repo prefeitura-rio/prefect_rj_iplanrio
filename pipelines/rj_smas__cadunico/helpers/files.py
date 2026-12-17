@@ -5,9 +5,11 @@ from zipfile import ZipFile
 
 from pyarrow import Array, ArrowInvalid, BinaryScalar, array, binary, csv, parquet, string
 from pyarrow import Table as ArrowTable
+from toolkit.telemetry import logger
 from toolkit.types import ArrowColumn
 
 from pipelines.rj_smas__cadunico.constants import BATCHES_PER_FILE, BLOCK_SIZE, DELIMITER
+from pipelines.rj_smas__cadunico.helpers.report import format_count
 
 
 def decode_lines(lines: Array[BinaryScalar]) -> ArrowColumn:
@@ -46,6 +48,7 @@ def write_text_parquet(source: Path, folder: Path, constants: dict[str, str], fi
     part = first_part
     writer: parquet.ParquetWriter | None = None
     written = 0
+    rows = 0
 
     for batch in reader:
         data = ArrowTable.from_pydict(
@@ -57,9 +60,13 @@ def write_text_parquet(source: Path, folder: Path, constants: dict[str, str], fi
         writer = writer or parquet.ParquetWriter(folder / f"{part:04d}.parquet", data.schema)
         writer.write_table(data)
         written += 1
+        rows += batch.num_rows
 
         if written == BATCHES_PER_FILE:
             writer.close()
+            logger.info(
+                "      📄 %s: %s.parquet pronto | %s linhas até aqui", source.name, f"{part:04d}", format_count(rows)
+            )
             writer, written, part = None, 0, part + 1
 
     if writer is not None:

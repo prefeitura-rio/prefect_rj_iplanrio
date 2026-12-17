@@ -1,13 +1,12 @@
 """Commit the generated models to the queries repository."""
 
 from collections.abc import Mapping
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from git import Actor, GitCommandError, PushInfo, Repo
 from toolkit.dbt import clone_repository, fill_token, find_project_dir
 
 from pipelines.rj_smas__cadunico.constants import COMMIT_AUTHOR, MODELS_FOLDER
+from pipelines.rj_smas__cadunico.helpers.disk import work_folder
 
 
 def push_models(repository: str, branch: str, files: Mapping[str, str], message: str) -> str | None:
@@ -20,8 +19,8 @@ def push_models(repository: str, branch: str, files: Mapping[str, str], message:
     setting. Raise `RuntimeError` if the clone or the push fails. The error has no
     cause, because the message of git can hold the token of the URL.
     """
-    with TemporaryDirectory(prefix="cadunico_models_") as directory:
-        clone = clone_repository(fill_token(repository), Path(directory) / "repository", branch)
+    with work_folder("Clone do repositório de queries", prefix="cadunico_models_") as directory:
+        clone = clone_repository(fill_token(repository), directory / "repository", branch)
         folder = find_project_dir(clone) / MODELS_FOLDER
         folder.mkdir(parents=True, exist_ok=True)
 

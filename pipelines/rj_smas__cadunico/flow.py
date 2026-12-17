@@ -1,9 +1,13 @@
 """Flow for rj_smas__cadunico."""
 
+from time import monotonic
+
 from prefect import flow
 from toolkit.dbt import DbtRun
+from toolkit.telemetry import logger
 
 from pipelines.rj_smas__cadunico.constants import DEFAULT_CLOUD, DEFAULT_RAW, DEFAULT_TABLES
+from pipelines.rj_smas__cadunico.helpers.report import format_duration
 from pipelines.rj_smas__cadunico.tasks import (
     control_versions_task,
     ingest_archives_task,
@@ -41,17 +45,53 @@ async def rj_smas__cadunico(
     `dbt` is a `DbtRun`: the repository of the queries, the branch that has the models,
     the target and the selection of the models.
     """
+    started = monotonic()
+    logger.info(
+        "🚀 CadÚnico: raw=gs://%s/%s | staging=gs://%s/staging/%s/%s | projeto=%s | force_create_models=%s",
+        raw["bucket"],
+        raw["records_prefix"],
+        cloud["bucket"],
+        tables["dataset_id"],
+        tables["records"],
+        cloud["project"],
+        force_create_models,
+    )
+    logger.info(
+        "   dbt: repositório=%s | branch=%s | target=%s | select=%s",
+        dbt.repository.rpartition("@")[-1],
+        dbt.branch,
+        dbt.target,
+        dbt.select,
+    )
+
+    logger.info("▶️ Etapa 1/4: ZIPs de registros")
     new = await list_new_archives_task(raw, tables, cloud)
 
     if new:
         await ingest_archives_task(new, raw, tables, cloud)
 
     if not (new or force_create_models):
+        logger.info(
+            "⏭️ Sem ZIP novo e sem force_create_models: o flow termina aqui, sem layout, modelos nem dbt (%s)",
+            format_duration(monotonic() - started),
+        )
         return
 
-    if await sync_layouts_task(raw, tables, cloud) or force_create_models:
+    logger.info("▶️ Etapa 2/4: layouts")
+    layout_changed = await sync_layouts_task(raw, tables, cloud)
+
+    if layout_changed or force_create_models:
+        logger.info(
+            "▶️ Etapa 3/4: modelos dbt (layout novo=%s, force_create_models=%s)", layout_changed, force_create_models
+        )
         layout = await read_layout_task(tables, cloud)
         controlled = await control_versions_task(layout, tables, cloud)
         await push_models_task(controlled, tables, cloud, dbt)
+    else:
+        logger.info("⏭️ Etapa 3/4: sem layout novo, os modelos da branch %s ficam como estão", dbt.branch)
 
+    logger.info("▶️ Etapa 4/4: dbt %s | target=%s | select=%s", dbt.command, dbt.target, dbt.select)
+    dbt_started = monotonic()
     await run_dbt(dbt)
+    logger.info("✅ dbt concluído em %s", format_duration(monotonic() - dbt_started))
+    logger.info("🏁 CadÚnico concluído em %s", format_duration(monotonic() - started))
