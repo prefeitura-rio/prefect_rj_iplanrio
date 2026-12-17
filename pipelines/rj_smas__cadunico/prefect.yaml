@@ -28,14 +28,14 @@ deployments:
     tags:
       - environment:staging
       - severity:medium
-      - code_owner:unassigned
+      - code_owner:d116626
     version: "{{ build-image.tag }}"
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     parameters:
       cloud:
-        bucket: rj-iplanrio-dia-staging
-        project: rj-iplanrio-dia
-        connection: rj-iplanrio-dia.us.biglake
+        bucket: rj-iplanrio
+        project: rj-iplanrio
+        connection: rj-iplanrio.us.biglake
       dbt:
         repository: https://GITHUB_TOKEN@github.com/prefeitura-rio/queries-rj-iplanrio.git
         branch: cadunico
@@ -60,25 +60,17 @@ deployments:
         volume_mounts:
           - name: tmp
             mountPath: /tmp
-        volumes:
-          - name: tmp
-            csi:
-              driver: gcsfuse.csi.storage.gke.io
-              volumeAttributes:
-                bucketName: rj-iplanrio-dia-pipelines-tmp-gke
-                mountOptions: implicit-dirs,file-mode=666,dir-mode=777,enable-buffered-read
         env:
-          INFISICAL_URL: http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080
-          INFISICAL_IDENTITY_ID: ae19371c-5d95-47e2-a00b-b92a394becb8
-          INFISICAL_PROJECT_ID: 17f5c1ee-4ee5-446e-9ce4-9910b2657fd0
-          INFISICAL_ENVIRONMENT: staging
-          INFISICAL_PATHS: /shared
-          GCS_TMP_BUCKET: rj-iplanrio-dia-pipelines-tmp-gke
+          INFISICAL_URL: https://secrets.dados.rio
+          INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
+          INFISICAL_ENVIRONMENT: stg
+          INFISICAL_PATHS: /rj_smas__cadunico,/shared
+          GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
   - name: rj-smas--cadunico--prod
     tags:
       - environment:prod
       - severity:medium
-      - code_owner:unassigned
+      - code_owner:d116626
     version: "{{ get-commit-hash.stdout }}"
     entrypoint: pipelines/rj_smas__cadunico/flow.py:rj_smas__cadunico
     parameters:
@@ -106,17 +98,9 @@ deployments:
         volume_mounts:
           - name: tmp
             mountPath: /tmp
-        volumes:
-          - name: tmp
-            csi:
-              driver: gcsfuse.csi.storage.gke.io
-              volumeAttributes:
-                bucketName: rj-iplanrio-dia-pipelines-tmp-gke
-                mountOptions: implicit-dirs,file-mode=666,dir-mode=777,enable-buffered-read
         env:
-          INFISICAL_URL: http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080
-          INFISICAL_IDENTITY_ID: ae19371c-5d95-47e2-a00b-b92a394becb8
-          INFISICAL_PROJECT_ID: 17f5c1ee-4ee5-446e-9ce4-9910b2657fd0
+          INFISICAL_URL: https://secrets.dados.rio
+          INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
           INFISICAL_ENVIRONMENT: prod
-          INFISICAL_PATHS: /shared
-          GCS_TMP_BUCKET: rj-iplanrio-dia-pipelines-tmp-gke
+          INFISICAL_PATHS: /rj_smas__cadunico,/shared
+          GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
