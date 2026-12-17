@@ -202,7 +202,7 @@ def rj_smfp__nota_carioca_oracle_to_bq(  # noqa: PLR0913
         ctx = TableRunContext(
             infisical_secret_path, project, dataset_id, gcs_bucket, child.parent_run_id, child.snapshot, options
         )
-        run_child(ctx, source_schema, child.table_id, discord_notifications)
+        run_child(ctx, source_schema, child.table_id, discord_notifications, own_run_id=flow_run.id)
         return
     names = tuple(table_ids or DEFAULT_TABLES)
     run_id = str(flow_run.id)
