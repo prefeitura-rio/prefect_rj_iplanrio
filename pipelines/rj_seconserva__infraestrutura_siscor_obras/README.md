@@ -18,7 +18,10 @@ Este flow extrai dados do banco SQL Server SISCOR e carrega no BigQuery. O SISCO
 ```
 rj_seconserva__infraestrutura_siscor_obras/
 ├── __init__.py           # Inicialização do pacote
-├── constants.py          # Configurações e queries SQL
+├── constants.py          # Configurações das tabelas
+├── queries/              # SQL de cada tabela (<table_id>.sql)
+│   └── processo_autorizacao_obra.sql
+├── tests/                # Testes (pytest)
 ├── flow.py              # Flow unificado Prefect 3.0
 ├── prefect.yaml         # Configuração de deployments e schedules
 ├── Dockerfile           # Container para execução
@@ -107,16 +110,20 @@ prefect deploy -n rj-seconserva--infraestrutura-siscor-obras--staging
 
 Para adicionar uma nova tabela ao pipeline:
 
-1. Adicione a configuração em `constants.py`:
+1. Crie a query em `queries/nome_da_nova_tabela.sql` (nunca SQL em string Python; STYLEGUIDE §7):
+
+```sql
+SELECT * FROM sua_tabela
+```
+
+2. Adicione a configuração em `constants.py`, carregando a query com `load_query`:
 
 ```python
 TABLE_CONFIGS = {
     # ... tabelas existentes ...
     "nome_da_nova_tabela": TableConfig(
         table_id="nome_da_nova_tabela",
-        execute_query="""
-            SELECT * FROM sua_tabela
-        """,
+        execute_query=load_query(__file__, "nome_da_nova_tabela"),
         dump_mode="overwrite",
         materialize_after_dump=True,
         materialization_mode="prod",
@@ -124,7 +131,7 @@ TABLE_CONFIGS = {
 }
 ```
 
-2. Adicione o schedule em `prefect.yaml`:
+3. Adicione o schedule em `prefect.yaml`:
 
 ```yaml
 - interval: 86400
