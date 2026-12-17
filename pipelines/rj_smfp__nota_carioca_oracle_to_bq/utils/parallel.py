@@ -24,11 +24,16 @@ STATE_COMPLETED = "COMPLETED"
 FAILED_STATES = frozenset({"FAILED", "CRASHED", "CANCELLED", "CANCELLING"})
 TERMINAL_STATES = frozenset({"COMPLETED", "FAILED", "CRASHED", "CANCELLED"})
 ACTIVE_STATES = frozenset({"RUNNING", "PENDING"})
+CANCEL_REQUESTED_STATES = frozenset({"CANCELLING", "CANCELLED"})
 LABEL_UNSAFE = re.compile(r"[^a-z0-9_-]")
 
 
 class ParallelRunError(RuntimeError):
     """A carga paralela não pode seguir: filho com falha, execução concorrente ou prova de validação inválida."""
+
+
+class ChildCancelledError(ParallelRunError):
+    """O filho foi cancelado (pelo pai ou na UI) e para sozinho, sem depender de o worker matar o pod."""
 
 
 class Verdict(StrEnum):
@@ -215,6 +220,23 @@ def runs_to_cancel(children: Sequence[RunInfo]) -> list[RunInfo]:
     :returns: Filhos a cancelar.
     """
     return [child for child in children if child.state_type not in TERMINAL_STATES | {"CANCELLING"}]
+
+
+def stop_if_cancelled(table_id: str, own_run: RunInfo | None) -> None:
+    """Interrompe o filho cujo flow run foi cancelado.
+
+    Em 16/12 o pai cancelou o filho de DPS, o pod seguiu rodando e o Prefect o marcou ``Cancelled`` por timeout; o pai
+    apagou então os arquivos que o filho ainda usava. O filho confere o próprio estado e para sozinho.
+
+    :param table_id: Tabela do filho, para a mensagem.
+    :param own_run: Estado atual do flow run do filho; ``None`` se não foi possível lê-lo.
+    :raises ChildCancelledError: Se o flow run está em ``CANCELLING`` ou ``CANCELLED``.
+    """
+    if own_run is not None and own_run.state_type in CANCEL_REQUESTED_STATES:
+        raise ChildCancelledError(
+            f"{table_id}: o flow run {own_run.run_id} foi cancelado ({own_run.state_name}); o filho parou sem "
+            "publicar e a tabela final não foi alterada."
+        )
 
 
 def all_terminal(children: Sequence[RunInfo]) -> bool:
