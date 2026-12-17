@@ -61,9 +61,6 @@ deployments:
             ephemeral-storage: 1Gi
           limits:
             ephemeral-storage: 4Gi
-        volume_mounts:
-          - name: tmp
-            mountPath: /tmp
         env:
           INFISICAL_URL: https://secrets.dados.rio
           INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
@@ -107,9 +104,6 @@ deployments:
             ephemeral-storage: 1Gi
           limits:
             ephemeral-storage: 4Gi
-        volume_mounts:
-          - name: tmp
-            mountPath: /tmp
         env:
           INFISICAL_URL: https://secrets.dados.rio
           INFISICAL_PROJECT_ID: 5cf5bfc3-e53f-4156-91f6-75714414a316
