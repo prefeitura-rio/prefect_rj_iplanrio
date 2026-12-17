@@ -1,6 +1,6 @@
 """The disk of the pod: its free space, and the folders that the steps work in."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from shutil import disk_usage
@@ -23,7 +23,7 @@ def folder_size(folder: Path) -> int:
 
 
 @contextmanager
-def work_folder(label: str, prefix: str = WORK_FOLDER) -> Iterator[Path]:
+def work_folder(label: str, prefix: str = WORK_FOLDER) -> Generator[Path]:
     """Give a temporary folder, and log what it held and the free space once it is gone.
 
     The folder goes away with an error too, and then the log says so. A failure to

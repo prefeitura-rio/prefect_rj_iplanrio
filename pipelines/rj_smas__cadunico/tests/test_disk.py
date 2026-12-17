@@ -12,7 +12,12 @@ THREE_MEBIBYTES = 3 << 20
 def logged(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Return the lines that the work folder logs."""
     lines: list[str] = []
-    monkeypatch.setattr(disk, "logger", SimpleNamespace(info=lambda message, *args: lines.append(message % args)))
+
+    def info(message: str, *args: object) -> None:
+        """Keep the line, as the logger would write it."""
+        lines.append(message % args)
+
+    monkeypatch.setattr(disk, "logger", SimpleNamespace(info=info))
 
     return lines
 
