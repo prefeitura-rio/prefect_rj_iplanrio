@@ -25,6 +25,12 @@ from pipelines.rj_crm__relatorio_engajamento_hsm.config import (
 _TAMANHO_LOTE_CALIBRACAO = 50
 
 
+class KeyInativaError(RuntimeError):
+    """O Bifrost recusou a chamada porque a BF_KEY está desativada ("virtual key is
+    inactive"). Repetir não resolve: quem recebe para de chamar a LLM e derruba a
+    solicitação (a recusa NÃO vira falha por conversa nem por lote)."""
+
+
 class BifrostClient:
     def __init__(self, api_key: str, base: str = BIFROST_BASE_URL, model: str = BIFROST_MODEL, timeout: int = 120):
         self.api_key = api_key
@@ -61,6 +67,8 @@ class BifrostClient:
         for tentativa in range(1, max_tentativas + 1):
             try:
                 return self._chama(payload)
+            except KeyInativaError:
+                raise
             except RuntimeError as e:
                 ultimo_erro = e
                 if tentativa < max_tentativas:
@@ -81,9 +89,8 @@ class BifrostClient:
             raise RuntimeError(f"Bifrost retornou corpo não-JSON (status {resp.status_code})") from e
         if isinstance(parsed, dict) and "error" in parsed:
             erro = parsed["error"]
-            raise RuntimeError(
-                f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}"
-            )
+            classe = KeyInativaError if "virtual key is inactive" in str(erro.get("message")).lower() else RuntimeError
+            raise classe(f"Bifrost/API retornou erro {erro.get('code')} ({erro.get('status')}): {erro.get('message')}")
         resp.raise_for_status()
         return parsed
 

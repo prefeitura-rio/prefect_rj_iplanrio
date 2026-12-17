@@ -30,7 +30,11 @@ from pipelines.rj_crm__relatorio_engajamento_hsm.config import (
     SEED_DESCOBERTA,
 )
 from pipelines.rj_crm__relatorio_engajamento_hsm.tasks.extract import textos_hsm_prompt
-from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import BifrostClient, max_output_tokens_para
+from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import (
+    BifrostClient,
+    KeyInativaError,
+    max_output_tokens_para,
+)
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.catalogo import CatalogoCategorias
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.texto import strip_code_fence
 
@@ -94,6 +98,8 @@ def _descobre_lote(
         resposta = bifrost.ask(prompt, max_output_tokens=max_output_tokens)
         texto = BifrostClient.extract_text(resposta)
         return interpreta_resposta_lote(json.loads(strip_code_fence(texto), strict=False), lote, catalogo)
+    except KeyInativaError:
+        raise  # BF_KEY desativada: os outros lotes seriam recusados também
     except Exception as exc:  # lote que falha não derruba a descoberta — os outros seguem
         print(f"  [FALHA LOTE DESCOBERTA] {len(lote)} conversa(s): {exc}")
         return {}, len(lote)

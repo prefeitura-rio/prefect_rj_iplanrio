@@ -9,6 +9,12 @@ como categoria própria (sinal pra secretaria criar categoria Nova). Falha da LL
 resposta só com categorias fora do catálogo) deixa a conversa sem categoria, com o
 motivo em `falha_classificacao` — fica fora das métricas, mas vai pra planilha.
 
+Duas falhas NÃO ficam por conversa, porque o relatório não pode sair como se a LLM tivesse
+trabalhado: BF_KEY desativada no Bifrost (KeyInativaError) para na primeira recusa, sem
+chamar a LLM pras conversas que faltam, e derruba a solicitação; e nenhuma conversa
+classificada (LLM fora do ar) levanta erro — o flow grava o status de erro com o id do run
+e termina Failed. Falha de PARTE das conversas segue como acima.
+
 Few-shot (só no relatório de engajamento): cada conversa vai com os N exemplos
 revisados mais parecidos da MESMA campanha (banco do RAG, ver tasks/rag.py), comparando
 só as falas do cidadão (utils/embedding.py). Banco vazio = zero-shot.
@@ -24,7 +30,7 @@ from __future__ import annotations
 import json
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +46,7 @@ from pipelines.rj_crm__relatorio_engajamento_hsm.config import (
     SEP_CATEGORIAS,
 )
 from pipelines.rj_crm__relatorio_engajamento_hsm.tasks.rag import BancoExemplos
-from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import BifrostClient
+from pipelines.rj_crm__relatorio_engajamento_hsm.utils.bifrost import BifrostClient, KeyInativaError
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.catalogo import CatalogoCategorias
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.embedding import gera_embeddings_conversas, top_k_similares
 from pipelines.rj_crm__relatorio_engajamento_hsm.utils.texto import strip_code_fence
@@ -149,6 +155,8 @@ def _classifica_uma(bifrost: BifrostClient, prompt: str, catalogo: CatalogoCateg
         resposta = bifrost.ask(prompt, max_output_tokens=MAX_OUTPUT_TOKENS_CONVERSA)
         texto = BifrostClient.extract_text(resposta)
         return interpreta_resposta(json.loads(strip_code_fence(texto), strict=False), catalogo)
+    except KeyInativaError:
+        raise
     except Exception as exc:  # 1 conversa que falha não derruba as outras
         return ResultadoClassificacao(falha=f"{type(exc).__name__}: {exc}"[:300])
 
@@ -171,16 +179,31 @@ def classifica_conversas(
     ]
 
     por_thread = threading.local()
+    recusas: list[KeyInativaError] = []  # a 1ª recusa do Bifrost; as chamadas seguintes nem saem
 
     def classifica(prompt: str) -> ResultadoClassificacao:
+        if recusas:
+            raise KeyInativaError(str(recusas[0]))
         if not hasattr(por_thread, "cliente"):
             por_thread.cliente = bifrost.clone()
-        return _classifica_uma(por_thread.cliente, prompt, catalogo)
+        try:
+            return _classifica_uma(por_thread.cliente, prompt, catalogo)
+        except KeyInativaError as exc:
+            recusas.append(exc)
+            raise
 
     modo = "zero-shot" if all(b == SEM_EXEMPLOS for b in blocos) else "few-shot"
     print(f"[CLASSIFICACAO] {len(prompts)} conversa(s), {modo}, até {concorrencia_llm} chamada(s) em paralelo...")
     with ThreadPoolExecutor(max_workers=max(1, concorrencia_llm)) as executor:
-        resultados = list(executor.map(classifica, prompts))
+        futuros = [executor.submit(classifica, prompt) for prompt in prompts]
+        try:
+            for futuro in as_completed(futuros):
+                futuro.result()  # a recusa da key sobe assim que acontece
+        except KeyInativaError:
+            executor.shutdown(wait=False, cancel_futures=True)  # as conversas que faltam nem são tentadas
+            print(f"[CLASSIFICACAO] BF_KEY desativada no Bifrost — parando: {recusas[0]}")
+            raise
+    resultados = [futuro.result() for futuro in futuros]
 
     df = df_sessoes.copy()
     df["categorias"] = [list(r.categorias) for r in resultados]
@@ -196,4 +219,10 @@ def classifica_conversas(
         f"Por categoria: {dict(por_categoria.most_common())}. "
         f"Por sentimento: {dict(Counter(r.sentimento or '(vazio)' for r in resultados if not r.falha))}"
     )
+    if resultados and n_falhas == len(resultados):
+        motivo, _ = Counter(r.falha for r in resultados).most_common(1)[0]
+        raise RuntimeError(
+            f"a LLM não classificou nenhuma das {len(resultados)} conversa(s) (Bifrost/LLM indisponível?). "
+            f"Falha mais comum: {motivo[:150]}"
+        )
     return df
