@@ -1,13 +1,9 @@
-**/**/test*
-!packages/toolkit/tests/
-!packages/toolkit/tests/**
-!pipelines/*/tests/
-!pipelines/*/tests/**
-!tests/
-!tests/**
+/test.*
+/test_*
+test_*.md
+test_*.pdf
 **/**/api.pdf
 /data/
-test.py
 prefect_rj_iplanrio.egg-info/
 # Cursor files
 # .cursor/
