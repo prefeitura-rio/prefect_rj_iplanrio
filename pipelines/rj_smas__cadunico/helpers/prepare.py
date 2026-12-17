@@ -9,7 +9,6 @@ from pyarrow.parquet import read_metadata
 from pydantic import TypeAdapter
 from toolkit.telemetry import logger
 
-from pipelines.rj_smas__cadunico.helpers.disk import free_space
 from pipelines.rj_smas__cadunico.helpers.files import unzip_texts, write_text_parquet
 from pipelines.rj_smas__cadunico.helpers.layout import parse_layout, read_sheets
 from pipelines.rj_smas__cadunico.helpers.partitions import parse_partition, read_header
@@ -63,7 +62,7 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
         number_lines([f"{text.name} ({format_size(text.stat().st_size)})" for text in texts]),
     )
     archive.unlink()
-    logger.info("   🧹 %s: ZIP apagado (%s) | livre em /tmp: %s", label, format_size(archive_bytes), free_space())
+    logger.info("   🧹 %s: ZIP apagado (%s)", label, format_size(archive_bytes))
 
     if not texts:
         raise ValueError(f"The ZIP {name} has no text file")
@@ -106,11 +105,10 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
             part - first,
         )
         logger.info(
-            "   🧹 %s: TXT apagado: %s (%s) | livre em /tmp: %s",
+            "   🧹 %s: TXT apagado: %s (%s)",
             label,
             text.name,
             format_size(text_bytes),
-            free_space(),
         )
 
     files = sorted(output.glob("*.parquet"))

@@ -6,7 +6,7 @@ from time import monotonic
 
 from toolkit.telemetry import logger
 
-from pipelines.rj_smas__cadunico.helpers.disk import free_space, work_folder
+from pipelines.rj_smas__cadunico.helpers.disk import work_folder
 from pipelines.rj_smas__cadunico.helpers.prepare import prepare_partition
 from pipelines.rj_smas__cadunico.helpers.report import bucket_url, format_count, format_duration, format_size
 from pipelines.rj_smas__cadunico.types import Partition, RawFolders
@@ -22,19 +22,18 @@ async def ingest_archive(name: str, raw: RawFolders, destination: Table, cloud: 
     folder is gone by then.
     """
     started = monotonic()
-    logger.info("⏳ %s: download, extração e conversão para Parquet | livre em /tmp: %s", label, free_space())
+    logger.info("⏳ %s: download, extração e conversão para Parquet", label)
 
     with work_folder(label) as folder:
         partition = await to_thread(prepare_partition, raw["bucket"], name, folder)
         logger.info(
-            "   %s: Parquet pronto em %s | zip=%s | txt=%d | linhas=%s | parquet=%d | livre em /tmp: %s",
+            "   %s: Parquet pronto em %s | zip=%s | txt=%d | linhas=%s | parquet=%d",
             label,
             format_duration(monotonic() - started),
             format_size(partition.archive_bytes),
             partition.texts,
             format_count(partition.rows),
             partition.files,
-            free_space(),
         )
 
         if partition.date != partition.extracted:
