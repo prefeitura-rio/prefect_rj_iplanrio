@@ -67,6 +67,7 @@ deployments:
           INFISICAL_ENVIRONMENT: stg
           INFISICAL_PATHS: /shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
+          PREFECT_LOGGING_EXTRA_LOGGERS: prefect.toolkit
   - name: rj-smas--cadunico--prod
     tags:
       - environment:prod
@@ -110,3 +111,4 @@ deployments:
           INFISICAL_ENVIRONMENT: prod
           INFISICAL_PATHS: /shared
           GOOGLE_APPLICATION_CREDENTIALS: /var/run/gcp/credential.json
+          PREFECT_LOGGING_EXTRA_LOGGERS: prefect.toolkit
