@@ -2,7 +2,8 @@
     config(
         alias='{{ alias }}',
         schema='protecao_social_cadunico',
-        materialized="table",
+        materialized="incremental",
+        incremental_strategy="insert_overwrite",
         partition_by={
             "field": "data_particao",
             "data_type": "date",
@@ -12,7 +13,14 @@
 {{ "}}" }}
 
 {%- macro blank(source) %}WHEN REGEXP_CONTAINS({{ source }}, r'^\s*$') THEN NULL{% endmacro %}
-{%- for version in versions %}
+WITH registros AS (
+    SELECT *
+    FROM `{{ project }}.{{ dataset }}_staging.{{ records }}`
+{{ "{%-" }} if is_incremental() {{ "%}" }}
+    WHERE data_particao >= '{{ "{{" }} var("{{ since }}") {{ "}}" }}'
+{{ "{%-" }} endif {{ "%}" }}
+)
+{% for version in versions %}
 SELECT
 {%- for field in version.fields %}
 
@@ -71,7 +79,7 @@ SELECT
 
     SAFE_CAST(versao_layout_particao AS STRING) AS versao_layout,
     SAFE_CAST(data_particao AS DATE) AS data_particao
-FROM `{{ project }}.{{ dataset }}_staging.{{ records }}`
+FROM registros
 WHERE versao_layout_particao = '{{ version.version }}'
     AND SUBSTRING(text,38,2) = '{{ number }}'
 {%- if not loop.last %}

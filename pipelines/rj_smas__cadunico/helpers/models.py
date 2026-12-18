@@ -1,12 +1,16 @@
 """Describe the dbt models of the records, from the layout rows."""
 
 from collections.abc import Mapping, Sequence
+from datetime import date
 from io import StringIO
+from json import dumps
 from re import sub
+from shlex import quote
 from typing import cast
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from ruamel.yaml import YAML
+from toolkit.dbt import DbtRun
 from toolkit.telemetry import logger
 from toolkit.types import TemplateValue
 
@@ -16,9 +20,11 @@ from pipelines.rj_smas__cadunico.constants import (
     MAX_DESCRIPTION,
     MODEL_PREFIX,
     NULL_TEXTS,
+    SINCE_VAR,
     TABLE_NAMES,
     VERSION_DIGITS,
 )
+from pipelines.rj_smas__cadunico.helpers.partitions import parse_partition
 from pipelines.rj_smas__cadunico.helpers.versions import sort_rows
 from pipelines.rj_smas__cadunico.types import Field, Model, ModelVersion, Record, SchemaColumn
 from utils.utils import render_query
@@ -257,8 +263,30 @@ def render_model_files(
             project=project,
             dataset=dataset_id,
             records=records,
+            since=SINCE_VAR,
             versions=cast("TemplateValue", model["versions"]),
         )
         files[f"{MODEL_PREFIX}__{model['name']}.yml"] = dump_schema(model)
 
     return files
+
+
+def plan_dbt_run(dbt: DbtRun, archives: Sequence[str], *, rebuilt: bool) -> DbtRun | None:
+    """Return the dbt run of the flow: a full refresh, a read of the new months or none.
+
+    `rebuilt` says that the push changed the models. Then every table is built again,
+    since the change may touch the old months too, and so it is when the run asks for
+    it. Otherwise the models read the staging from the first day of the month of the
+    oldest new ZIP, and `insert_overwrite` replaces those months, so a ZIP loaded again
+    replaces its month too. The day goes as a literal var, so BigQuery skips the files
+    of the older months. With no new ZIP and no change, there is nothing to run.
+    """
+    if rebuilt or dbt.full_refresh:
+        return dbt.model_copy(update={"full_refresh": True})
+
+    if not archives:
+        return None
+
+    since = date.fromisoformat(min(parse_partition(name) for name in archives)).replace(day=1)
+    flag = f"{dbt.flag} --vars {quote(dumps({SINCE_VAR: since.isoformat()}))}".strip()
+    return dbt.model_copy(update={"flag": flag})

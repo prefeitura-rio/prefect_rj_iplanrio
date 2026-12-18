@@ -20,6 +20,7 @@ def render(model: Model) -> str:
         project="proj",
         dataset="brutos_cadunico",
         records="registro_familia",
+        since="cadunico_desde",
         versions=cast("TemplateValue", model["versions"]),
     )
 
@@ -39,7 +40,12 @@ def test_the_model_selects_each_version_of_the_text_line_and_joins_them(make_rec
     assert sql.startswith("{{\n    config(\n        alias='identificacao_controle',")
     assert sql.count("\nSELECT\n") == 2
     assert sql.count("UNION ALL") == 1
-    assert sql.count("FROM `proj.brutos_cadunico_staging.registro_familia`") == 2
+    assert sql.count("FROM `proj.brutos_cadunico_staging.registro_familia`") == 1
+    assert sql.count("FROM registros\n") == 2
+    assert 'materialized="incremental",\n        incremental_strategy="insert_overwrite",' in sql
+    assert (
+        "{%- if is_incremental() %}\n    WHERE data_particao >= '{{ var(\"cadunico_desde\") }}'\n{%- endif %}"
+    ) in sql
     assert "WHERE versao_layout_particao = '0701'\n    AND SUBSTRING(text,38,2) = '01'" in sql
     assert "WHERE versao_layout_particao = '0702'" in sql
     assert "    NULL AS nome_b, --Essa coluna não esta na versao posterior" in sql
