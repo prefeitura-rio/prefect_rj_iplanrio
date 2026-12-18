@@ -1,7 +1,9 @@
 -- Mensagens da chatbot ainda sem texto anonimizado na versão atual do anonimizador, mais
--- recentes primeiro: se sobrar para o próximo lote, sobra o mais antigo. Cliques de botão
--- e de lista do cidadão ficam de fora (o texto vem do modelo da mensagem). No disparo, o
--- texto renderizado, com as variáveis preenchidas.
+-- recentes primeiro: se sobrar para o próximo lote, sobra o mais antigo. Ficam de fora:
+-- - cliques de botão e de lista do cidadão (o texto vem do modelo da mensagem);
+-- - HSM da Salesforce: o painel mostra o modelo com cada campo trocado por [nome_do_campo]
+-- (macro anonimiza_template_whatsapp do dbt). Eram ~80% do volume.
+-- No HSM da WeTalkie, que não tem o modelo, o texto renderizado.
 --
 -- Período: das últimas @horas horas (execução normal) ou de @data_inicio a @data_fim
 -- (carga do histórico), por mensagem_datahora, que está no horário de São Paulo.
@@ -41,6 +43,7 @@ with
                 fonte in ('CUSTOMER', 'AI_AGENT_CIDADAO')
                 and lower(mensagem_tipo) in ('button', 'interactive')
             )
+            and not (hsm.indicador and plataforma_origem = 'SALESFORCE')
         qualify
             row_number() over (
                 partition by id_mensagem order by data_processamento desc
