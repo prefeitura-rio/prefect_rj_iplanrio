@@ -12,6 +12,10 @@ STAGING_CLOUD = {
     "connection": "rj-iplanrio-dia.us.biglake",
 }
 TAKES_CLOUD = compile_pattern(r"cloud: Cloud|import .*\b(dump_database|dump_arcgis|dump_gsheet|maintain_delta)\b")
+STAGING_IN_PROD = {
+    "rj_smas__cadunico": "its data exists only in prod, so its staging reads and writes the prod cloud",
+}
+"""The pipelines whose staging uses the prod cloud on purpose, and why."""
 FOLDERS = sorted(folder.name for folder in PIPELINES.iterdir() if (folder / "prefect.yaml").is_file())
 
 
@@ -47,6 +51,8 @@ def test_a_staging_deployment_writes_to_the_staging_cloud(pipeline: str) -> None
     """Check that a staging deployment sets the staging cloud if its flow takes one."""
     if not TAKES_CLOUD.search((PIPELINES / pipeline / "flow.py").read_text()):
         pytest.skip("the flow takes no `cloud`")
+    if pipeline in STAGING_IN_PROD:
+        pytest.skip(STAGING_IN_PROD[pipeline])
 
     staging = deployments(pipeline, "staging")
     assert staging

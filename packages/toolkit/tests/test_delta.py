@@ -272,6 +272,41 @@ def test_inspect_reports_the_version_the_files_and_the_chunk_keys(
     assert report["last_commit"].tzinfo is UTC
 
 
+@pytest.mark.parametrize(
+    "indexed", [32, 0], ids=["from_the_statistics", "by_streaming_the_column"]
+)
+def test_inspect_reads_the_chunk_keys_with_or_without_statistics(
+    tmp_path, indexed
+) -> None:
+    """Read the keys from the statistics of the log, or stream the column."""
+    uri = str(tmp_path / "table")
+    for key in ("2022-01-01", "2022-02-01", "2022-01-01"):
+        write_deltalake(
+            uri,
+            Table.from_pydict({"x": [1, 2], "batch": [key, key]}),
+            mode="append",
+            configuration={"delta.dataSkippingNumIndexedCols": str(indexed)},
+        )
+
+    assert inspect_table(uri)["keys"] == ["2022-01-01", "2022-02-01"]
+
+
+def test_inspect_reads_every_chunk_key_after_a_compaction_merges_chunks(
+    tmp_path,
+) -> None:
+    """Read the column when a file holds several chunks, so a key between them shows."""
+    uri = str(tmp_path / "table")
+    for key in ("2022-01-01", "2022-02-01", "2022-03-01"):
+        write_deltalake(
+            uri, Table.from_pydict({"x": [1], "batch": [key]}), mode="append"
+        )
+
+    compact(uri)
+
+    assert inspect_table(uri)["files"] == 1
+    assert inspect_table(uri)["keys"] == ["2022-01-01", "2022-02-01", "2022-03-01"]
+
+
 def test_compact_lowers_the_files_that_inspect_counts_and_keeps_the_rows(
     uri, tmp_path, read_rows
 ) -> None:

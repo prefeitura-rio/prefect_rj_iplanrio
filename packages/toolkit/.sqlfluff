@@ -12,6 +12,7 @@ loader_search_path = toolkit/executor/templates
 secret = s
 alias = a
 project = "'project=p'"
+scope = "'bq://p'"
 type = postgres
 host = "'h'"
 port = 1
