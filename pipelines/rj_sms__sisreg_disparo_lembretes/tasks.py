@@ -128,8 +128,9 @@ def get_destinations(
         )
         log(f"Response from query: {len(destinations_df)} rows")
         destinations = destinations_df.iloc[:, 0].tolist()
-        log(f"First 3 destinations: {destinations[:3] if destinations else 'None'}")
+        # Os registros trazem nome, CPF, telefone e dados do agendamento de saúde: só a contagem vai ao log.
         destinations = [json.loads(str(item).replace("celular_disparo", "to")) for item in destinations]
+        log(f"Destinations from query: {len(destinations)}")
     elif isinstance(destinations, str):
         destinations = json.loads(destinations)
 
