@@ -35,6 +35,13 @@ def test_linha_gravada_tem_versao_e_texto_anonimizado():
     assert set(linha) == {field.name for field in utils.SCHEMA}
 
 
+def test_lote_imprime_andamento(capsys):
+    lote = [mensagem(str(n), f"texto {n}") for n in range(5)]
+    utils.anonimiza_lote(DetectorContador(), lote, "1", progresso_a_cada=2)
+    linhas = capsys.readouterr().out.splitlines()
+    assert [linha.split(" ")[0] for linha in linhas] == ["2/5", "4/5"]
+
+
 @pytest.mark.parametrize(
     "nome, tabelas",
     [
