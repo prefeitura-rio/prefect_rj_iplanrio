@@ -1,6 +1,7 @@
 """BigQuery e lote da pipeline: extrai da chatbot, anonimiza e grava via tmp + MERGE."""
 
 import os
+import time
 from datetime import UTC, datetime
 
 from google.cloud import bigquery
@@ -8,6 +9,8 @@ from iplanrio.pipelines_utils.env import get_bd_credentials_from_env
 
 from pipelines.rj_crm__anonimiza_conversas.anonimizador import Detector, anonimizar
 from prefect_rj_iplanrio.sql import load_query
+
+PROGRESSO_A_CADA = 1000
 
 SCHEMA = [
     bigquery.SchemaField("id_mensagem", "STRING", mode="REQUIRED"),
@@ -62,13 +65,20 @@ def extrai_mensagens(  # noqa: PLR0913
     return [dict(linha) for linha in cliente.query(sql, job_config=parametros).result()]
 
 
-def anonimiza_lote(detector: Detector, mensagens: list[dict], versao: str) -> list[dict]:
+def anonimiza_lote(
+    detector: Detector, mensagens: list[dict], versao: str, *, progresso_a_cada: int = PROGRESSO_A_CADA
+) -> list[dict]:
     """Uma linha por mensagem; texto repetido com o mesmo contato (disparo igual, "Sim")
-    passa pelo modelo uma vez só."""
+    passa pelo modelo uma vez só. Imprime o andamento a cada progresso_a_cada mensagens."""
     agora = datetime.now(UTC).isoformat()
+    inicio = time.perf_counter()
     feitos: dict[tuple[str, str | None], str] = {}
     linhas = []
-    for m in mensagens:
+    for n, m in enumerate(mensagens, start=1):
+        if n % progresso_a_cada == 0:
+            segundos = time.perf_counter() - inicio
+            faltam = segundos / n * (len(mensagens) - n)
+            print(f"{n}/{len(mensagens)} mensagens ({len(feitos)} textos), {segundos:.0f} s, faltam ~{faltam:.0f} s")
         chave = (m["texto"], m["contato_nome"])
         if chave not in feitos:
             feitos[chave] = anonimizar(detector, m["texto"], m["contato_nome"])
