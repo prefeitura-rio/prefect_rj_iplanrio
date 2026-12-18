@@ -446,6 +446,35 @@ def open_dataset(uri: str) -> Dataset:
     return cast("Dataset", DeltaTable(uri).to_pyarrow_dataset())  # pyright: ignore[reportUnknownMemberType]  # deltalake types it loosely
 
 
+def read_chunk_keys(table: DeltaTable) -> set[str]:
+    """Return the chunk keys of a table, from the statistics in its log if it can.
+
+    A write puts one chunk in each file, so the smallest and the largest key of a file
+    are its key, and the log alone names the keys. A file without those statistics, or
+    one that a compaction merged from several chunks, leaves the keys unknown. Then the
+    column is read one batch at a time, since reading it whole takes the memory of a
+    large table.
+    """
+    actions = arrow_table(table.get_add_actions(flatten=True))
+    names = [f"{side}.{BATCH_COLUMN}" for side in ("min", "max")]
+
+    if all(name in actions.column_names for name in names):
+        lows, highs = (
+            cast("list[str | None]", actions[name].to_pylist()) for name in names
+        )
+        if all(
+            low is not None and low == high
+            for low, high in zip(lows, highs, strict=True)
+        ):
+            return {low for low in lows if low is not None}
+
+    files = cast("Dataset", table.to_pyarrow_dataset())  # pyright: ignore[reportUnknownMemberType]  # deltalake types it loosely
+    keys: set[str] = set()
+    for batch in files.to_batches(columns=[BATCH_COLUMN]):
+        keys.update(cast("list[str]", batch.column(0).unique().to_pylist()))
+    return keys
+
+
 def inspect_table(uri: str) -> TableReport:
     """Read the version, the files, the bytes, the last commit and the chunk keys.
 
@@ -455,8 +484,6 @@ def inspect_table(uri: str) -> TableReport:
     sizes = cast(
         "list[int]", arrow_table(table.get_add_actions())["size_bytes"].to_pylist()
     )
-    chunks = open_dataset(uri).to_table(columns=[BATCH_COLUMN])
-    keys = cast("list[str]", chunks.column(BATCH_COLUMN).unique().to_pylist())
     stamp = cast("int", table.history(1)[0]["timestamp"])
 
     return TableReport(
@@ -464,7 +491,7 @@ def inspect_table(uri: str) -> TableReport:
         files=len(sizes),
         bytes=sum(sizes),
         last_commit=datetime.fromtimestamp(stamp / 1000, UTC),
-        keys=sorted(set(keys)),
+        keys=sorted(read_chunk_keys(table)),
     )
 
 
