@@ -9,10 +9,11 @@ primeiro; passa pelo anonimizador (BERTimbau + regras, anonimizador.py) e grava 
 `destino` via tmp + MERGE. As marts do painel fazem left join pelo id_mensagem na rodada
 seguinte do dbt.
 
-Carga do histórico (ou reprocessamento depois de subir VERSAO_ANONIMIZADOR): `data_inicio`
-e `data_fim` (AAAA-MM-DD) no lugar da janela em horas e `ate_acabar=True`, que repete o
-lote até não sobrar mensagem no período. Rodada fora do cluster (Raspberry Pi), porque
-leva dias; uma execução por vez na mesma `destino_tmp`.
+Carga do histórico (ou reprocessamento depois de subir VERSAO_ANONIMIZADOR): uma execução
+avulsa do próprio deployment de produção, com `data_inicio` (AAAA-MM-DD), sem `data_fim`,
+e `ate_acabar=True`, que repete o lote até vir um menor que `limite`. Mais recentes
+primeiro, então as mensagens novas entram no lote seguinte. Enquanto ela roda, as
+execuções de 15 minutos são canceladas (concurrency_limit) e voltam quando ela termina.
 """
 
 from prefect import flow
@@ -54,5 +55,7 @@ def rj_crm__anonimiza_conversas(  # noqa: PLR0913, PLR0917
             break
         linhas = anonimiza_task(mensagens, c.MODELO, c.REVISAO_MODELO, c.VERSAO_ANONIMIZADOR)
         grava_task(projeto, linhas, destino, destino_tmp)
-        if not ate_acabar:
+        # lote menor que o limite: a fila acabou. Sem isso, com mensagens novas chegando
+        # o tempo todo, a carga do histórico sem data_fim não terminaria
+        if not ate_acabar or len(mensagens) < limite:
             break
