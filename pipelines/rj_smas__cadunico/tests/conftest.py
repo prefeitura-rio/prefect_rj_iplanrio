@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from pathlib import Path
+from shutil import copy
 from typing import cast
 from zipfile import ZipFile
 
@@ -109,10 +110,11 @@ def serve_archive(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path], None]:
         """Replace the download of `prepare_partition`."""
 
         def download(bucket: str, name: str, folder: Path) -> Path:
-            """Give the ZIP, and keep the bucket, the name and the folder."""
-            del bucket, name, folder
+            """Copy the ZIP into the folder, as a download does, and ignore the rest."""
+            del bucket, name
+            folder.mkdir(parents=True, exist_ok=True)
 
-            return archive
+            return Path(copy(archive, folder / archive.name))
 
         monkeypatch.setattr(prepare, "download_blob", download)
 

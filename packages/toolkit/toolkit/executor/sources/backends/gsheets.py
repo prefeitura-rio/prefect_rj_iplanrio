@@ -1,7 +1,7 @@
 """Google Sheets, read and written through the community DuckDB `gsheets` extension."""
 
 from asyncio import to_thread
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, cast, override
 
@@ -60,12 +60,17 @@ class HttpxRequest(Request):
         return HttpResponse(response.status_code, response.headers, response.content)
 
 
-def read_sheets_token() -> str:
-    """Return a fresh access token of the workload identity for the Sheets scopes."""
-    credentials, _ = default(scopes=list(SHEETS_SCOPES))
+def read_token(scopes: Sequence[str]) -> str:
+    """Return a fresh access token of the workload identity for the scopes."""
+    credentials, _ = default(scopes=list(scopes))
     with Client() as client:
         credentials.refresh(HttpxRequest(client))
     return cast("str", cast("object", credentials.token))
+
+
+def read_sheets_token() -> str:
+    """Return a fresh access token of the workload identity for the Sheets scopes."""
+    return read_token(SHEETS_SCOPES)
 
 
 @pydantic_dataclass(frozen=True, slots=True, config=SOURCE_CONFIG)

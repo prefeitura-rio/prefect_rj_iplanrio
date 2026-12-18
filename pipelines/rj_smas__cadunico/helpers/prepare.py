@@ -2,13 +2,24 @@
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from time import monotonic
 
 from polars import DataFrame, String, from_dicts
+from pyarrow.parquet import read_metadata
 from pydantic import TypeAdapter
+from toolkit.telemetry import logger
 
 from pipelines.rj_smas__cadunico.helpers.files import unzip_texts, write_text_parquet
 from pipelines.rj_smas__cadunico.helpers.layout import parse_layout, read_sheets
 from pipelines.rj_smas__cadunico.helpers.partitions import parse_partition, read_header
+from pipelines.rj_smas__cadunico.helpers.report import (
+    format_count,
+    format_duration,
+    format_size,
+    number_lines,
+    object_url,
+    short_name,
+)
 from pipelines.rj_smas__cadunico.helpers.storage import download_blob
 from pipelines.rj_smas__cadunico.types import Partition, Record
 
@@ -25,16 +36,41 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
 
     Every row has the columns of the partition: the layout version of the first line of
     the last text file, and the year, the month and the date of the name of the ZIP.
-    Raise `ValueError` if the ZIP has no text file.
+    The partition also counts the bytes of the ZIP, its text files, the rows and the
+    Parquet files. The ZIP is deleted once it is extracted, to free the disk. Raise
+    `ValueError` if the ZIP has no text file.
     """
     date = parse_partition(name)
+    label = short_name(name)
+
+    logger.info("   ⬇️ %s: download de gs://%s/%s | %s", label, bucket, name, object_url(bucket, name))
+    started = monotonic()
     archive = download_blob(bucket, name, folder)
+    archive_bytes = archive.stat().st_size
+    logger.info(
+        "   ✅ %s: download em %s | %s", label, format_duration(monotonic() - started), format_size(archive_bytes)
+    )
+
+    logger.info("   📦 %s: extraindo o ZIP", label)
+    started = monotonic()
     texts = unzip_texts(archive, folder / "unzipped")
+    logger.info(
+        "   ✅ %s: extração em %s | %d TXT:\n%s",
+        label,
+        format_duration(monotonic() - started),
+        len(texts),
+        number_lines([f"{text.name} ({format_size(text.stat().st_size)})" for text in texts]),
+    )
+    archive.unlink()
+    logger.info("   🧹 %s: ZIP apagado (%s)", label, format_size(archive_bytes))
 
     if not texts:
         raise ValueError(f"The ZIP {name} has no text file")
 
     layout_version, extracted = read_header(texts[-1])
+    logger.info(
+        "   🏷️ %s: cabeçalho | layout=%s | data no arquivo=%s | data no nome=%s", label, layout_version, extracted, date
+    )
     year, month, _ = date.split("-")
     constants = {
         "versao_layout_particao": layout_version,
@@ -46,11 +82,39 @@ def prepare_partition(bucket: str, name: str, folder: Path) -> Partition:
     output.mkdir()
     part = 0
 
-    for text in texts:
+    for number, text in enumerate(texts, 1):
+        logger.info(
+            "   🔄 %s: TXT %d/%d %s (%s) para Parquet",
+            label,
+            number,
+            len(texts),
+            text.name,
+            format_size(text.stat().st_size),
+        )
+        started, first = monotonic(), part
         part = write_text_parquet(text, output, constants, part)
+        text_bytes = text.stat().st_size
         text.unlink()
+        logger.info(
+            "   ✅ %s: TXT %d/%d convertido em %s | %s linhas | %d arquivo(s) Parquet",
+            label,
+            number,
+            len(texts),
+            format_duration(monotonic() - started),
+            format_count(sum(read_metadata(output / f"{index:04d}.parquet").num_rows for index in range(first, part))),
+            part - first,
+        )
+        logger.info(
+            "   🧹 %s: TXT apagado: %s (%s)",
+            label,
+            text.name,
+            format_size(text_bytes),
+        )
 
-    return Partition(output, date, layout_version, extracted)
+    files = sorted(output.glob("*.parquet"))
+    rows = sum(read_metadata(path).num_rows for path in files)
+
+    return Partition(output, date, layout_version, extracted, archive_bytes, len(texts), rows, len(files))
 
 
 def read_layouts(bucket: str, files: Mapping[str, str], folder: Path) -> list[Record]:

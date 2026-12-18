@@ -302,9 +302,12 @@ async def dump_to_delta(
     )
 
 
-def bigquery_source(project: str, origin: Origin) -> Source:
-    """Return the BigQuery source of a project that reads an origin."""
-    return BigQuerySource(project=project, origin=origin)
+def bigquery_source(project: str, origin: Origin, *, drive: bool = False) -> Source:
+    """Return the BigQuery source of a project that reads an origin.
+
+    With `drive`, it reads with the Drive scope, for an external table on a Sheet.
+    """
+    return BigQuerySource(project=project, origin=origin, drive=drive)
 
 
 async def clear_legacy(destination: Destination, dump_mode: DumpMode) -> None:

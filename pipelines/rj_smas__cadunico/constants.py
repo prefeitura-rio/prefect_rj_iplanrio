@@ -3,15 +3,18 @@
 from typing import Final
 
 from pipelines.rj_smas__cadunico.types import RawFolders, Tables
+from utils.types import Cloud
 
+DEFAULT_CLOUD: Final = Cloud(bucket="rj-smas-cadunico", project="rj-iplanrio", connection="rj-iplanrio.us.biglake")
+"""The staging of CadÚnico lives in its own bucket, apart from the project."""
 DEFAULT_RAW: Final[RawFolders] = {
     "bucket": "rj-smas",
     "records_prefix": "raw/protecao_social_cadunico/registro_familia",
     "layout_prefix": "raw/protecao_social_cadunico/layout",
 }
 DEFAULT_TABLES: Final[Tables] = {"dataset_id": "brutos_cadunico", "records": "registro_familia", "layout": "layout"}
-MAX_CONCURRENT: Final = 3
-"""The ZIP files of records that load at one time."""
+MAX_CONCURRENT: Final = 1
+"""The ZIP files of records that load at one time. One spares the disk of the pod."""
 COMMIT_AUTHOR: Final = ("CadUnico Pipeline", "pipeline@prefeitura.rio")
 MODELS_FOLDER: Final = "models/raw/smas/protecao_social_cadunico"
 MODEL_PREFIX: Final = "raw_protecao_social_cadunico"

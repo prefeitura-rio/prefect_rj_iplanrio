@@ -4,7 +4,7 @@ from typing import get_protocol_members
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from psycopg.sql import Literal
+from psycopg.sql import Identifier, Literal
 
 from toolkit.executor.engines.duckdb import DuckDBEngine
 from toolkit.executor.render import render_template
@@ -139,6 +139,57 @@ def test_a_source_that_duckdb_reads_takes_no_batch_size(name) -> None:
 def test_bigquery_takes_its_project_from_the_options() -> None:
     """Read the project from the options, and keep the setting as the default."""
     assert BigQuerySource(project="other").project == "other"
+
+
+def test_bigquery_attaches_the_project_without_a_secret_by_default(fake_engine) -> None:
+    """Leave the credentials to the environment, with no secret and no token read."""
+    engine = fake_engine()
+
+    def refuse() -> str:
+        raise AssertionError("no token without `drive`")
+
+    run_async(BigQuerySource(project="p", token=refuse).setup(engine))
+
+    assert len(engine.statements) == 1
+    assert "ATTACH 'project=p'" in engine.statements[0]
+
+
+@pytest.mark.extensions
+async def test_the_bigquery_secret_is_valid_for_the_real_extension() -> None:
+    """Create a secret that the real extension accepts."""
+    sql = render_template(
+        "duckdb/create_bigquery_secret",
+        {"secret": Identifier("src_secret"), "scope": Literal("bq://p")},
+    )
+
+    async with DuckDBEngine(extensions=BigQuerySource.extensions) as engine:
+        await engine.execute(sql, params=["token"])
+        dataframes = [
+            f async for f in engine.query("SELECT type FROM duckdb_secrets()")
+        ]
+
+    assert dataframes[0].rows() == [("bigquery",)]
+
+
+@given(first=st.text(min_size=1), second=st.text(min_size=1))
+def test_bigquery_with_drive_binds_the_token_to_a_secret_of_the_project(
+    first, second, fake_engine
+) -> None:
+    """Create the secret first, and bind the token out of the statements."""
+    engines = [fake_engine(), fake_engine()]
+    for engine, token in zip(engines, (first, second), strict=True):
+        run_async(
+            BigQuerySource(
+                project="p", drive=True, token=lambda token=token: token
+            ).setup(engine)
+        )
+
+    secret, attach = engines[0].statements
+    assert "CREATE OR REPLACE SECRET" in secret
+    assert "'bq://p'" in secret
+    assert "ATTACH 'project=p'" in attach
+    assert engines[0].statements == engines[1].statements
+    assert [engine.params for engine in engines] == [[[first], None], [[second], None]]
 
 
 @pytest.mark.parametrize("name", [*DUCKDB_SOURCES, "oracle"])

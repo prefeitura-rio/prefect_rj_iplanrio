@@ -375,9 +375,11 @@ async def read_bq(query: str, *, project: str) -> DataFrame:
     """Run a BigQuery query and return its rows as a Polars dataframe.
 
     `project` is the project that runs the read. The whole result is in memory, so
-    use `dump_bq_to_gcs` for a large one.
+    use `dump_bq_to_gcs` for a large one. The read has the Drive scope, so the query can
+    use an external table on a Google Sheet.
     """
-    return await read_dataframe(bigquery_source(project, read_request("bigquery", {"query": query}, batched=False)))
+    origin = read_request("bigquery", {"query": query}, batched=False)
+    return await read_dataframe(bigquery_source(project, origin, drive=True))
 
 
 async def read_bq_if_exists(query: str, *, project: str) -> DataFrame | None:
