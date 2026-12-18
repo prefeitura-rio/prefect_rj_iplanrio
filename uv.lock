@@ -24,6 +24,7 @@ members = [
     "rj-cor-precipitacao-inea",
     "rj-cor-precipitacao-websirene",
     "rj-crm-agentforce-classificacao-llm",
+    "rj-crm-anonimiza-conversas",
     "rj-crm-api-wetalkie",
     "rj-crm-callcenter-attendances-weekly",
     "rj-crm-disparo-template",
@@ -4179,6 +4180,39 @@ requires-dist = [
     { name = "prefect-rj-iplanrio", editable = "." },
     { name = "requests", specifier = ">=2.31.0" },
 ]
+
+[[package]]
+name = "rj-crm-anonimiza-conversas"
+version = "1.0.0"
+source = { virtual = "pipelines/rj_crm__anonimiza_conversas" }
+dependencies = [
+    { name = "google-cloud-bigquery" },
+    { name = "prefect" },
+    { name = "prefect-docker" },
+    { name = "prefect-rj-iplanrio" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+    { name = "transformers" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "google-cloud-bigquery", specifier = ">=3.25.0" },
+    { name = "prefect", specifier = "==3.4.9" },
+    { name = "prefect-docker", specifier = ">=0.6.5" },
+    { name = "prefect-rj-iplanrio", editable = "." },
+    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.6" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.6", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "transformers", specifier = ">=4.51" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "rj-crm-api-wetalkie"
