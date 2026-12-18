@@ -58,6 +58,14 @@ WITH
   ),
 
 
+  -- Público da SMTR: só quem consta nas tabelas de comunicados da SMTR pode receber o disparo
+  publico_smtr AS (
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_servicos_20261124`
+    UNION DISTINCT
+    SELECT cpf_particao
+    FROM `rj-smtr-sandbox.disparo_mensagem.comunicado_conexao_brt_ilha_paradas_20261124`
+  ),
   -- 3. Base elegível da RMI (aplica filtros cadastrais, normaliza texto e cria ponto geográfico)
   base_rmi AS (
     SELECT
@@ -86,7 +94,8 @@ WITH
       obito.indicador = FALSE
       AND menor_idade = FALSE
       AND (nome IS NOT NULL OR nome_social IS NOT NULL)
-      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR', 'EVITAR')
+      AND telefone.principal.estrategia_envio IN ('ENVIAR', 'TESTAR')
+      AND cpf_particao IN (SELECT cpf_particao FROM publico_smtr)
   ),
 
 
@@ -271,3 +280,5 @@ WHERE
   p.cpf IN (SELECT cpf FROM falhas_reenviar)
   AND p.cpf NOT IN (SELECT cpf FROM impactados_hoje WHERE cpf IS NOT NULL)
   AND p.telefone NOT IN (SELECT telefone FROM impactados_hoje WHERE telefone IS NOT NULL)
+-- Limite de linhas do disparo (parâmetro limite_linhas_placeholder, em query_replacements do prefect.yaml)
+LIMIT CAST({limite_linhas_placeholder} AS INT64)
