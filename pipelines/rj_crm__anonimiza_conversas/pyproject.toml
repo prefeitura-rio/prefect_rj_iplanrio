@@ -1,0 +1,26 @@
+[project]
+name = "rj_crm__anonimiza_conversas"
+version = "1.0.0"
+description = "Troca os dados pessoais das mensagens de WhatsApp por etiquetas (BERTimbau + regras) para o painel do WhatsApp mostrar a conversa a quem não tem acesso ao dado pessoal."
+dependencies = [
+    "prefect_rj_iplanrio",
+    "google-cloud-bigquery>=3.25.0",
+    "prefect==3.4.9",
+    "prefect-docker>=0.6.5",
+    "torch>=2.6",
+    "transformers>=4.51",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv.sources]
+prefect_rj_iplanrio = { workspace = true }
+# torch só-CPU no Linux (imagem do deployment): o wheel padrão do PyPI no Linux vem
+# com CUDA e passa de 2GB. No macOS (dev local) o wheel do PyPI já é só-CPU.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
