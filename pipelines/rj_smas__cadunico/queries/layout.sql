@@ -1,5 +1,5 @@
 SELECT
-    t1.* EXCEPT (column),
+    t1.* EXCEPT (column, batch),
     t2.* EXCEPT (descricao)
 FROM `{{ project }}.{{ dataset }}_staging.{{ layout }}` AS t1
 LEFT JOIN `{{ project }}.{{ dataset }}_staging.layout_dicionario_colunas` AS t2
