@@ -21,9 +21,10 @@ DESTINO_TMP = "rj-crm-registry.brutos_crm_whatsapp.mensagem_anonimizada_tmp"
 # Janela de busca na origem, em horas de mensagem_datahora (horário de São Paulo), como o
 # LOOKBACK_DAYS do rj_crm__agentforce_classificacao_llm: janela fixa, sem marca d'água; o
 # anti-join contra o destino garante que nada é anonimizado duas vezes. A partição é por
-# dia, então 3 h ou 24 h leem as mesmas 1 ou 2 partições (mesmo custo): 24 h cobre atraso
-# de ingestão e o flow fora do ar por algumas horas sem custar mais.
-HORAS = 24
+# dia, então 48 h lê 2 ou 3 partições. 48 h porque a mensagem pode chegar à chatbot mais
+# de 24 h depois de enviada (93 de 806 mil entre set e dez/2026, pela
+# primeira_carga_datahora), e também cobre o flow fora do ar por até um dia.
+HORAS = 48
 # Máximo de mensagens por lote (~55 ms cada em CPU): ~8 min, dentro dos 15 min do
 # agendamento. O que passar disso fica para a execução seguinte, mais recentes primeiro.
 LIMITE = 8000
