@@ -7,6 +7,7 @@ from toolkit.dbt import DbtRun
 from toolkit.telemetry import logger
 
 from pipelines.rj_smas__cadunico.constants import DEFAULT_CLOUD, DEFAULT_RAW, DEFAULT_TABLES, MODELS_FOLDER
+from pipelines.rj_smas__cadunico.helpers.models import plan_dbt_run
 from pipelines.rj_smas__cadunico.helpers.report import bucket_url, format_duration, repository_url, table_url
 from pipelines.rj_smas__cadunico.tasks import (
     control_versions_task,
@@ -39,8 +40,10 @@ async def rj_smas__cadunico(
     3. With a new layout, or with `force_create_models`, the flow reads the layout with
        the dictionary of its columns, writes one dbt model for each type of record and
        pushes the models to the branch of `dbt`.
-    4. The flow runs the dbt command of `dbt` on that branch. A run with no new ZIP and
-       no `force_create_models` ends after step 1.
+    4. The flow runs the dbt command of `dbt` on that branch. If step 3 changed the
+       models, it is a full refresh. Otherwise the models read only the months of the
+       new ZIPs, and with no new ZIP the dbt does not run. A run with no new ZIP and no
+       `force_create_models` ends after step 1.
 
     `dbt` is a `DbtRun`: the repository of the queries, the branch that has the models,
     the target and the selection of the models.
@@ -88,18 +91,35 @@ async def rj_smas__cadunico(
     logger.info("▶️ Etapa 2/4: layouts")
     layout_changed = await sync_layouts_task(raw, tables, cloud)
 
+    models_changed = False
+
     if layout_changed or force_create_models:
         logger.info(
             "▶️ Etapa 3/4: modelos dbt (layout novo=%s, force_create_models=%s)", layout_changed, force_create_models
         )
         layout = await read_layout_task(tables, cloud)
         controlled = await control_versions_task(layout, tables, cloud)
-        await push_models_task(controlled, tables, cloud, dbt)
+        models_changed = await push_models_task(controlled, tables, cloud, dbt)
     else:
         logger.info("⏭️ Etapa 3/4: sem layout novo, os modelos da branch %s ficam como estão", dbt.branch)
 
-    logger.info("▶️ Etapa 4/4: dbt %s | target=%s | select=%s", dbt.command, dbt.target, dbt.select)
+    run = plan_dbt_run(dbt, new, rebuilt=models_changed)
+
+    if run is None:
+        logger.info(
+            "⏭️ Etapa 4/4: sem ZIP novo e sem mudança nos modelos, o dbt não roda (%s)",
+            format_duration(monotonic() - started),
+        )
+        return
+
+    logger.info(
+        "▶️ Etapa 4/4: dbt %s | target=%s | select=%s | %s",
+        run.command,
+        run.target,
+        run.select,
+        "full refresh (modelos mudaram ou pedido)" if run.full_refresh else f"incremental | {run.flag}",
+    )
     dbt_started = monotonic()
-    await run_dbt(dbt)
+    await run_dbt(run)
     logger.info("✅ dbt concluído em %s", format_duration(monotonic() - dbt_started))
     logger.info("🏁 CadÚnico concluído em %s", format_duration(monotonic() - started))

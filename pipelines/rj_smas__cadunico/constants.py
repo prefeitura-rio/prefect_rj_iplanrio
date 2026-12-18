@@ -18,6 +18,8 @@ MAX_CONCURRENT: Final = 1
 COMMIT_AUTHOR: Final = ("CadUnico Pipeline", "pipeline@prefeitura.rio")
 MODELS_FOLDER: Final = "models/raw/smas/protecao_social_cadunico"
 MODEL_PREFIX: Final = "raw_protecao_social_cadunico"
+SINCE_VAR: Final = "cadunico_desde"
+"""The dbt var with the first day `YYYY-MM-DD` that an incremental run reads."""
 WORK_FOLDER: Final = "cadunico_"
 DELIMITER: Final = "\x1f"
 """The text lines of CadÚnico have no such character, so one line is one column."""

@@ -125,7 +125,12 @@ flowchart TD
 1. Cada ZIP de `raw.records_prefix` cuja data não está na tabela `tables.records` vira um dia dela. A data vem do nome do arquivo e a carga é um `append` com essa data como captura, então uma nova execução não duplica nada.
 2. Com ZIP novo, ou com `force_create_models`, as planilhas de layout de `raw.layout_prefix` carregam na tabela `tables.layout` se o bucket tem uma versão que a tabela não tem. A tabela é sempre reescrita por inteiro.
 3. Com layout novo, ou com `force_create_models`, o flow lê o layout junto do dicionário de colunas (`layout_dicionario_colunas`), grava o controle de colunas entre versões em `<layout>_columns_version_control`, escreve um modelo `dbt` por tipo de registro e faz `push` na branch de `dbt`.
-4. O flow roda o comando `dbt` de `dbt` nessa branch. Sem ZIP novo e sem `force_create_models`, a execução termina no passo 1.
+4. O flow roda o comando `dbt` de `dbt` nessa branch. Os modelos são incrementais (`insert_overwrite` por mês):
+   - se o passo 3 mudou algum modelo (o `push` gerou um commit), a execução é um `--full-refresh`, porque a mudança pode valer para os meses antigos;
+   - senão, os modelos leem o staging só a partir do primeiro dia do mês do ZIP novo mais antigo, passado como a var `cadunico_desde`. O BigQuery pula os arquivos dos meses anteriores, e um ZIP carregado de novo substitui o seu mês;
+   - sem ZIP novo e sem mudança nos modelos, o `dbt` não roda. Para reconstruir as tabelas mesmo assim, use `dbt.full_refresh: true`.
+
+   Sem ZIP novo e sem `force_create_models`, a execução termina no passo 1.
 
 ## Parâmetros
 

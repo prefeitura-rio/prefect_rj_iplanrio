@@ -1,6 +1,7 @@
 from collections.abc import Callable
 
 import pytest
+from toolkit.dbt import DbtRun
 
 from pipelines.rj_smas__cadunico.helpers.models import (
     build_models,
@@ -10,6 +11,7 @@ from pipelines.rj_smas__cadunico.helpers.models import (
     find_long_descriptions,
     make_field,
     parse_attributes,
+    plan_dbt_run,
     prepare_rows,
 )
 from pipelines.rj_smas__cadunico.helpers.versions import control_versions
@@ -224,3 +226,40 @@ def test_a_description_over_the_limit_of_bigquery_is_found(make_record: Callable
     model["columns"][0]["description"] = "x" * 1025
 
     assert find_long_descriptions(model) == ["nome_a"]
+
+
+DBT = DbtRun(repository="https://example.invalid/q.git", select="raw.smas.protecao_social_cadunico")
+ARCHIVES = ["raw/DUN.CP10.RJ.M3304557.A261113.BMMP.ZIP", "raw/DUN.CP10.RJ.M3304557.A260911.BMMP.ZIP"]
+
+
+@pytest.mark.parametrize(
+    ("dbt", "archives", "rebuilt"),
+    [
+        pytest.param(DBT, ARCHIVES, True, id="the_models_were_written_again"),
+        pytest.param(DBT.model_copy(update={"full_refresh": True}), ARCHIVES, False, id="the_run_asks_for_it"),
+        pytest.param(DBT.model_copy(update={"full_refresh": True}), [], False, id="asked_with_no_new_zip"),
+    ],
+)
+def test_a_run_that_changes_the_models_or_asks_for_it_is_a_full_refresh(
+    dbt: DbtRun, archives: list[str], *, rebuilt: bool
+) -> None:
+    """Rebuild every table when the push changed the models, or when the run asks."""
+    run = plan_dbt_run(dbt, archives, rebuilt=rebuilt)
+
+    assert run is not None
+    assert (run.full_refresh, run.flag) == (True, "")
+
+
+def test_with_no_new_zip_and_no_change_there_is_nothing_to_run() -> None:
+    """Skip the dbt, since no month of the staging is new."""
+    assert plan_dbt_run(DBT, [], rebuilt=False) is None
+
+
+def test_an_incremental_run_reads_from_the_month_of_the_oldest_new_zip() -> None:
+    """Pass the first day of that month as a literal var, after the flags of the run."""
+    run = plan_dbt_run(DBT.model_copy(update={"flag": "--fail-fast"}), ARCHIVES, rebuilt=False)
+
+    assert run is not None
+    assert run.full_refresh is False
+    assert run.flag == """--fail-fast --vars '{"cadunico_desde": "2026-09-01"}'"""
+    assert run.build_arguments()[-2:] == ["--vars", '{"cadunico_desde": "2026-09-01"}']
