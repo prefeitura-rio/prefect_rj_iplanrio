@@ -39,8 +39,22 @@ sessoes AS (
         COUNTIF(
             fonte = 'AI_AGENT_CIDADAO' AND mensagem_tipo != 'reaction'
         ) AS qtd_mensagens_usuario,
+        -- clique em botão e resposta a Flow de marketing (formulario com flow_token
+        -- FlowSuccess_..., ex.: pesquisa de satisfação): os dois respondem ao HSM sem
+        -- carregar demanda. O formulário do agente (DE-InteractiveReply) fica de fora:
+        -- é parte do atendimento, não resposta ao HSM
         COUNTIF(
-            fonte = 'AI_AGENT_CIDADAO' AND mensagem_tipo = 'button'
+            fonte = 'AI_AGENT_CIDADAO'
+            AND (
+                mensagem_tipo = 'button'
+                OR (
+                    mensagem_tipo = 'formulario'
+                    AND JSON_VALUE(
+                        JSON_VALUE(mensagem_payload, '$.interactive.nfm_reply.response_json'),
+                        '$.flow_token'
+                    ) LIKE 'FlowSuccess_%'
+                )
+            )
         ) AS qtd_cliques_botao,
         STRING_AGG(
             IF(
@@ -78,8 +92,9 @@ SELECT
     CAST(NULL AS STRING) AS id_jornada,
     CAST(NULL AS STRING) AS jornada_nome,
     CAST(NULL AS DATETIME) AS hsm_envio_datahora,
-    -- resposta atrasada a botão: a sessão é só o clique num botão do HSM, que caiu no
-    -- agente em vez da jornada — não carrega demanda, não vai pra LLM
+    -- resposta atrasada a botão: a sessão é só o clique num botão do HSM, ou só a
+    -- resposta ao formulário dele, que caiu no agente em vez da jornada — não carrega
+    -- demanda, não vai pra LLM (nem pra clusterização)
     s.qtd_mensagens_usuario = 1 AND s.qtd_cliques_botao = 1 AS resposta_atrasada_btn
 FROM sessoes s
 LEFT JOIN
