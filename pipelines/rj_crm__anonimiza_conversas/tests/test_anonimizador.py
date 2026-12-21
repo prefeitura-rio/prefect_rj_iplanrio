@@ -180,6 +180,36 @@ def test_texto_longo_e_cortado_em_pedacos_com_posicao_certa():
     assert anon(texto, {"Fulana": "NOME"}).endswith("fim com [NOME]")
 
 
+class TokenizerPorCaractere:
+    """Um token por caractere, mais [CLS] e [SEP]: o pior caso, como pontuação e dígitos no BERT."""
+
+    def __call__(self, pedaco: str) -> dict:
+        return {"input_ids": [0] * (len(pedaco) + 2)}
+
+
+class DetectorComLimite(DetectorFalso):
+    """Detector falso que falha como o BERT quando o pedaço passa de MAX_TOKENS."""
+
+    tokenizer = TokenizerPorCaractere()
+
+    def __call__(self, pedaco: str) -> list[dict]:
+        assert len(self.tokenizer(pedaco)["input_ids"]) <= a.MAX_TOKENS, "pedaço maior que o modelo aceita"
+        return super().__call__(pedaco)
+
+
+def test_pedaco_que_passa_dos_tokens_e_dividido_com_posicao_certa():
+    texto = ("x." * 340) + " fim com Fulana"
+    assert len(texto) <= a.MAX_PEDACO + 20
+    resultado = a.anonimizar(DetectorComLimite({"Fulana": "NOME"}), texto, None)
+    assert resultado.endswith("fim com [NOME]")
+    assert resultado.startswith("x.x.")
+
+
+def test_pedaco_sem_espaco_tambem_e_dividido():
+    texto = "Fulana" + ("." * 650)
+    assert a.anonimizar(DetectorComLimite({"Fulana": "NOME"}), texto, None).startswith("[NOME]...")
+
+
 def test_etiquetas_iguais_seguidas_viram_uma():
     assert anon("Fulana Beltrana", {"Fulana": "NOME", "Beltrana": "NOME"}) == "[NOME]"
 
@@ -194,3 +224,15 @@ def test_bertimbau_acha_nome():
     except OSError:
         pytest.skip("modelo fora do cache local")
     assert a.anonimizar(detector, "Não sou o Fulano Beltrano, número errado.") == "Não sou o [NOME], número errado."
+
+
+def test_bertimbau_aceita_pedaco_com_muitos_tokens():
+    """700 caracteres de pontuação passam dos 512 tokens: o caso que derrubou a carga de 19/12/2026."""
+    pytest.importorskip("transformers")
+    try:
+        detector = a.carregar_detector(MODELO, REVISAO_MODELO)
+    except OSError:
+        pytest.skip("modelo fora do cache local")
+    texto = ("x." * 350) + " Obrigado, Fulano Beltrano."
+    assert len(detector.tokenizer(texto[: a.MAX_PEDACO])["input_ids"]) > a.MAX_TOKENS
+    assert a.anonimizar(detector, texto, None).endswith("Obrigado, [NOME].")
