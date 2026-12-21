@@ -1098,3 +1098,27 @@ deployments:
           filter_duplicated_phones: true
           filter_failed_phones: true
           query_file: queries/smpda/smpda_vacinacao_microchip.sql
+
+      # SMTR Desembarque (gerado pelo sistema-whatsapp)
+      - cron: "0 8-18 * * 1-5"
+        timezone: America/Sao_Paulo
+        active: true
+        slug: daily-smtr-pesquisa-desembarque-v1
+        flow_run_name: smtr-pesquisa-desembarque-v1
+        parameters:
+          flow_environment: production
+          campaign_name: smtr_pesquisa_desembarque_v1
+          data_extension_filename: whatsapp_smtr_pesquisa_desembarque
+          de_columns: ["url_da_imagem", "local_de_desembarque", "turno_do_embarque",
+            "local_de_embarque", "nome_do_cidadao", "data", "journey_key", "parada_a", "parada_b",
+            "parada_c", "parada_d"]
+          dataset_id: brutos_salesforce
+          table_id: disparos_efetuados
+          filter_dispatched_phones_or_cpfs:
+          filter_duplicated_cpfs: true
+          filter_duplicated_phones: true
+          filter_failed_phones: true
+          batch_size: 10000
+          batch_sleep_minutes: 5
+          sleep_minutes: 1
+          query_file: queries/outros/smtr_pesquisa_desembarque_v1.sql
