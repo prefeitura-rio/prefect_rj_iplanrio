@@ -43,7 +43,9 @@ with
                 fonte in ('CUSTOMER', 'AI_AGENT_CIDADAO')
                 and lower(mensagem_tipo) in ('button', 'interactive')
             )
-            and not (hsm.indicador and plataforma_origem = 'SALESFORCE')
+            -- hsm.indicador é nulo nas mensagens do cidadão e do agente da Salesforce: sem o
+            -- coalesce, a condição inteira vira nula e o where descartava essas mensagens
+            and not (coalesce(hsm.indicador, false) and plataforma_origem = 'SALESFORCE')
         qualify
             row_number() over (
                 partition by id_mensagem order by data_processamento desc
