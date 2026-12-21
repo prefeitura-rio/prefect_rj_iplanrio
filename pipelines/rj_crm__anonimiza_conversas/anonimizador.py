@@ -41,6 +41,10 @@ Trecho = tuple[int, int, str]
 
 # Caracteres por pedaço mandado ao modelo: com URL e emoji, 1500 passava dos 512 tokens do BERT.
 MAX_PEDACO = 700
+# Limite do BERT, com [CLS] e [SEP]. Pontuação, dígitos e símbolos viram um token cada, então 700
+# caracteres podem passar disso (599 tokens derrubaram a carga do histórico em 19/12/2026): o pedaço
+# que não cabe é dividido de novo até caber.
+MAX_TOKENS = 512
 
 # Letras "matemáticas" do Unicode, usadas para negrito e itálico no WhatsApp.
 LETRAS_ESTILIZADAS = range(0x1D400, 0x1D800)
@@ -125,9 +129,30 @@ def pedacos(texto: str):
         inicio = fim
 
 
+def cabe_no_modelo(detector: Detector, pedaco: str) -> bool:
+    """Se o pedaço tem no máximo MAX_TOKENS tokens. Detector sem tokenizer (o falso dos testes) aceita tudo."""
+    tokenizer = getattr(detector, "tokenizer", None)
+    if tokenizer is None:
+        return True
+    return len(tokenizer(pedaco)["input_ids"]) <= MAX_TOKENS
+
+
+def pedacos_que_cabem(detector: Detector, inicio: int, pedaco: str):
+    """O pedaço como veio, ou dividido ao meio (em espaço ou quebra de linha, se houver) até caber."""
+    if len(pedaco) <= 1 or cabe_no_modelo(detector, pedaco):
+        yield inicio, pedaco
+        return
+    meio = len(pedaco) // 2
+    quebra = max(pedaco.rfind("\n", 0, meio), pedaco.rfind(" ", 0, meio))
+    corte = quebra + 1 if quebra > 0 else meio
+    yield from pedacos_que_cabem(detector, inicio, pedaco[:corte])
+    yield from pedacos_que_cabem(detector, inicio + corte, pedaco[corte:])
+
+
 def trechos_modelo(detector: Detector, texto: str) -> list[Trecho]:
     achados = []
-    for inicio, pedaco in pedacos(texto):
+    trechos = (p for i, pedaco in pedacos(texto) for p in pedacos_que_cabem(detector, i, pedaco))
+    for inicio, pedaco in trechos:
         for e in detector(pedaco):
             s, f = e["start"] + inicio, e["end"] + inicio
             while s > 0 and texto[s - 1].isalnum():
