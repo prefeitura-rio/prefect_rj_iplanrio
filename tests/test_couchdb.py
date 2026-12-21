@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import datetime
 from json import loads
 from pathlib import Path
+from re import search
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -263,13 +264,15 @@ async def test_a_database_that_reads_one_chunk_at_a_time_refuses_concurrency(mon
         pytest.param("rj_iplanrio__bcadastro_chcaepf", "chcaepf_bcadastros", None, id="activities"),
     ],
 )
-async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_reloads_monthly(
+async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_documents_the_full_load(
     monkeypatch, pipeline, database, key_width
 ) -> None:
-    """Build both dumps from the parameters of the prod schedules.
+    """Build the daily dump from the prod schedule and the full load from the README.
 
     The daily one appends the changes after the sequence of the table as the capture of
-    the run, and the monthly one overwrites every chunk from `_all_docs`.
+    the run. The full load is not scheduled, since it drops the versions that the daily
+    ones added: the README holds its parameters, and they overwrite every chunk from
+    `_all_docs`.
     """
     seen = {}
 
@@ -277,9 +280,13 @@ async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_reloads_monthl
         """Keep what the dump would read and where it would write."""
         seen.update(source=source, destination=destination, mode=dump_mode, options=options)
 
-    config = safe_load((Path(__file__).parent.parent / "pipelines" / pipeline / "prefect.yaml").read_text())
+    folder = Path(__file__).parent.parent / "pipelines" / pipeline
+    config = safe_load((folder / "prefect.yaml").read_text())
     [prod] = [deployment for deployment in config["deployments"] if deployment["name"].endswith("--prod")]
     schedules = {schedule["slug"].rsplit("-", 1)[1]: schedule["parameters"] for schedule in prod["schedules"]}
+    readme = search(r"(?s)## Carga completa.*?```yaml\n(.*?)```", (folder / "README.md").read_text())
+    assert readme is not None
+    full_load = safe_load(readme.group(1))
     monkeypatch.setattr(tasks, "load_to_delta", load)
     monkeypatch.setattr(tasks, "read_resume_sequence", lambda uri: f"42-{uri}")
     monkeypatch.setattr(tasks, "capture_time", lambda: CAPTURED)
@@ -297,7 +304,7 @@ async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_reloads_monthl
             options=parameters["options"],
         )
 
-    assert sorted(schedules) == ["daily", "monthly"]
+    assert sorted(schedules) == ["daily"]
 
     await dump(schedules["daily"])
     source = seen["source"]
@@ -310,7 +317,7 @@ async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_reloads_monthl
     )
     assert seen["options"] == {"columns": {"add_timestamp": True}, "capture": CAPTURED}
 
-    await dump(schedules["monthly"])
+    await dump(full_load)
     source = seen["source"]
     assert (source.shape, source.origin, seen["destination"].table_id, seen["mode"]) == (
         BCADASTRO,
@@ -373,7 +380,7 @@ async def test_the_changes_are_appended_to_a_loaded_table_and_the_reload_drops_t
 
     A person changed twice keeps its last change in the capture, the newest
     `_prefect_extracted_at` of an id is its current version, the next read resumes from
-    the end of the changes, and the monthly overwrite leaves one row for each document.
+    the end of the changes, and a full load leaves one row for each document.
     """
     uri = str(tmp_path / "t")
     people = [cpf_document(number) for number in PEOPLE]

@@ -96,30 +96,3 @@ deployments:
           options:
             columns:
               add_timestamp: true
-      - cron: "30 4 4 * *"
-        timezone: America/Sao_Paulo
-        slug: chcaepf-monthly
-        parameters:
-          database:
-            type: couchdb
-            host: 10.2.231.241
-            port: 6984
-            database: chcaepf_bcadastros
-            options:
-              shape: utils.couchdb:BCADASTRO
-          table:
-            dataset_id: brutos_bcadastro
-            table_id: chcaepf_bcadastros
-          dump_mode: overwrite
-          read:
-            table: chcaepf_bcadastros
-          options:
-            chunks:
-              column: id
-              width: 1000000000000
-              begin: 0
-              end: 99999999999999
-            columns:
-              add_timestamp: true
-            concurrency: 4
-            shards: 4
