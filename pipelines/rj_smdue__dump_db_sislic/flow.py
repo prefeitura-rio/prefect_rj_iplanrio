@@ -20,8 +20,8 @@ from prefect import flow
 
 @flow(log_prints=True)
 def rj_smdue__dump_db_sislic(
-    db_database: str = "SMU_PRD",
-    db_host: str = "10.2.221.101",
+    db_database: str = "SMU",
+    db_host: str = "10.70.6.133",
     db_port: str = "1433",
     db_type: str = "sql_server",
     db_charset: Optional[str] = "utf8",
