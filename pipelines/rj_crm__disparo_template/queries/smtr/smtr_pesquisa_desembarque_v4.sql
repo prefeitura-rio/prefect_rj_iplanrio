@@ -14,6 +14,7 @@ with
     )
 
 select
+    v.cpf,
     v.data,
     v.journey_key,
     `rj-crm-registry.udf.VALIDATE_AND_FORMAT_PHONE`(v.telefone) as telefone,
