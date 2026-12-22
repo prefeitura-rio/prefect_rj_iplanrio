@@ -76,7 +76,7 @@ deployments:
                 ID_TIPO_PROCESSO,
                 ANO_REQUERIMENTO,
                 NUMERO_REQUERIMENTO
-            FROM SMU_PRD.dbo.tbPTI_Documentos
+            FROM SMU.dbo.tbPTI_Documentos
       - interval: 86400
         anchor_date: "2026-06-08T01:05:00"
         timezone: America/Sao_Paulo
@@ -87,7 +87,7 @@ deployments:
             SELECT
                 codTipoDocumento,
                 descTipoDocumento
-            FROM SMU_PRD.dbo.tbPTI_TiposDocumentos
+            FROM SMU.dbo.tbPTI_TiposDocumentos
       - interval: 86400
         anchor_date: "2026-06-08T01:10:00"
         timezone: America/Sao_Paulo
@@ -106,7 +106,7 @@ deployments:
                 Exige_ProcessoConstrucao,
                 Exige_CPF_CNPJ_Requerente,
                 AssuntoProcessoRio
-            FROM SMU_PRD.dbo.tbPTI_Assunto
+            FROM SMU.dbo.tbPTI_Assunto
       - interval: 86400
         anchor_date: "2026-06-08T01:15:00"
         timezone: America/Sao_Paulo
@@ -117,7 +117,7 @@ deployments:
             SELECT
                 descNivel1,
                 codAssuntoN1
-            FROM SMU_PRD.dbo.tbPTI_AssuntosNivel1
+            FROM SMU.dbo.tbPTI_AssuntosNivel1
       - interval: 86400
         anchor_date: "2026-06-08T01:20:00"
         timezone: America/Sao_Paulo
@@ -128,7 +128,7 @@ deployments:
             SELECT
                 descNivel2,
                 codAssuntoN2
-            FROM SMU_PRD.dbo.tbPTI_AssuntosNivel2
+            FROM SMU.dbo.tbPTI_AssuntosNivel2
       - interval: 86400
         anchor_date: "2026-06-08T01:25:00"
         timezone: America/Sao_Paulo
@@ -139,7 +139,7 @@ deployments:
             SELECT
                 descNivel3,
                 codAssuntoN3
-            FROM SMU_PRD.dbo.tbPTI_AssuntosNivel3
+            FROM SMU.dbo.tbPTI_AssuntosNivel3
       - interval: 86400
         anchor_date: "2026-06-08T01:30:00"
         timezone: America/Sao_Paulo
@@ -154,7 +154,7 @@ deployments:
                 codNobreza,
                 descPrepo,
                 nomLogra
-            FROM SMU_PRD.dbo.tbLogra_Logradouros
+            FROM SMU.dbo.tbLogra_Logradouros
       - interval: 86400
         anchor_date: "2026-06-08T01:35:00"
         timezone: America/Sao_Paulo
@@ -165,7 +165,7 @@ deployments:
             SELECT
                 codLogra,
                 codBairro
-            FROM SMU_PRD.dbo.tbLogra_LograBairros
+            FROM SMU.dbo.tbLogra_LograBairros
       - interval: 86400
         anchor_date: "2026-06-08T01:40:00"
         timezone: America/Sao_Paulo
@@ -178,7 +178,7 @@ deployments:
                 nomBairro,
                 codOrgaoSMU,
                 codRa
-            FROM SMU_PRD.dbo.tbLogra_Bairros
+            FROM SMU.dbo.tbLogra_Bairros
       - interval: 86400
         anchor_date: "2026-06-08T01:45:00"
         timezone: America/Sao_Paulo
@@ -198,7 +198,7 @@ deployments:
                 matricDestino,
                 codOrigem,
                 status
-            FROM SMU_PRD.dbo.tbPTI_Tramites
+            FROM SMU.dbo.tbPTI_Tramites
       - interval: 86400
         anchor_date: "2026-06-08T01:50:00"
         timezone: America/Sao_Paulo
@@ -226,7 +226,7 @@ deployments:
                 compend,
                 municipio,
                 inscmunicipal
-            FROM SMU_PRD.dbo.tbPTI_Pessoas
+            FROM SMU.dbo.tbPTI_Pessoas
       - interval: 86400
         anchor_date: "2026-06-08T01:55:00"
         timezone: America/Sao_Paulo
@@ -239,7 +239,7 @@ deployments:
                 codPessoa,
                 matricCadastrador,
                 dtCadastro
-            FROM SMU_PRD.dbo.tbPTI_ProcessosRequerentes
+            FROM SMU.dbo.tbPTI_ProcessosRequerentes
       - interval: 86400
         anchor_date: "2026-06-08T02:00:00"
         timezone: America/Sao_Paulo
@@ -253,7 +253,7 @@ deployments:
                 vfPrincipal,
                 matricCadastrador,
                 dtCadastro
-            FROM SMU_PRD.dbo.tbPTI_EnderecosProcessos
+            FROM SMU.dbo.tbPTI_EnderecosProcessos
       - interval: 86400
         anchor_date: "2026-06-08T02:05:00"
         timezone: America/Sao_Paulo
@@ -269,7 +269,7 @@ deployments:
                 cancelado,
                 COD_Secretaria,
                 permiteAgendamento
-            FROM SMU_PRD.dbo.tbLogra_Orgaos
+            FROM SMU.dbo.tbLogra_Orgaos
       - interval: 86400
         anchor_date: "2026-06-08T02:10:00"
         timezone: America/Sao_Paulo
@@ -280,7 +280,7 @@ deployments:
             SELECT
                 ID_CLASSIFICACAO_PROCESSO,
                 DS_CLASSIFICACAO_PROCESSO
-            FROM SMU_PRD.dbo.tbPTI_ClassificacaoProcesso
+            FROM SMU.dbo.tbPTI_ClassificacaoProcesso
       - interval: 86400
         anchor_date: "2026-06-08T02:15:00"
         timezone: America/Sao_Paulo
@@ -292,7 +292,7 @@ deployments:
                 codDocumentoPrincipal,
                 codDocumentoApenso,
                 MatricCadastrador
-            FROM SMU_PRD.dbo.tbPTI_Apensos
+            FROM SMU.dbo.tbPTI_Apensos
       - interval: 86400
         anchor_date: "2026-06-08T02:20:00"
         timezone: America/Sao_Paulo
@@ -303,7 +303,7 @@ deployments:
             SELECT
                 ID_TIPO_PROCESSO,
                 DS_TIPO_PROCESSO
-            FROM SMU_PRD.dbo.tbPTI_TiposProcessos
+            FROM SMU.dbo.tbPTI_TiposProcessos
       - interval: 86400
         anchor_date: "2026-06-08T02:25:00"
         timezone: America/Sao_Paulo
@@ -314,7 +314,7 @@ deployments:
             SELECT
                 ID_ORIGEM_CLASSIFICACAO_PROCESSO,
                 DS_ORIGEM_CLASSIFICACAO_PROCESSO
-            FROM SMU_PRD.dbo.tbPTI_OrigemClassificacaoProcesso
+            FROM SMU.dbo.tbPTI_OrigemClassificacaoProcesso
       - interval: 86400
         anchor_date: "2026-06-08T02:30:00"
         timezone: America/Sao_Paulo
@@ -328,7 +328,7 @@ deployments:
                 ID_GRAU_PROTECAO,
                 ANTERIOR_1938,
                 SITIO_RIO_PATRIMONIO_MUNDIAL
-            FROM SMU_PRD.dbo.tbPTI_IRPH_Complemento_Area_Grau_Protecao
+            FROM SMU.dbo.tbPTI_IRPH_Complemento_Area_Grau_Protecao
       - interval: 86400
         anchor_date: "2026-06-08T02:35:00"
         timezone: America/Sao_Paulo
@@ -340,7 +340,7 @@ deployments:
                 ID_IRPH_DOCTO,
                 CODDOCUMENTO,
                 DESCRICAO
-            FROM SMU_PRD.dbo.tbPTI_IRPH_Complemento_Processo
+            FROM SMU.dbo.tbPTI_IRPH_Complemento_Processo
       - interval: 86400
         anchor_date: "2026-06-08T02:40:00"
         timezone: America/Sao_Paulo
@@ -360,7 +360,7 @@ deployments:
                 TIPO_CONSELHO_PREO,
                 NUMERO_CONSELHO_PREO,
                 ID_PROFISSAO
-            FROM SMU_PRD.dbo.tbPTI_PREO
+            FROM SMU.dbo.tbPTI_PREO
       - interval: 86400
         anchor_date: "2026-06-08T02:45:00"
         timezone: America/Sao_Paulo
@@ -380,7 +380,7 @@ deployments:
                 TIPO_CONSELHO_PRPA,
                 NUMERO_CONSELHO_PRPA,
                 ID_PROFISSAO
-            FROM SMU_PRD.dbo.tbPTI_PRPA
+            FROM SMU.dbo.tbPTI_PRPA
       - interval: 86400
         anchor_date: "2026-06-08T02:50:00"
         timezone: America/Sao_Paulo
@@ -391,7 +391,7 @@ deployments:
             SELECT
                 ID_PROFISSAO,
                 DS_PROFISSAO
-            FROM SMU_PRD.dbo.tbPTI_Profissao
+            FROM SMU.dbo.tbPTI_Profissao
       - interval: 86400
         anchor_date: "2026-06-08T02:55:00"
         timezone: America/Sao_Paulo
@@ -403,7 +403,7 @@ deployments:
                 codTramite,
                 codParecer,
                 REPLACE(REPLACE(CAST(descDespacho AS VARCHAR(MAX)), CHAR(13), ' '), CHAR(10), ' ') AS descDespacho
-            FROM SMU_PRD.dbo.tbPTI_Despachos
+            FROM SMU.dbo.tbPTI_Despachos
       - interval: 86400
         anchor_date: "2026-06-08T03:00:00"
         timezone: America/Sao_Paulo
@@ -417,7 +417,7 @@ deployments:
                 vfGeraPublicacao,
                 descClassificacao,
                 PUBLICACAO_FRENTE_DO
-            FROM SMU_PRD.dbo.tbPTI_TiposPareceres
+            FROM SMU.dbo.tbPTI_TiposPareceres
       - interval: 86400
         anchor_date: "2026-06-08T03:05:00"
         timezone: America/Sao_Paulo
@@ -439,7 +439,7 @@ deployments:
                 dtCadastro,
                 matricLiberador,
                 dtliberacao
-            FROM SMU_PRD.dbo.tbPTI_Linha
+            FROM SMU.dbo.tbPTI_Linha
       - interval: 86400
         anchor_date: "2026-06-08T03:10:00"
         timezone: America/Sao_Paulo
@@ -464,7 +464,7 @@ deployments:
                 CEP,
                 InscricaoIMOVEL,
                 ID_TpInscricaoIMOVEL
-            FROM SMU_PRD.dbo.tbPTI_Enderecos
+            FROM SMU.dbo.tbPTI_Enderecos
       - interval: 86400
         anchor_date: "2026-06-08T03:15:00"
         timezone: America/Sao_Paulo
@@ -477,7 +477,7 @@ deployments:
                 dtEnvio,
                 dtPublicacao,
                 dtPrevista
-            FROM SMU_PRD.dbo.tbPTI_Publicacao
+            FROM SMU.dbo.tbPTI_Publicacao
       - interval: 86400
         anchor_date: "2026-06-08T03:20:00"
         timezone: America/Sao_Paulo
@@ -488,7 +488,7 @@ deployments:
             SELECT
                 ID_AREA_PROTECAO_CULTURAL,
                 DS_AREA_PROTECAO_CULTURAL
-            FROM SMU_PRD.dbo.tbPTI_IRPH_Area_Protecao_Cultural tpiapc
+            FROM SMU.dbo.tbPTI_IRPH_Area_Protecao_Cultural tpiapc
       - interval: 86400
         anchor_date: "2026-06-08T03:25:00"
         timezone: America/Sao_Paulo
@@ -499,7 +499,7 @@ deployments:
             SELECT
                 ID_GRAU_PROTECAO,
                 DS_GRAU_PROTECAO
-            FROM SMU_PRD.dbo.tbPTI_IRPH_Grau_Protecao
+            FROM SMU.dbo.tbPTI_IRPH_Grau_Protecao
       - interval: 86400
         anchor_date: "2026-06-08T03:30:00"
         timezone: America/Sao_Paulo
@@ -582,7 +582,7 @@ deployments:
                 AprovacaoParcelamento,
                 Totalunidades,
                 LicOnLine_ID_Requerimento
-            FROM SMU_PRD.dbo.tbLIC_Licencas
+            FROM SMU.dbo.tbLIC_Licencas
       - interval: 86400
         anchor_date: "2026-06-08T03:35:00"
         timezone: America/Sao_Paulo
@@ -599,7 +599,7 @@ deployments:
                 Preposicao,
                 NomeLogra,
                 Num
-            FROM SMU_PRD.dbo.tbLIC_EnderecosLicenca
+            FROM SMU.dbo.tbLIC_EnderecosLicenca
       - interval: 86400
         anchor_date: "2026-06-08T03:40:00"
         timezone: America/Sao_Paulo
@@ -623,7 +623,7 @@ deployments:
                 RecebeNumeracao,
                 ContaEdificacao,
                 Qtd_Edif
-            FROM SMU_PRD.dbo.tbLIC_EdificacoesLicencas
+            FROM SMU.dbo.tbLIC_EdificacoesLicencas
       - interval: 86400
         anchor_date: "2026-06-08T03:45:00"
         timezone: America/Sao_Paulo
@@ -634,7 +634,7 @@ deployments:
             SELECT
                 id_edif,
                 ID_Endereco
-            FROM SMU_PRD.dbo.tbLIC_EnderecosEdificacao
+            FROM SMU.dbo.tbLIC_EnderecosEdificacao
       - interval: 86400
         anchor_date: "2026-06-08T03:50:00"
         timezone: America/Sao_Paulo
@@ -650,7 +650,7 @@ deployments:
                 Tot_pav,
                 tot_vagasCobertas,
                 Tot_VagasDescobertas
-            FROM SMU_PRD.dbo.tbLIC_PavimentosLicencas
+            FROM SMU.dbo.tbLIC_PavimentosLicencas
       - interval: 86400
         anchor_date: "2026-06-08T03:55:00"
         timezone: America/Sao_Paulo
@@ -663,7 +663,7 @@ deployments:
                 num_lic,
                 id_edif,
                 descSubDivisao
-            FROM SMU_PRD.dbo.tbLIC_SubDivisoesEdificacao
+            FROM SMU.dbo.tbLIC_SubDivisoesEdificacao
       - interval: 86400
         anchor_date: "2026-06-08T04:00:00"
         timezone: America/Sao_Paulo
@@ -681,7 +681,7 @@ deployments:
                 quant_unid,
                 Num_recebida,
                 area_unid
-            FROM SMU_PRD.dbo.tbLIC_UnidadesLicencas
+            FROM SMU.dbo.tbLIC_UnidadesLicencas
       - interval: 86400
         anchor_date: "2026-06-08T04:05:00"
         timezone: America/Sao_Paulo
@@ -698,7 +698,7 @@ deployments:
                 compl_Livre,
                 Valor,
                 Formula
-            FROM SMU_PRD.dbo.tbLIC_LicencasDARMs
+            FROM SMU.dbo.tbLIC_LicencasDARMs
       - interval: 86400
         anchor_date: "2026-06-08T04:10:00"
         timezone: America/Sao_Paulo
@@ -724,7 +724,7 @@ deployments:
                 Dt_Calculo,
                 InscIPTU,
                 Avulso
-            FROM SMU_PRD.dbo.tbLIC_DARMS
+            FROM SMU.dbo.tbLIC_DARMS
       - interval: 86400
         anchor_date: "2026-06-08T04:15:00"
         timezone: America/Sao_Paulo
@@ -744,7 +744,7 @@ deployments:
                 Dec9218,
                 OutroDec,
                 ObrasConcluidas
-            FROM SMU_PRD.dbo.tbLIC_LicencasEdificacoes
+            FROM SMU.dbo.tbLIC_LicencasEdificacoes
       - interval: 86400
         anchor_date: "2026-06-08T04:20:00"
         timezone: America/Sao_Paulo
@@ -764,7 +764,7 @@ deployments:
                 TotalLotesReDesmembrados,
                 TotalAreasPrivativasPrimitivas,
                 TotalAreasPrivativasResultantes
-            FROM SMU_PRD.dbo.tbLIC_ComplementacaoLicencaLoteamento
+            FROM SMU.dbo.tbLIC_ComplementacaoLicencaLoteamento
       - interval: 86400
         anchor_date: "2026-06-08T04:25:00"
         timezone: America/Sao_Paulo
@@ -780,7 +780,7 @@ deployments:
                 Retificacao,
                 RetificacaoTotal,
                 RecalculoDarm_Liberado
-            FROM SMU_PRD.dbo.tbLIC_LicencasSubstituidas
+            FROM SMU.dbo.tbLIC_LicencasSubstituidas
       - interval: 86400
         anchor_date: "2026-06-08T04:30:00"
         timezone: America/Sao_Paulo
@@ -794,7 +794,7 @@ deployments:
                 Quantidade,
                 Categoria,
                 TpLote
-            FROM SMU_PRD.dbo.tbLIC_IdentificacaoLotesLicenca
+            FROM SMU.dbo.tbLIC_IdentificacaoLotesLicenca
       - interval: 86400
         anchor_date: "2026-06-08T04:35:00"
         timezone: America/Sao_Paulo
@@ -810,7 +810,7 @@ deployments:
                 REPLACE(REPLACE(CAST(Outra_restricao AS VARCHAR(MAX)), CHAR(13), ' '), CHAR(10), ' ') AS Outra_restricao,
                 Data_Baixa,
                 BAIXA_EXOFFICIO
-            FROM SMU_PRD.dbo.tbLIC_RestricoesLicencas
+            FROM SMU.dbo.tbLIC_RestricoesLicencas
       - interval: 86400
         anchor_date: "2026-06-08T04:40:00"
         timezone: America/Sao_Paulo
@@ -825,7 +825,7 @@ deployments:
                 Tipo_Compl,
                 Compl,
                 ATIVO
-            FROM SMU_PRD.dbo.tbLic_restricoes
+            FROM SMU.dbo.tbLic_restricoes
       - interval: 86400
         anchor_date: "2026-06-08T04:45:00"
         timezone: America/Sao_Paulo
@@ -837,7 +837,7 @@ deployments:
                 Cod_Fase,
                 Abrev_Fase,
                 OrdemImp
-            FROM SMU_PRD.dbo.tbLic_FasesObras
+            FROM SMU.dbo.tbLic_FasesObras
       - interval: 86400
         anchor_date: "2026-06-08T04:50:00"
         timezone: America/Sao_Paulo
@@ -848,7 +848,7 @@ deployments:
             SELECT
                 Cod_TpEdificacao,
                 Desc_TpEdificacao
-            FROM SMU_PRD.dbo.tbLic_TiposEdificacoes
+            FROM SMU.dbo.tbLic_TiposEdificacoes
       - interval: 86400
         anchor_date: "2026-06-08T04:55:00"
         timezone: America/Sao_Paulo
@@ -860,7 +860,7 @@ deployments:
                 Cod_TpEdificacao,
                 Cod_Compl_TpEdificacao,
                 Compl_TpEdificacao
-            FROM SMU_PRD.dbo.tbLic_ComplTpEdificacoes1
+            FROM SMU.dbo.tbLic_ComplTpEdificacoes1
       - interval: 86400
         anchor_date: "2026-06-08T05:00:00"
         timezone: America/Sao_Paulo
@@ -873,7 +873,7 @@ deployments:
                 cod_compl_TpEdificacao,
                 cod_compl_tpEdificacao2,
                 Compl2
-            FROM SMU_PRD.dbo.tbLic_ComplTpEdificacoes2
+            FROM SMU.dbo.tbLic_ComplTpEdificacoes2
       - interval: 86400
         anchor_date: "2026-06-08T05:05:00"
         timezone: America/Sao_Paulo
@@ -889,7 +889,7 @@ deployments:
                 GRATIS,
                 COMPL,
                 Compl_Obrigatorio
-            FROM SMU_PRD.dbo.tbLic_DescricoesLicencas
+            FROM SMU.dbo.tbLic_DescricoesLicencas
       - interval: 86400
         anchor_date: "2026-06-08T05:10:00"
         timezone: America/Sao_Paulo
@@ -902,7 +902,7 @@ deployments:
                 COD_COMPL_LIC,
                 COMPL,
                 GRATIS
-            FROM SMU_PRD.dbo.tbLic_ComplementosTpLicencas
+            FROM SMU.dbo.tbLic_ComplementosTpLicencas
       - interval: 86400
         anchor_date: "2026-06-08T05:15:00"
         timezone: America/Sao_Paulo
@@ -913,7 +913,7 @@ deployments:
             SELECT
                 COD_TIPO_LIC,
                 DESCR_TIPO_LIC
-            FROM SMU_PRD.dbo.tbLic_TiposLicencas
+            FROM SMU.dbo.tbLic_TiposLicencas
       - interval: 86400
         anchor_date: "2026-06-08T05:20:00"
         timezone: America/Sao_Paulo
@@ -924,7 +924,7 @@ deployments:
             SELECT
                 cod_classe,
                 descr_classe
-            FROM SMU_PRD.dbo.tbLIC_ClassesLicencas
+            FROM SMU.dbo.tbLIC_ClassesLicencas
       - interval: 86400
         anchor_date: "2026-06-08T05:25:00"
         timezone: America/Sao_Paulo
@@ -936,7 +936,7 @@ deployments:
                 cod_lic,
                 cod_compl_lic,
                 compl
-            FROM SMU_PRD.dbo.tbLic_ComplementosTpLicencas
+            FROM SMU.dbo.tbLic_ComplementosTpLicencas
       - interval: 86400
         anchor_date: "2026-06-08T05:30:00"
         timezone: America/Sao_Paulo
@@ -948,7 +948,7 @@ deployments:
                 Cod_Unidade,
                 Desc_Unidade,
                 Desc_unidade_Plural
-            FROM SMU_PRD.dbo.tbLIC_Unidades
+            FROM SMU.dbo.tbLIC_Unidades
       - interval: 86400
         anchor_date: "2026-06-08T05:35:00"
         timezone: America/Sao_Paulo
@@ -973,7 +973,7 @@ deployments:
                 ,Cancelado
                 ,Habite_se_Total
                 ,OBS
-            FROM SMU_PRD.dbo.tbLIC_Habite_se
+            FROM SMU.dbo.tbLIC_Habite_se
       - interval: 86400
         anchor_date: "2026-06-08T05:40:00"
         timezone: America/Sao_Paulo
@@ -984,7 +984,7 @@ deployments:
             SELECT
                 ID_tpInscricaoImovel,
                 TpInscricaoImovel
-            FROM SMU_PRD.dbo.tbPTI_TiposInscricaoImovel
+            FROM SMU.dbo.tbPTI_TiposInscricaoImovel
       - interval: 86400
         anchor_date: "2026-06-08T05:45:00"
         timezone: America/Sao_Paulo
@@ -996,7 +996,7 @@ deployments:
                 codRA
                 ,nomRA
                 ,codAP
-            FROM SMU_PRD.dbo.tbLogra_Ras
+            FROM SMU.dbo.tbLogra_Ras
       - interval: 86400
         anchor_date: "2026-06-08T05:50:00"
         timezone: America/Sao_Paulo
@@ -1023,7 +1023,7 @@ deployments:
                 ,Cod_Unidade
                 ,Quant_Unidade
                 ,Area
-            FROM SMU_PRD.dbo.tbLIC_UnidadesHabite_se
+            FROM SMU.dbo.tbLIC_UnidadesHabite_se
       - interval: 86400
         anchor_date: "2026-06-08T06:00:00"
         timezone: America/Sao_Paulo
@@ -1045,7 +1045,7 @@ deployments:
                 ,Mat_Tec_Resp
                 ,Cancelado
                 ,Obs
-            FROM SMU_PRD.dbo.tbLIC_Aceitacoes
+            FROM SMU.dbo.tbLIC_Aceitacoes
       # - interval: 86400
       #   anchor_date: "2026-06-08T06:05:00"
       #   timezone: America/Sao_Paulo
@@ -1064,7 +1064,7 @@ deployments:
       #       id_ra_sislic,
       #       no_bairro,
       #       shape
-      #       FROM SMU_PRD.dbo.tbGEOSISLIC_processo
+      #       FROM SMU.dbo.tbGEOSISLIC_processo
       - interval: 86400
         anchor_date: "2026-06-08T06:10:00"
         timezone: America/Sao_Paulo
@@ -1078,7 +1078,7 @@ deployments:
             DtTransferencia,
             CODORGAOSIGMA_ORIGEM,
             CODORGAOSIGMA_DESTINO
-            FROM SMU_PRD.dbo.tbLIC_LicencasTransferidasCLU_CRU
+            FROM SMU.dbo.tbLIC_LicencasTransferidasCLU_CRU
       - interval: 86400
         anchor_date: "2026-06-08T06:15:00"
         timezone: America/Sao_Paulo
@@ -1091,7 +1091,7 @@ deployments:
             tipo,
             Nr_documento,
             dt_cancelamento
-            FROM SMU_PRD.dbo.tbLIC_DocCancelados
+            FROM SMU.dbo.tbLIC_DocCancelados
       - interval: 86400
         anchor_date: "2026-06-08T06:20:00"
         timezone: America/Sao_Paulo
@@ -1189,4 +1189,4 @@ deployments:
                 dt_retificacao,
                 licenca_retificadora,
                 tipo_licenca
-            FROM SMU_PRD.dbo.vwLic_licencas_Resumo
+            FROM SMU.dbo.vwLic_licencas_Resumo
