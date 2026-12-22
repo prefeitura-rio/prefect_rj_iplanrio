@@ -19,7 +19,7 @@ from prefect import flow
 @flow(log_prints=True)
 def rj_cgm__osinfo_rh(
     db_database: str = "rh",
-    db_host: str = "10.70.4.188",
+    db_host: str = "10.2.221.205",
     db_port: str = "3306",
     db_type: str = "mysql",
     db_charset: Optional[str] = "utf8",
