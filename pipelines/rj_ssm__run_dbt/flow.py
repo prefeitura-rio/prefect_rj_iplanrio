@@ -9,7 +9,7 @@ import shutil
 from typing import Optional, TypedDict
 
 import git
-from iplanrio.pipelines_utils.env import getenv_or_action, inject_bd_credentials_task
+from iplanrio.pipelines_utils.env import getenv_or_action
 from iplanrio.pipelines_utils.logging import log
 from prefect import flow, runtime, task
 from prefect.states import Failed
@@ -557,9 +557,6 @@ def rj_ssm__run_dbt(
         raise ValueError("github_repo is required")
     if not bigquery_project:
         raise ValueError("bigquery_project is required")
-
-    # Load BQ Credentials
-    crd = inject_bd_credentials_task(environment="prod")  # noqa
 
     # Get flow info
     flow_info = get_current_flow_info()
