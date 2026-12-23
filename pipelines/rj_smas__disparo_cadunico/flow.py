@@ -186,7 +186,7 @@ def rj_smas__disparo_cadunico(
         )
 
         print(
-            f"\n⚠️  Starting dispatch for id_hsm={id_hsm}, campaign_name={campaign_name}, example data {unique_destinations[:5]}\n"
+            f"\n⚠️  Starting dispatch for id_hsm={id_hsm}, campaign_name={campaign_name}, destinations={len(unique_destinations)}\n"
         )
         # TODO: adicionar print da hsm
         print(
