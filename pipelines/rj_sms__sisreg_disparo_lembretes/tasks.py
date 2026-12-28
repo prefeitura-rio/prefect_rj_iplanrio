@@ -5,8 +5,9 @@ Adapted from disparo template for Prefect 3.x
 """
 
 import json
+import re
 from datetime import datetime
-from typing import Dict, List, Union
+from typing import Any, Dict, Iterable, List, Union
 
 import pandas as pd
 from iplanrio.pipelines_utils.logging import log
@@ -15,6 +16,74 @@ from prefect import task
 from pytz import timezone
 
 from .utils.tasks import download_data_from_bigquery
+
+MAX_ERROR_SUMMARY_LENGTH = 200
+_ERROR_FIELDS = ("status", "code", "errorCode", "error", "title", "message", "detail")
+_REDACTED = "[omitido]"
+_MIN_REDACTED_VALUE_LENGTH = 3
+_EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+")
+_LONG_DIGITS_PATTERN = re.compile(r"\d[\d.\-/() ]{4,}\d")
+
+
+def _payload_values(value: Any) -> Iterable[str]:
+    """Percorre um destino (ou lista de destinos) e devolve cada valor escalar como texto.
+
+    :param value: Destino do lote, lista de destinos ou um valor dentro deles.
+    :returns: Valores com pelo menos ``_MIN_REDACTED_VALUE_LENGTH`` caracteres, a mascarar no resumo.
+    """
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _payload_values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _payload_values(item)
+    elif value is not None and not isinstance(value, bool):
+        text = str(value).strip()
+        if len(text) >= _MIN_REDACTED_VALUE_LENGTH:
+            yield text
+
+
+def summarize_dispatch_error(response: Any, batch: List[Dict]) -> str:
+    """Resume uma resposta de erro do WeTalkie sem nenhum dado dos destinos.
+
+    O corpo da resposta pode repetir os destinos do lote (telefone, CPF, nome e dados do
+    agendamento de saúde), então ele nunca vai inteiro ao log: o resumo traz o status HTTP e
+    só os campos escalares de erro conhecidos (``code``, ``error``, ``message``…) de um corpo
+    JSON objeto, com os valores do lote, e-mails e sequências longas de dígitos trocados por
+    ``[omitido]``, e no máximo ``MAX_ERROR_SUMMARY_LENGTH`` caracteres.
+
+    :param response: Resposta HTTP da API (``requests.Response``).
+    :param batch: Destinos enviados no lote que falhou.
+    :returns: Texto como ``"status=400 code=INVALID message=Destino [omitido] invalido"``.
+    """
+    parts = [f"status={getattr(response, 'status_code', '?')}"]
+
+    content = getattr(response, "content", b"") or b""
+    try:
+        body = response.json() if content else None
+    except ValueError:
+        body = None
+        parts.append(f"corpo não JSON com {len(content)} bytes")
+
+    if isinstance(body, dict):
+        for field in _ERROR_FIELDS:
+            value = body.get(field)
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                parts.append(f"{field}={' '.join(str(value).split())}")
+    elif body is not None:
+        parts.append(f"corpo JSON {type(body).__name__} omitido")
+
+    summary = " ".join(parts)
+    for value in sorted(set(_payload_values(batch)), key=len, reverse=True):
+        # Sem diferenciar maiúsculas e com qualquer espaço entre as palavras: a API pode reformatar o valor.
+        pattern = r"\s+".join(re.escape(word) for word in value.split())
+        summary = re.sub(pattern, _REDACTED, summary, flags=re.IGNORECASE)
+    summary = _EMAIL_PATTERN.sub(_REDACTED, summary)
+    summary = _LONG_DIGITS_PATTERN.sub(_REDACTED, summary)
+
+    if len(summary) > MAX_ERROR_SUMMARY_LENGTH:
+        summary = summary[: MAX_ERROR_SUMMARY_LENGTH - 3] + "..."
+    return summary
 
 
 @task
@@ -51,8 +120,10 @@ def dispatch(api: object, id_hsm: int, dispatch_payload: dict, chunk: int) -> st
         response = api.post(path=f"/callcenter/hsm/send/{id_hsm}", json=dispatch_payload)
 
         if response.status_code != 201:
-            log(f"Falha no disparo do lote {i}: {response.text}")
-            raise Exception(f"Dispatch failed for batch {i}: {response.text}")
+            # O corpo pode repetir os destinos do lote (dados de pacientes): só o resumo seguro sai.
+            error_summary = summarize_dispatch_error(response, batch)
+            log(f"Falha no disparo do lote {i}: {error_summary}")
+            raise Exception(f"Dispatch failed for batch {i}: {error_summary}")
 
         log(f"Disparo do lote {i} realizado com sucesso!")
 
