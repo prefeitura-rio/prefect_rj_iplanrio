@@ -1878,7 +1878,7 @@ wheels = [
 [[package]]
 name = "iplanrio"
 version = "0.1.0"
-source = { git = "https://github.com/prefeitura-rio/iplanrio.git#fda88406e677516f5a2d7d511930b89b7c0357bb" }
+source = { git = "https://github.com/prefeitura-rio/iplanrio.git#abac0d0ce21e1301e2e3ae83008b5d7cb03e1b65" }
 dependencies = [
     { name = "basedosdados", extra = ["upload"] },
     { name = "croniter" },
