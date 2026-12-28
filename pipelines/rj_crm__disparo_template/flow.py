@@ -304,10 +304,6 @@ def rj_crm__disparo_template_sf(
             metrics.finalizar("query_vazia")
             return
 
-        if "LOCALE" not in df.columns:
-            df["LOCALE"] = "BR"
-            df["locale"] = "BR"
-
         print(f"[DEBUG] Colunas antes do rename: {list(df.columns)}")
 
         # Padroniza a coluna de CPF para 'cpf' caso as queries antigas ainda retornem 'SubscriberKey'
