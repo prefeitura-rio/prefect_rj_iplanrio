@@ -188,7 +188,11 @@ def test_enricher_registra_contagens_sem_colidir_com_os_argumentos_da_metrica(bo
 
 def test_enricher_real_de_debitos_expoe_contagens_nos_attrs(monkeypatch):
     resposta = {"api_resposta_sucesso": True, "debitos_msg": None, "dicionario_itens": {"1": "x"}}
-    monkeypatch.setattr(cd, "consultar_debitos", lambda cpf, api_url: resposta if cpf in ("0", "1", "2") else None)
+    monkeypatch.setattr(
+        cd,
+        "consultar_debitos",
+        lambda cpf, api_url, token_provider: resposta if cpf in ("0", "1", "2") else None,
+    )
     with disable_run_logger():
         out = cd.enrich_with_debitos_api(_df(5), {})
     assert len(out) == 3

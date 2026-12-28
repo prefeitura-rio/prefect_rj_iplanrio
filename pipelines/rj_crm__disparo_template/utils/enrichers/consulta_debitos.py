@@ -3,8 +3,8 @@
 # pylint: disable='line-too-long'
 """
 Enricher: API consulta_debitos (https://services.pref.rio/mcp/consulta_debitos).
-Anexa dados de dívida ativa por CPF ao DataFrame de disparo. Chamada pública,
-sem autenticação.
+Anexa dados de dívida ativa por CPF ao DataFrame de disparo. A chamada leva um
+access token do Keycloak (client_credentials) no header Authorization.
 """
 
 import json
@@ -14,12 +14,17 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import requests
+from iplanrio.pipelines_utils.env import getenv_or_action  # pylint: disable=E0611, E0401
 from iplanrio.pipelines_utils.logging import log  # pylint: disable=E0611, E0401
 from prefect_rj_iplanrio.prefect_ui import flow_run_url  # pylint: disable=E0611, E0401
 
 from pipelines.rj_crm__disparo_template.utils.discord import send_discord_notification
 
 DEFAULT_API_URL = "https://services.pref.rio/mcp/consulta_debitos"
+
+TOKEN_TIMEOUT_SECONDS = 30
+# Renova o token um pouco antes de expirar, pra ele não vencer no meio da chamada.
+TOKEN_EXPIRY_MARGIN_SECONDS = 30
 
 # Campos de lista/dicionário que precisam ir "escapados" (aspas internas com
 # barra invertida, sem aspas envolvendo o campo) em vez de JSON normal: o
@@ -123,25 +128,89 @@ def formatar_debitos_msg(debitos: Any) -> Optional[str]:
     return "\n".join(linhas)
 
 
-def consultar_debitos(cpf: str, api_url: str, timeout: int = 90, max_retries: int = 3) -> Optional[Dict[str, Any]]:
+class KeycloakTokenProvider:
+    """
+    Obtém o access token do Keycloak via client_credentials e o reaproveita
+    enquanto for válido.
+
+    Lê CONSULTA_DEBITOS_ISSUER (URL do realm), CONSULTA_DEBITOS_CLIENT_ID e
+    CONSULTA_DEBITOS_CLIENT_SECRET do ambiente.
+    """
+
+    def __init__(self) -> None:
+        self.access_token: str | None = None
+        self.expires_at: float = 0.0
+
+    def get_token(self, max_retries: int = 3) -> str:
+        """
+        Retorna um token válido, pedindo um novo só quando necessário.
+
+        Raises:
+            ValueError: Se faltar alguma variável de ambiente.
+            RuntimeError: Se o Keycloak não devolver um token.
+        """
+        if self.access_token and time.monotonic() < self.expires_at:
+            return self.access_token
+
+        url = f"{getenv_or_action('CONSULTA_DEBITOS_ISSUER').rstrip('/')}/protocol/openid-connect/token"
+        payload = {
+            "grant_type": "client_credentials",
+            "client_id": getenv_or_action("CONSULTA_DEBITOS_CLIENT_ID"),
+            "client_secret": getenv_or_action("CONSULTA_DEBITOS_CLIENT_SECRET"),
+        }
+
+        motivo = ""
+        for attempt in range(max_retries):
+            requested_at = time.monotonic()
+            try:
+                response = requests.post(url, data=payload, timeout=TOKEN_TIMEOUT_SECONDS)
+                response.raise_for_status()
+                data = response.json()
+                self.access_token = data["access_token"]
+                self.expires_at = requested_at + int(data.get("expires_in", 0)) - TOKEN_EXPIRY_MARGIN_SECONDS
+                return self.access_token
+            except (requests.RequestException, KeyError, TypeError, ValueError) as error:
+                # Só tipo e status: corpo da requisição e da resposta podem conter credenciais.
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                motivo = f"{type(error).__name__}, status={status}"
+                log(f"Falha ao obter token do Keycloak em {url} (tentativa {attempt + 1}/{max_retries}): {motivo}")
+                if attempt < max_retries - 1:
+                    time.sleep(2**attempt)
+
+        raise RuntimeError(f"Não foi possível obter o token do Keycloak para consulta_debitos em {url}: {motivo}")
+
+
+def consultar_debitos(
+    cpf: str,
+    api_url: str,
+    token_provider: KeycloakTokenProvider,
+    timeout: int = 90,
+    max_retries: int = 3,
+) -> Optional[Dict[str, Any]]:
     """
     Consulta débitos de um CPF/CNPJ na API consulta_debitos, com retentativas
     em caso de erro de rede/timeout/5xx.
 
     Args:
-        cpf: CPF ou CNPJ a consultar (sem autenticação, chamada pública).
+        cpf: CPF ou CNPJ a consultar.
         api_url: URL completa do endpoint consulta_debitos.
+        token_provider: Fonte do access token enviado no header Authorization.
         timeout: Timeout em segundos por tentativa.
         max_retries: Número de tentativas antes de desistir.
 
     Returns:
         Dict com a resposta JSON da API, ou None se todas as tentativas falharem.
+
+    Raises:
+        ValueError, RuntimeError: Se não for possível obter o token (ver KeycloakTokenProvider).
     """
     payload = {"consulta_debitos": "cpfCnpj", "cpfCnpj": cpf}
 
     for attempt in range(max_retries):
+        # Fora do try: sem token nenhuma consulta funciona, então o erro tem que parar o flow.
+        headers = {"Authorization": f"Bearer {token_provider.get_token()}"}
         try:
-            response = requests.post(api_url, json=payload, timeout=timeout)
+            response = requests.post(api_url, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()
             return response.json()
         except requests.RequestException as error:
@@ -193,13 +262,14 @@ def enrich_with_debitos_api(df: pd.DataFrame, params: dict = {}) -> pd.DataFrame
     cpfs = df[cpf_column].dropna().unique().tolist()
     log(f"Consultando débitos para {len(cpfs)} CPFs únicos em {api_url}")
 
+    token_provider = KeycloakTokenProvider()
     rows = []
     consultados = 0
     falhas = 0
     alerta_enviado = False
 
     for cpf in cpfs:
-        response = consultar_debitos(cpf=str(cpf), api_url=api_url)
+        response = consultar_debitos(cpf=str(cpf), api_url=api_url, token_provider=token_provider)
         consultados += 1
 
         if response is None or not _is_sucesso(response.get("api_resposta_sucesso")):
