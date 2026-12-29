@@ -438,6 +438,19 @@ def table_exists(uri: str) -> bool:
     return DeltaTable.is_deltatable(uri)
 
 
+def count_rows(uri: str) -> int:
+    """Return the rows of the current version of a Delta table, from its log alone.
+
+    Return 0 if no table lives at `uri`.
+    """
+    if not table_exists(uri):
+        return 0
+
+    return sum(
+        arrow_table(DeltaTable(uri).get_add_actions())["num_records"].to_pylist()
+    )
+
+
 def open_dataset(uri: str) -> Dataset:
     """Return the current version of the Delta table at `uri`, read lazily.
 

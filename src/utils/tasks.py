@@ -20,7 +20,7 @@ from pydantic import JsonValue
 from toolkit.bigquery import BigQuery
 from toolkit.constants import TIMEZONE
 from toolkit.dbt import DbtRun, clone_repository, fill_token, find_project_dir, use_profiles
-from toolkit.delta import compact, find_layout_problems, inspect_table, maintain
+from toolkit.delta import compact, count_rows, find_layout_problems, inspect_table, maintain
 from toolkit.executor.constants import DEFAULT_BATCH_SIZE
 from toolkit.executor.engines.duckdb import DuckDBEngine
 from toolkit.executor.requests import Files, Layer, Sheet
@@ -187,9 +187,11 @@ async def dump_db_to_gcs(
 
     destination = Destination(bucket, table["dataset_id"], table["table_id"])
     resumed = read.copy()
+    rows_before = 0
 
     if read.get("since") == SINCE_FROM_TABLE:
         resumed["since"] = await to_thread(read_resume_sequence, destination.uri)
+        rows_before = await to_thread(count_rows, destination.uri)
         logger.info("Changes resumed: since=%s", resumed["since"])
 
         if dump_mode == "append" and "capture" not in chosen:
@@ -207,12 +209,19 @@ async def dump_db_to_gcs(
 
     if read.get("since") == SINCE_FROM_TABLE:
         reached = await to_thread(read_resume_sequence, destination.uri)
+        rows_after = await to_thread(count_rows, destination.uri)
+        logger.info(
+            "Changes loaded: rows before=%d after=%d added=%d", rows_before, rows_after, rows_after - rows_before
+        )
 
         if reached == resumed["since"]:
             logger.warning(
-                "No new changes: the source sent nothing after since=%s, so %s has no new data",
+                "No new changes: the source sent nothing after since=%s, so %s has no new data"
+                " (rows before=%d after=%d)",
                 reached,
                 destination.uri,
+                rows_before,
+                rows_after,
             )
 
 
