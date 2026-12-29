@@ -205,6 +205,16 @@ async def dump_db_to_gcs(
         chosen,
     )
 
+    if read.get("since") == SINCE_FROM_TABLE:
+        reached = await to_thread(read_resume_sequence, destination.uri)
+
+        if reached == resumed["since"]:
+            logger.warning(
+                "No new changes: the source sent nothing after since=%s, so %s has no new data",
+                reached,
+                destination.uri,
+            )
+
 
 @retrying
 async def prepare_delta_table(table: Table, *, bucket: str, dump_mode: DumpMode) -> None:
