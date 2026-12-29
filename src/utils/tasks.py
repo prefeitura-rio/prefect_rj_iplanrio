@@ -188,11 +188,13 @@ async def dump_db_to_gcs(
     destination = Destination(bucket, table["dataset_id"], table["table_id"])
     resumed = read.copy()
     rows_before = 0
+    started = ""
 
     if read.get("since") == SINCE_FROM_TABLE:
-        resumed["since"] = await to_thread(read_resume_sequence, destination.uri)
+        started = await to_thread(read_resume_sequence, destination.uri)
+        resumed["since"] = started
         rows_before = await to_thread(count_rows, destination.uri)
-        logger.info("Changes resumed: since=%s", resumed["since"])
+        logger.info("Changes resumed: since=%s", started)
 
         if dump_mode == "append" and "capture" not in chosen:
             chosen = chosen.copy()
@@ -214,10 +216,9 @@ async def dump_db_to_gcs(
             "Changes loaded: rows before=%d after=%d added=%d", rows_before, rows_after, rows_after - rows_before
         )
 
-        if reached == resumed["since"]:
+        if reached == started:
             logger.warning(
-                "No new changes: the source sent nothing after since=%s, so %s has no new data"
-                " (rows before=%d after=%d)",
+                "No new changes: nothing after since=%s, so %s has no new data (rows before=%d after=%d)",
                 reached,
                 destination.uri,
                 rows_before,
