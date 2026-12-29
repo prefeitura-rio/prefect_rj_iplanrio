@@ -289,6 +289,7 @@ async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_documents_the_
     full_load = safe_load(readme.group(1))
     monkeypatch.setattr(tasks, "load_to_delta", load)
     monkeypatch.setattr(tasks, "read_resume_sequence", lambda uri: f"42-{uri}")
+    monkeypatch.setattr(tasks, "count_rows", lambda _: 0)
     monkeypatch.setattr(tasks, "capture_time", lambda: CAPTURED)
     monkeypatch.setenv("DB_USERNAME", "user")
     monkeypatch.setenv("DB_PASSWORD", "password")
