@@ -234,14 +234,18 @@ def handler(store: Store, prefix: str) -> type[BaseHTTPRequestHandler]:
             return wrong
 
         def do_GET(self) -> None:
-            """Serve `_all_docs` and `_changes`."""
+            """Serve the database, `_all_docs` and `_changes`."""
             url = urlparse(self.path)
             params = {name: values[0] for name, values in parse_qs(url.query).items()}
             store.requests.append((url.path, params, None))
 
             if not url.path.startswith(f"{prefix}/"):
                 self.reply(NOT_FOUND, 404)
-            elif not self.unauthorized():
+            elif self.unauthorized():
+                return
+            elif url.path.endswith("/"):
+                self.reply(compact({"update_seq": store.update_seq}).encode())
+            else:
                 served = (
                     store.changes if url.path.endswith("/_changes") else store.all_docs
                 )

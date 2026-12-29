@@ -18,13 +18,14 @@ from prefect_dbt import PrefectDbtRunner, PrefectDbtSettings
 from psycopg.sql import Literal
 from pydantic import JsonValue
 from toolkit.bigquery import BigQuery
-from toolkit.constants import TIMEZONE
+from toolkit.constants import EXTRACTED_AT_COLUMN, TIMEZONE
 from toolkit.dbt import DbtRun, clone_repository, fill_token, find_project_dir, use_profiles
-from toolkit.delta import compact, count_rows, find_layout_problems, inspect_table, maintain
+from toolkit.delta import compact, count_rows, find_layout_problems, inspect_table, maintain, read_latest_time
 from toolkit.executor.constants import DEFAULT_BATCH_SIZE
 from toolkit.executor.engines.duckdb import DuckDBEngine
 from toolkit.executor.requests import Files, Layer, Sheet
 from toolkit.executor.sources.backends.arcgis import ArcGISSource
+from toolkit.executor.sources.backends.couchdb import CouchDBSource
 from toolkit.executor.sources.backends.files import FilesSource
 from toolkit.executor.sources.backends.gsheets import GSheetsSource
 from toolkit.executor.sources.protocols import DBConn
@@ -34,7 +35,13 @@ from toolkit.settings import DatabaseSettings, DiscordSettings
 from toolkit.telemetry import logger
 
 from .constants import DBT_FAILED, RETRIES, RETRY_DELAY_SECONDS, SINCE_FROM_TABLE, USER_AGENT
-from .couchdb import read_resume_sequence
+from .couchdb import (
+    format_load_time,
+    format_sequence,
+    number_of_sequence,
+    read_resume_sequence,
+    read_source_sequence,
+)
 from .delta import (
     Destination,
     bigquery_source,
@@ -187,42 +194,62 @@ async def dump_db_to_gcs(
 
     destination = Destination(bucket, table["dataset_id"], table["table_id"])
     resumed = read.copy()
+    started: str | None = None
     rows_before = 0
-    started = ""
+    loaded_at = ""
+    ahead = 0
 
     if read.get("since") == SINCE_FROM_TABLE:
         started = await to_thread(read_resume_sequence, destination.uri)
         resumed["since"] = started
         rows_before = await to_thread(count_rows, destination.uri)
-        logger.info("Changes resumed: since=%s", started)
+        loaded_at = format_load_time(await to_thread(read_latest_time, destination.uri, EXTRACTED_AT_COLUMN))
 
         if dump_mode == "append" and "capture" not in chosen:
             chosen = chosen.copy()
             chosen["capture"] = capture_time()
 
-    await load_to_delta(
-        get_source(database["type"])(
-            conn=conn, origin=read_request(database["type"], resumed, "chunks" in chosen), **source_options
-        ),
-        destination,
-        dump_mode,
-        chosen,
+    source = get_source(database["type"])(
+        conn=conn, origin=read_request(database["type"], resumed, "chunks" in chosen), **source_options
     )
 
-    if read.get("since") == SINCE_FROM_TABLE:
+    if started is not None:
+        head = await read_source_sequence(cast("CouchDBSource", source))
+        ahead = number_of_sequence(head) - number_of_sequence(started)
+        logger.info(
+            "Changes resumed: %s after change %s (last load %s). The source is at change %s, %s changes ahead",
+            conn.database,
+            format_sequence(started),
+            loaded_at,
+            format_sequence(head),
+            f"{ahead:,}",
+        )
+
+    await load_to_delta(source, destination, dump_mode, chosen)
+
+    if started is not None:
         reached = await to_thread(read_resume_sequence, destination.uri)
         rows_after = await to_thread(count_rows, destination.uri)
         logger.info(
             "Changes loaded: rows before=%d after=%d added=%d", rows_before, rows_after, rows_after - rows_before
         )
 
-        if reached == started:
+        if reached == started and ahead <= 0:
             logger.warning(
-                "No new changes: nothing after since=%s, so %s has no new data (rows before=%d after=%d)",
-                reached,
-                destination.uri,
+                "No new data in %s since %s: the source has no change after %s (rows before=%d after=%d)",
+                conn.database,
+                loaded_at,
+                format_sequence(started),
                 rows_before,
                 rows_after,
+            )
+        elif reached == started:
+            logger.warning(
+                "No new data in %s since %s: the source is %s changes ahead of %s, but the dump loaded none",
+                conn.database,
+                loaded_at,
+                f"{ahead:,}",
+                format_sequence(started),
             )
 
 

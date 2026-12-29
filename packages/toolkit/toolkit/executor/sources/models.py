@@ -18,6 +18,12 @@ class CouchDBItem(BaseModel):
     last_seq: str | None = None
 
 
+class CouchDBDatabase(BaseModel):
+    """The answer of a database: the sequence of its latest change."""
+
+    update_seq: str
+
+
 class CouchDBAllDocs(BaseModel):
     """A page of `_all_docs`."""
 

@@ -9,12 +9,17 @@ A merge would rewrite nearly every file of the table, since a day of changes tou
 almost every chunk.
 """
 
+from datetime import datetime
 from typing import cast
+from zoneinfo import ZoneInfo
 
 from duckdb import connect
 from pyarrow import json_, schema, string
 from pydantic import JsonValue
+from toolkit.constants import TIMEZONE
 from toolkit.delta import open_dataset, table_exists
+from toolkit.executor.couchdb import CouchDBClient
+from toolkit.executor.sources.backends.couchdb import CouchDBSource
 from toolkit.executor.sources.models import CouchDBItem
 from toolkit.executor.sources.shapes import Shape, convert_to_json_text
 
@@ -55,6 +60,24 @@ BCADASTRO = Shape(
 def number_of_sequence(sequence: str) -> int:
     """Return the number before the `-` of a CouchDB sequence, which grows with time."""
     return int(sequence.split("-", 1)[0])
+
+
+def format_sequence(sequence: str) -> str:
+    """Return the number of a CouchDB sequence for a log, as `#12,492,529`."""
+    return f"#{number_of_sequence(sequence):,}"
+
+
+def format_load_time(loaded: datetime | None) -> str:
+    """Return the time of a load in São Paulo for a log, or `unknown`."""
+    return loaded.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M %Z") if loaded else "unknown"
+
+
+async def read_source_sequence(source: CouchDBSource) -> str:
+    """Return the sequence of the latest change of the database of a source."""
+    async with source.build_client() as http:
+        client = CouchDBClient(http, source.batch_size, source.key_width, source.timeout)
+
+        return await client.read_update_seq(source.conn.database)
 
 
 def read_resume_sequence(uri: str) -> str:

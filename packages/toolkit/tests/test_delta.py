@@ -29,6 +29,7 @@ from toolkit.delta import (
     merge_chunk,
     open_reader,
     read_known_fingerprints,
+    read_latest_time,
     sweep,
     write_chunk,
 )
@@ -289,6 +290,46 @@ def test_inspect_reads_the_chunk_keys_with_or_without_statistics(
         )
 
     assert inspect_table(uri)["keys"] == ["2022-01-01", "2022-02-01"]
+
+
+@pytest.mark.parametrize(
+    ("loads", "indexed", "expected"),
+    [
+        pytest.param([], 32, None, id="no_table"),
+        pytest.param(
+            [
+                datetime(2026, 12, 22, 9, tzinfo=UTC),
+                datetime(2026, 12, 23, 9, tzinfo=UTC),
+            ],
+            32,
+            datetime(2026, 12, 23, 9, tzinfo=UTC),
+            id="the_latest_of_every_load",
+        ),
+        pytest.param(
+            [datetime(2026, 12, 23, 9, tzinfo=UTC)], 0, None, id="no_statistics"
+        ),
+    ],
+)
+def test_the_latest_time_of_a_column_comes_from_the_log(
+    tmp_path, loads, indexed, expected
+) -> None:
+    """Read the highest time of a column from the statistics, without a scan."""
+    uri = str(tmp_path / "table")
+    stamp = arrow_timestamp("us", tz="UTC")
+    for loaded in loads:
+        write_deltalake(
+            uri,
+            Table.from_pylist(
+                [{"x": 1, EXTRACTED_AT_COLUMN: loaded}],
+                schema=arrow_schema(
+                    [("x", arrow_int64()), (EXTRACTED_AT_COLUMN, stamp)]
+                ),
+            ),
+            mode="append",
+            configuration={"delta.dataSkippingNumIndexedCols": str(indexed)},
+        )
+
+    assert read_latest_time(uri, EXTRACTED_AT_COLUMN) == expected
 
 
 def test_inspect_reads_every_chunk_key_after_a_compaction_merges_chunks(

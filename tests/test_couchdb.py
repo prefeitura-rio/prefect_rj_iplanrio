@@ -290,6 +290,13 @@ async def test_a_bcadastro_pipeline_appends_the_changes_daily_and_documents_the_
     monkeypatch.setattr(tasks, "load_to_delta", load)
     monkeypatch.setattr(tasks, "read_resume_sequence", lambda uri: f"42-{uri}")
     monkeypatch.setattr(tasks, "count_rows", lambda _: 0)
+    monkeypatch.setattr(tasks, "read_latest_time", lambda *_: None)
+
+    async def read_source_sequence(_) -> str:
+        """Stand for the database, at the change where the table stands."""
+        return "42-a"
+
+    monkeypatch.setattr(tasks, "read_source_sequence", read_source_sequence)
     monkeypatch.setattr(tasks, "capture_time", lambda: CAPTURED)
     monkeypatch.setenv("DB_USERNAME", "user")
     monkeypatch.setenv("DB_PASSWORD", "password")

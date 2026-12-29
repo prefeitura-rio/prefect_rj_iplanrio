@@ -454,6 +454,25 @@ def count_rows(uri: str) -> int:
     )
 
 
+def read_latest_time(uri: str, column: str) -> datetime | None:
+    """Return the highest time of a column in a Delta table, from its log statistics.
+
+    Return `None` if no table lives at `uri`, or if no file has statistics of it.
+    """
+    if not table_exists(uri):
+        return None
+
+    actions = arrow_table(DeltaTable(uri).get_add_actions(flatten=True))
+    name = f"max.{column}"
+
+    if name not in actions.column_names:
+        return None
+
+    times = cast("list[datetime | None]", actions[name].to_pylist())
+
+    return max((time for time in times if time is not None), default=None)
+
+
 def open_dataset(uri: str) -> Dataset:
     """Return the current version of the Delta table at `uri`, read lazily.
 

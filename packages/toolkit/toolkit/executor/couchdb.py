@@ -15,6 +15,7 @@ from .sources.models import (
     CouchDBAllDocs,
     CouchDBChange,
     CouchDBChanges,
+    CouchDBDatabase,
     CouchDBFind,
     CouchDBItem,
 )
@@ -108,6 +109,12 @@ class CouchDBClient:
         """Ask for the database, and raise `HTTPStatusError` if the server refuses."""
         response = await self.http.get(build_database_path(database, ""))
         response.raise_for_status()
+
+    async def read_update_seq(self, database: str) -> str:
+        """Return the sequence of the latest change of the database."""
+        info = await self.get(build_database_path(database, ""), {}, CouchDBDatabase)
+
+        return info.update_seq
 
     async def read_all_docs(
         self, database: str, start: str | None, stop: str | None

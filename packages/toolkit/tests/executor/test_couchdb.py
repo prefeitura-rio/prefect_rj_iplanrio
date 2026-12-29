@@ -52,6 +52,17 @@ async def test_a_stalled_request_stops_and_retries(monkeypatch) -> None:
     await http.aclose()
 
 
+async def test_the_database_names_the_sequence_of_its_latest_change(couchdb) -> None:
+    """Read `update_seq` from the database, where its changes stand now."""
+    store, conn = couchdb
+
+    async with CouchDBSource(conn, secure=False).build_client() as http:
+        assert (
+            await CouchDBClient(http, 1000).read_update_seq(conn.database)
+            == store.update_seq
+        )
+
+
 def change_row(item: CouchDBItem) -> dict[str, JsonValue]:
     """Return what a changes read gives for one item, to check each part of it."""
     return {
