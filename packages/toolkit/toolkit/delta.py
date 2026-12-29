@@ -447,7 +447,10 @@ def count_rows(uri: str) -> int:
         return 0
 
     return sum(
-        arrow_table(DeltaTable(uri).get_add_actions())["num_records"].to_pylist()
+        cast(
+            "list[int]",
+            arrow_table(DeltaTable(uri).get_add_actions())["num_records"].to_pylist(),
+        )
     )
 
 
